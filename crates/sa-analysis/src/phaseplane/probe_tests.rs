@@ -235,6 +235,15 @@ fn probe_found_at_every_rotation() {
                 .all(|h| h.rotation_deg == rot && h.trained_symbols == 128),
             "{k}: {pr:?}"
         );
+        // Tester (review minor): the first two hits, during the PLL's pull-in, still train
+        // on at least half the probe (the chunks of one rotation), never on a sliver.
+        assert!(
+            pr.hit_list[..2]
+                .iter()
+                .all(|h| h.trained && h.trained_symbols >= 64),
+            "{k}: {:?}",
+            &pr.hit_list[..2]
+        );
         let turn = (rot / 45.0).round() as u32;
         let h = pr.hit_list[pr.hit_list.len() / 2].symbol;
         let agree = known
@@ -396,4 +405,173 @@ fn learn_limits() {
     assert!(e.contains("at most 256"), "{e}");
     let e = ProbeSymbols::learn(&r, (r.sample_of(100, sr), r.sample_of(110, sr)), sr).unwrap_err();
     assert!(e.contains("at least 32"), "{e}");
+}
+
+// ---- Tester: the probe search and training fed directly (P-58 edges) ----
+
+/// A unit point of an `m`-PSK at a random phase index.
+fn unit(r: &mut impl FnMut() -> u64, m: u64) -> C64 {
+    C64::from_polar(1.0, TAU * (r() % m) as f64 / m as f64)
+}
+
+/// A learned probe of the points `pts` (all known).
+fn learned(pts: &[C64]) -> EqTraining {
+    let syms: Vec<Option<Complex32>> = pts
+        .iter()
+        .map(|v| Some(Complex32::new(v.re as f32, v.im as f32)))
+        .collect();
+    EqTraining::Probe(ProbeSymbols::new(&syms).unwrap().intern())
+}
+
+/// The trainer's report on the derotated outputs `z` (derotation 1, the equalizer's delay
+/// line empty), output `n` trainable when `ok(n)`.
+fn trainer_report(
+    t: EqTraining,
+    c: &Constellation,
+    z: &[C64],
+    ok: &dyn Fn(usize) -> bool,
+) -> ProbeReport {
+    let p = t.probe(c).unwrap();
+    let mut eq = Equalizer::new(3, 0.02, c);
+    let mut tr = ProbeTrainer::new(p, c, 0.02);
+    for (n, &v) in z.iter().enumerate() {
+        tr.push(&mut eq, v, C64::new(1.0, 0.0), ok(n), n);
+    }
+    tr.report()
+}
+
+/// One STANAG 4285 span (224 symbols): random 8-PSK data with the 128 known symbols.
+fn s4285_span(r: &mut impl FnMut() -> u64) -> Vec<C64> {
+    let mut f: Vec<C64> = (0..S4285_SPAN).map(|_| unit(r, 8)).collect();
+    for (k, v) in s4285_known() {
+        f[k] = C64::from_polar(1.0, TAU * f64::from(v) / 8.0);
+    }
+    f
+}
+
+/// P-57 / P-58: an output that may not be trained on (an outlier or a fade in the
+/// equalizer's delay line, its warm-up) inside the probe's span: that occurrence is neither
+/// found nor trained on; the same output just before or after the span changes nothing.
+#[test]
+fn untrainable_output_inside_the_probe_is_skipped() {
+    let c = Constellation::new(ConstellationKind::Psk, 8);
+    let mut r = rng(41);
+    let mut z: Vec<C64> = (0..300).map(|_| unit(&mut r, 8)).collect();
+    z.extend(s4285_span(&mut r));
+    z.extend((0..300).map(|_| unit(&mut r, 8)));
+    let at = 300;
+    for (bad, want) in [
+        (None, 1),
+        (Some(at - 1), 1),
+        (Some(at + S4285_SPAN), 1),
+        (Some(at), 0),
+        (Some(at + 50), 0),
+        (Some(at + 150), 0),
+        (Some(at + S4285_SPAN - 1), 0),
+    ] {
+        let rep = trainer_report(EqTraining::S4285, &c, &z, &|n| Some(n) != bad);
+        assert_eq!(rep.hits, want, "outlier at {bad:?}: {rep:?}");
+        assert_eq!(rep.trained, want, "outlier at {bad:?}: {rep:?}");
+        if want == 1 {
+            assert_eq!(rep.hit_list[0].symbol, at, "{rep:?}");
+            assert_eq!(rep.hit_list[0].trained_symbols, 128, "{rep:?}");
+        }
+    }
+}
+
+/// P-58 at the edges of the run: a probe cut by the start (its last 124 symbols) or by the
+/// end (its first 150) is never a hit (no partial-window correlation, no side peak of the
+/// repeated sync); the whole one between them is found once, at its first symbol.
+#[test]
+fn probe_cut_by_the_run_edges_is_no_hit() {
+    let c = Constellation::new(ConstellationKind::Psk, 8);
+    let mut r = rng(43);
+    let head = s4285_span(&mut r);
+    let mut z: Vec<C64> = head[100..].to_vec();
+    z.extend((0..400).map(|_| unit(&mut r, 8)));
+    let at = z.len();
+    z.extend(s4285_span(&mut r));
+    z.extend((0..300).map(|_| unit(&mut r, 8)));
+    z.extend(s4285_span(&mut r)[..150].iter().copied());
+    let rep = trainer_report(EqTraining::S4285, &c, &z, &|_| true);
+    assert_eq!(rep.hits, 1, "{rep:?}");
+    assert_eq!(rep.hit_list[0].symbol, at, "{rep:?}");
+    // Only the cut ones: nothing.
+    let mut z = head[100..].to_vec();
+    z.extend((0..400).map(|_| unit(&mut r, 8)));
+    z.extend(s4285_span(&mut r)[..150].iter().copied());
+    assert_eq!(trainer_report(EqTraining::S4285, &c, &z, &|_| true).hits, 0);
+}
+
+/// P-58: hits are at least half a span apart, so a learned probe sent back to back (a
+/// periodic preamble) is found at every repetition, each trained on in full.
+#[test]
+fn back_to_back_probes_are_all_found() {
+    let c = Constellation::new(ConstellationKind::Psk, 8);
+    let mut r = rng(47);
+    let pts: Vec<C64> = (0..64).map(|_| unit(&mut r, 8)).collect();
+    let mut z: Vec<C64> = (0..200).map(|_| unit(&mut r, 8)).collect();
+    for _ in 0..6 {
+        z.extend(pts.iter().copied());
+    }
+    z.extend((0..200).map(|_| unit(&mut r, 8)));
+    let rep = trainer_report(learned(&pts), &c, &z, &|_| true);
+    let at: Vec<usize> = rep.hit_list.iter().map(|h| h.symbol).collect();
+    assert_eq!(
+        at,
+        (0..6).map(|i| 200 + 64 * i).collect::<Vec<_>>(),
+        "{rep:?}"
+    );
+    assert!(
+        rep.hit_list
+            .iter()
+            .all(|h| h.trained && h.trained_symbols == 64 && h.rotation_deg == 0.0),
+        "{rep:?}"
+    );
+}
+
+/// P-58 with QPSK and BPSK learned probes: the rotation is resolved to the constellation's
+/// symmetry (90°, resp. 180°) and the whole probe is trained at it.
+#[test]
+fn qpsk_and_bpsk_probe_rotations() {
+    for (m, n, turns) in [(4u64, 48usize, [1u32, 2, 3]), (2, 64, [1, 1, 1])] {
+        let c = Constellation::new(ConstellationKind::Psk, m as u32);
+        let mut r = rng(53 + m);
+        let pts: Vec<C64> = (0..n).map(|_| unit(&mut r, m)).collect();
+        for t in turns {
+            let q = TAU * f64::from(t) / m as f64;
+            let mut z: Vec<C64> = (0..300).map(|_| unit(&mut r, m)).collect();
+            z.extend(pts.iter().map(|v| v * C64::from_polar(1.0, q)));
+            z.extend((0..300).map(|_| unit(&mut r, m)));
+            let rep = trainer_report(learned(&pts), &c, &z, &|_| true);
+            assert_eq!(rep.hits, 1, "{m}-PSK at {t}: {rep:?}");
+            let h = rep.hit_list[0];
+            assert_eq!(h.symbol, 300, "{rep:?}");
+            assert!((h.rotation_deg - q.to_degrees()).abs() < 1e-9, "{rep:?}");
+            assert_eq!(h.trained_symbols, n, "{rep:?}");
+        }
+    }
+}
+
+/// P-58: a learned BPSK probe on random BPSK data (10⁶ positions, 64- and 224-symbol
+/// probes): no hit. (A 128-symbol probe, threshold at the 0.5 floor, gave one false hit at
+/// ρ = 0.5 in 5·10⁶ BPSK positions — the Gamma(k) bound assumes circular data; reported,
+/// not asserted here.)
+#[test]
+fn bpsk_probe_on_random_bpsk_data_gives_no_hit() {
+    let c = Constellation::new(ConstellationKind::Psk, 2);
+    let mut r = rng(59);
+    let data: Vec<C64> = (0..1_000_000).map(|_| unit(&mut r, 2)).collect();
+    for n in [64usize, 224] {
+        let pts: Vec<C64> = (0..n).map(|_| unit(&mut r, 2)).collect();
+        let t = learned(&pts);
+        let rep = trainer_report(t, &c, &data, &|_| true);
+        eprintln!(
+            "BPSK probe of {n} on 10⁶ BPSK symbols: threshold {:.3}, {} hits, ρ {:?}",
+            rep.threshold,
+            rep.hits,
+            rep.hit_list.iter().map(|h| h.rho).collect::<Vec<_>>()
+        );
+        assert_eq!(rep.hits, 0, "{n}: {rep:?}");
+    }
 }

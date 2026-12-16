@@ -229,3 +229,150 @@ fn sessions_keep_the_training() {
     assert_eq!(bad.params.eq, EqParams::default());
     assert_eq!(bad.params.carrier, 1234.5);
 }
+
+// ---- Tester (P-57…P-60): app / CLI parity and two documents ----
+
+/// What `sa demod psk FILE --fc 1800 --br 2400 --n-ary 8 --pll fast --eq [--probe …]`
+/// demodulates with (the CLI's parameters, `sa-cli` `p57t_probe_cli` checks the CLI
+/// against them; `--pll fast`: the window's default PLL, the CLI's is medium).
+fn cli_params(training: EqTraining) -> phaseplane::DemodParams {
+    phaseplane::DemodParams {
+        pll: phaseplane::PllSpeed::Fast,
+        carrier: 1800.0,
+        br: 2400.0,
+        n_ary: 8,
+        kind: phaseplane::ConstellationKind::Psk,
+        trajectory_symbols: 0,
+        eq: EqParams {
+            enabled: true,
+            training,
+            ..EqParams::default()
+        },
+        ..phaseplane::DemodParams::default()
+    }
+}
+
+/// The stored symbol where the decided S4285 sync of frame `f` starts.
+fn sync_at(r: &phaseplane::DemodResult, f: usize) -> usize {
+    let sync: Vec<u8> = s4285_known()[..80].iter().map(|&(_, v)| v).collect();
+    let idx: Vec<u8> = r.symbols.iter().map(|s| s.index).collect();
+    (f * S4285_FRAME - 8..f * S4285_FRAME + 8)
+        .max_by_key(|&k| {
+            (0..8u8)
+                .map(|t| (0..80).filter(|&i| idx[k + i] == (sync[i] + t) % 8).count())
+                .max()
+                .unwrap()
+        })
+        .unwrap()
+}
+
+/// App / CLI parity: switching Training None → STANAG 4285 → Learned (From selection…) →
+/// STANAG 4285 → None re-demodulates each time, and every result is the CLI's for the same
+/// training (same symbols, taps and probe figures); the last None is the first blind run.
+#[test]
+fn training_switches_match_the_cli() {
+    let s = s4285(24);
+    let mut w = win();
+    let mut h = Harness::new();
+    let check = |w: &PhasePlaneWin, what: &str| {
+        let r = w.result.as_ref().unwrap();
+        let c = phaseplane::demodulate(
+            &s,
+            &w.demod_sel(),
+            &cli_params(w.params.eq.training),
+            &sa_dsp::no_progress,
+        )
+        .unwrap();
+        assert_eq!(r.symbols, c.symbols, "{what}: symbols");
+        let (er, ec) = (r.eq.as_ref().unwrap(), c.eq.as_ref().unwrap());
+        assert_eq!(er.taps, ec.taps, "{what}: taps");
+        assert_eq!(er.probe, ec.probe, "{what}: probe");
+        assert_eq!(er.lms_from, ec.lms_from, "{what}");
+    };
+    let _ = frame(&mut h, &mut w, &s);
+    check(&w, "None");
+    let blind = w.result.clone().unwrap();
+    for (t, what) in [
+        (EqTraining::S4285, "S4285"),
+        (EqTraining::None, "None again"),
+    ] {
+        w.params.eq.training = t;
+        w.dirty = true;
+        let acts = frame(&mut h, &mut w, &s);
+        assert!(acts.contains(&PpAction::Demod), "{what}");
+        check(&w, what);
+    }
+    assert_eq!(w.result.as_ref().unwrap().symbols, blind.symbols);
+    // Learned from the sync of frame 20 of the blind result.
+    let k0 = sync_at(&blind, 20);
+    w.doc_v = Some((blind.sample_of(k0, SR), blind.sample_of(k0 + 80, SR)));
+    w.learn_probe();
+    assert!(matches!(w.params.eq.training, EqTraining::Probe(_)));
+    w.dirty = true;
+    let acts = frame(&mut h, &mut w, &s);
+    assert!(acts.contains(&PpAction::Demod));
+    check(&w, "Learned");
+    let learned = w.result.clone().unwrap();
+    assert!(learned.eq.as_ref().unwrap().probe.as_ref().unwrap().hits >= 21);
+    w.params.eq.training = EqTraining::S4285;
+    w.dirty = true;
+    let _ = frame(&mut h, &mut w, &s);
+    check(&w, "S4285 after Learned");
+}
+
+/// Two documents (two PhasePlane windows) with different learned probes: each window's
+/// session keeps its own symbols, a session with both restores each to its own probe, and
+/// the restored windows demodulate as before.
+#[test]
+fn two_documents_keep_their_own_learned_probes() {
+    let s = s4285(24);
+    let mut h = Harness::new();
+    let mut wins = Vec::new();
+    for (f, len) in [(20usize, 80usize), (18, 40)] {
+        let mut w = win();
+        let _ = frame(&mut h, &mut w, &s);
+        let r = w.result.clone().unwrap();
+        let k0 = sync_at(&r, f);
+        w.doc_v = Some((r.sample_of(k0, SR), r.sample_of(k0 + len, SR)));
+        w.learn_probe();
+        w.dirty = true;
+        let _ = frame(&mut h, &mut w, &s);
+        wins.push(w);
+    }
+    let probes: Vec<_> = wins
+        .iter()
+        .map(|w| match w.params.eq.training {
+            EqTraining::Probe(p) => p,
+            t => panic!("{t:?}"),
+        })
+        .collect();
+    assert_ne!(probes[0], probes[1]);
+    assert_eq!(probes[1].known(), 40, "{:?}", probes[1]);
+    let states: Vec<PpState> = wins.iter().map(|w| w.session_state()).collect();
+    let text = serde_json::to_string(&states).unwrap();
+    let back: Vec<PpState> = serde_json::from_str(&text).unwrap();
+    for (i, st) in back.iter().enumerate() {
+        let mut w = win();
+        w.restore_session(st);
+        assert_eq!(
+            w.params.eq.training,
+            EqTraining::Probe(probes[i]),
+            "doc {i}"
+        );
+        assert_eq!(*probes[i].symbols(), {
+            let EqTraining::Probe(p) = w.params.eq.training else {
+                unreachable!()
+            };
+            (*p.symbols()).clone()
+        });
+        w.dirty = true;
+        let _ = frame(&mut h, &mut w, &s);
+        let (a, b) = (w.result.as_ref().unwrap(), wins[i].result.as_ref().unwrap());
+        assert_eq!(a.symbols, b.symbols, "doc {i}");
+        assert_eq!(
+            a.eq.as_ref().unwrap().probe,
+            b.eq.as_ref().unwrap().probe,
+            "doc {i}"
+        );
+    }
+}
