@@ -803,7 +803,7 @@ pub(crate) struct FadeGuard {
     low: usize,
     low_level: f64,
     /// The reference follows a level of noise or a lasting drop (a fade of noise after
-    /// [`EQ_FADE_MAX`], a lasting drop): until the next rise the strobes are most likely a
+    /// [`EQ_FADE_MAX`], a lasting drop): until the next rise or a carrier lock the strobes are most likely a
     /// gap's ([`FadeGuard::dropped`]).
     quiet: bool,
 }
@@ -820,11 +820,18 @@ impl FadeGuard {
     }
 
     /// In a fade, counting a lasting drop, or at a level of noise or a lasting drop taken as
-    /// the reference (until the next rise): the strobes are most likely of a gap or a fade,
+    /// the reference (until the next rise or a carrier lock, [`Self::clear_quiet`]): the strobes are most likely of a gap or a fade,
     /// whose carrier lines are not the signal's (P-12: the AFC's re-check takes no new
     /// carrier from them on its strength alone).
     pub fn dropped(&self) -> bool {
         self.fading || self.low > 0 || self.quiet
+    }
+
+    /// The carrier locked: a level taken as noise or a lasting drop is the signal's after all
+    /// (it got weaker, or a burst returned less than [`EQ_RISE`] over the gap), so the strobes
+    /// are no longer a gap's ([`Self::dropped`]).
+    pub fn clear_quiet(&mut self) {
+        self.quiet = false;
     }
 
     /// After a re-anchor on a new level: `(its raw strobe power, its ratio to the old
@@ -1279,7 +1286,20 @@ mod tests {
             g.update(draw(0.04));
         }
         assert_eq!(g.take_rescale(), None, "no rescale on the drop itself");
-        assert!(g.dropped(), "a lasting drop taken as the level is still a gap");
+        assert!(
+            g.dropped(),
+            "a lasting drop taken as the level is still a gap"
+        );
+        // A lock on the new level (the signal got weaker) ends the gap; the level itself and
+        // the next rise are not touched.
+        let mut weaker = g.clone();
+        weaker.clear_quiet();
+        assert!(!weaker.dropped(), "a lock ends the gap");
+        for _ in 0..1000 {
+            weaker.update(draw(0.04));
+        }
+        assert!(!weaker.dropped(), "the new level is no drop");
+        assert_eq!(weaker.take_rescale(), None);
         // … and the burst after it is a rise of ≈ 14 dB (an equalizer restart, the AFC again).
         let mut n = 0;
         while !g.update(draw(1.0)) {

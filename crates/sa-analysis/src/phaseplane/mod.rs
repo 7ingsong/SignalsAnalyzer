@@ -3126,6 +3126,8 @@ impl SymbolSync {
                     }
                     self.recheck_at = PLL_UNLOCKED_HOLD;
                     self.recheck_gap = PLL_UNLOCKED_HOLD;
+                    // The level the fade guard took as a gap's is the signal's.
+                    self.eq_fade.clear_quiet();
                 }
                 if lock < PLL_UNLOCKED_BELOW {
                     self.unlocked_run += 1;
