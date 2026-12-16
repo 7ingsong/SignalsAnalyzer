@@ -4,6 +4,9 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+### Fixed
+- **ISD corrector: Auto stops on a flickering MER** (P-32, P-33). Auto counted a Step as progress when its MER beat the previous Step's by 0.05 dB; on a poor eye (QAM-16 at ≈ 11 dB through a 3-symbol echo of −3 dB) the MER flickered by ±0.5 dB from Step to Step while the cost had converged, so Auto ran all 40 Steps. A Step is now progress only with a new best of the run (MER over the highest so far, or cost under the lowest of its stage); the best taps are kept as before (that case: 11.92 dB in 12 Steps).
+
 ## [0.11.0] - 2026-12-16
 
 ### Added
