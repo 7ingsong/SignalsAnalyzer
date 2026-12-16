@@ -1,6 +1,7 @@
 //! U-9 timing of the band-limited (Kaiser-windowed sinc) reconstruction, release only
 //! (`scripts/test.sh slow`; moved from `u9t_sinc_golden.rs`, where the 3 ms budget applied
-//! only in release builds and so ran nowhere; the fast file keeps a gross 0.25 s bound).
+//! only in release builds and so ran nowhere). The fast file keeps a gross 50 ms bound, loose
+//! because the shared CI runners run it in debug and are much slower than a desktop.
 //!
 //! A strongly zoomed plot redraws every frame: one call over 4000 px at the 4 px / sample
 //! threshold (1000 samples, 4 points each → 4001 points) and the non-grid `sinc_fill` case
@@ -12,6 +13,10 @@ use sa_dsp::sinc::{sinc_fill, sinc_fill_grid};
 
 #[test]
 fn u9_timing_4000_px_at_threshold() {
+    if cfg!(debug_assertions) {
+        println!("u9_timing_4000_px_at_threshold: run with --release for the timing");
+        return;
+    }
     let x: Vec<f32> = sa_gen::add_awgn(&sa_gen::tone(48_000.0, 200_000, 5000.0, 0.5, 0.0), 20.0, 3)
         .as_real()
         .unwrap()

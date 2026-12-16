@@ -1,6 +1,7 @@
 //! Tester M5 — VMW V-5 timing, release only (`scripts/test.sh slow`; moved from `m5t_vmw.rs`,
-//! where the 0.1 s budget applied only in release builds and so ran nowhere; the fast file
-//! keeps a gross 1 s bound that holds in debug).
+//! where the 0.1 s budget applied only in release builds and so ran nowhere). The fast file
+//! keeps a gross 0.5 s bound, loose because the shared CI runners run it in debug and are much
+//! slower than a desktop.
 //!
 //! 10 min @ 48 kHz: one 1200 × 300 viewport raster takes < 0.1 s whatever the start, T and
 //! step (the cost does not depend on the file length or on T).
@@ -9,6 +10,10 @@ use sa_analysis::fsk::vmw::{self, RasterParams};
 
 #[test]
 fn v5_viewport_raster_budget() {
+    if cfg!(debug_assertions) {
+        println!("v5_viewport_raster_budget: run with --release for the timing");
+        return;
+    }
     let n = 10 * 60 * 48_000usize;
     let mut r = sa_gen::Rng::new(2);
     let x: Vec<f32> = (0..n)
@@ -47,7 +52,7 @@ fn v5_viewport_raster_budget() {
         );
         worst = worst.max(el);
     }
-    // V-5's 0.1 s holds with a wide margin: the worst viewport takes about 1.6 ms on the
+    // V-5's 0.1 s holds with a wide margin: the worst viewport takes about 2–4 ms on the
     // reference Mac (release), so even the shared CI runners (about 3× slower) stay far below
     // it and no looser `CI` limit is needed.
     let limit = 0.1;

@@ -336,8 +336,9 @@ fn nan_stays_local() {
 
 /// Timing (U-9 budget: a strongly zoomed plot redraws every frame). One call over 4000 px at
 /// the 4 px / sample threshold (1000 samples, 4 points each → 4001 points), and the FSK trace
-/// case (view ± one span: 3× that), and I/Q (two calls). Gross bound here (0.25 s, holds in
-/// debug builds); the 3 ms release budget is `slow_u9t_sinc_timing.rs`.
+/// case (view ± one span: 3× that). Gross bound here (50 ms: about 0.4 / 0.8 ms on a desktop
+/// in debug, but the shared CI runners, Windows debug in particular, are much slower); the
+/// U-9 3 ms budget is `slow_u9t_sinc_timing.rs`.
 #[test]
 fn timing_4000_px_at_threshold() {
     let x = real(sa_gen::add_awgn(
@@ -372,7 +373,7 @@ fn timing_4000_px_at_threshold() {
         three * 1e3,
         fill * 1e3,
     );
-    let limit = 0.25;
+    let limit = 0.05;
     assert!(one < limit, "4001 points took {:.3} ms", one * 1e3);
     assert!(
         fill < limit,
