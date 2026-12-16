@@ -41,6 +41,7 @@ mod segment_dialog;
 mod settings;
 mod sonogram_view;
 mod spectrum_view;
+mod tooltips;
 mod tour;
 mod ui_kit;
 mod view_state;
