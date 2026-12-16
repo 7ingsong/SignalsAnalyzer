@@ -4,8 +4,8 @@
 //! range (±Br/4 for BPSK), a flat channel, a random 3-path channel and a deep 2-path tilt.
 //! Every AFC estimate is classified as right (within 0.005·Br + 1 Hz of the truth), a wrong
 //! comb member (k·Br/M off, k ≠ 0), otherwise wrong, or abstained (the entered carrier
-//! kept). 1728 records; with the empirical near-edge gates the cyclic check replaced
-//! (before) and with the check (after):
+//! kept). 1728 records; with the empirical near-edge gates the cyclic check replaces
+//! where significant (before) and with the check (after):
 //!
 //! | | right | wrong member | otherwise wrong | abstained |
 //! |---|---|---|---|---|

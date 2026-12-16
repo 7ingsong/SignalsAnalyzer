@@ -4,8 +4,8 @@
 //! `afc_through_random_channels_is_right_or_abstains` in `pp27_afc_channels.rs`. QPSK with
 //! carriers +40, −60 and +70 Hz off through 80 more channels: no more wrong estimates than
 //! the comb pick alone. QPSK and QAM-16 at 1000 Bd through 80 fresh channels with small
-//! offsets. Since the cyclic carrier check chooses the comb member (P-12; it replaced the
-//! empirical near-edge gates of the first #27 fix) the bars are those of the check, with the
+//! offsets. Since the cyclic carrier check chooses the comb member (P-12; where significant it
+//! replaces the empirical near-edge gates of the first #27 fix) the bars are those of the check, with the
 //! counts of the gates in the docs; the former known-limit Br/4 aliases are a regular test.
 
 mod pp27_common;

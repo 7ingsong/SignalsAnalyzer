@@ -1057,7 +1057,10 @@ independent, decision-free estimate from the band edges — the spectral correla
 symbol rate, which needs some excess bandwidth (roll-off) and which multipath hardly moves.
 On those records the AFC never took a comb sideline within its search (QPSK and QAM up to
 0.225·Br, BPSK 0.25·Br, 8-PSK 0.1125·Br); it abstains without a usable X^N line (8-PSK at
-6 dB) and rarely errs on QAM-16 through a deep multipath tilt (a wrong X^4 line). Beyond the
+6 dB) and rarely errs on QAM-16 through a deep multipath tilt (a wrong X^4 line). Without
+that estimate (offset QPSK, a band without excess bandwidth, PSK-16 and up) the AFC picks
+the comb line as before, from a coarse estimate and the entered carrier with a near-edge
+confirmation; there a carrier at 0.20…0.22·Br can still take a sideline. Beyond the
 range the carrier's own X^N line falls outside the
 search and only a sideline is inside, at a false-lock point Br/N from the carrier: the AFC
 abstains where it can tell (the comb points beyond its search), but the loops start from

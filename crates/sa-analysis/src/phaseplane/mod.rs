@@ -1001,6 +1001,43 @@ pub const AFC_LN_PFA_LOOSE: f64 = 4.6;
 /// Carrier drift (fraction of Br) allowed between the two blocks of the loose test.
 pub const AFC_CONFIRM_DRIFT: f64 = 0.005;
 
+/// Largest distance (fraction of the comb spacing Br/M, in carrier units) between a member
+/// of the AFC's X^M comb (inside the search, within 10 dB of the strongest line) and the
+/// decision-free coarse estimate for the member to be taken without the comb pick
+/// ([`comb_centre`]) (#27). QPSK at 1200 Bd, carrier +210…+265 Hz at 8 and
+/// 20 dB: the coarse estimate is 7…36 Hz under the line (the matched filter centred on the
+/// entered carrier cuts the far band edge), ≤ 0.12 of Br/4.
+pub const AFC_CONFIRM_SPACING: f64 = 0.25;
+
+// #27 / P-12: the near-edge gates below (AFC_CONFIRM_SPACING / _EDGE / _AMP / _SIGMAS) are
+// empirical, fitted on QPSK near the edge and random 3-path channels with narrow margins;
+// a deeply tilted channel with a small offset can pass them (a +Br/4 alias). They act only
+// on the fallback path, where the cyclic carrier check (`cyclic`) is not used: no
+// significant feature (offset QPSK has none at Br, nor a band without excess bandwidth),
+// PSK-16 and up (`CYCLIC_MAX_ORDER`), a PSK comb with a clear winner (the check is
+// skipped). Without them that path took the sideline Br/4 away on near-edge OQPSK (31 of
+// 360 records, P-12 tester).
+
+/// Smallest carrier offset (fraction of Br) of a comb member confirmed by the coarse estimate
+/// (#27, [`AFC_CONFIRM_SPACING`]). Below it the comb pick with the prior takes the carrier of
+/// a clean signal (QPSK at 1200 Bd, +225 Hz = 0.1875·Br at 8 and 20 dB: all right) and a
+/// confirmation could only follow a coarse estimate biased by multipath (QPSK at 1000 Bd
+/// through random 3-path channels: members at 0.18…0.19·Br "confirmed" 250 Hz from the
+/// carrier, two of them with no other test failing). The first QPSK record that needed it
+/// is at 0.1933·Br (+232 Hz at 1200 Bd, 8 dB): a narrow margin on both sides.
+pub const AFC_CONFIRM_EDGE: f64 = 0.1925;
+
+/// Smallest amplitude of the confirmed member's X^M line relative to the comb pick's
+/// ([`AFC_CONFIRM_SPACING`]). Near the edge the carrier's line is about as strong as the
+/// sideline the prior picks (QPSK at 1200 Bd, +232…+265 Hz: 0.886…1.31); the two wrongly
+/// confirmed members through multipath that pass the other tests are weaker (0.587, 0.791).
+pub const AFC_CONFIRM_AMP: f64 = 0.84;
+
+/// Largest distance of the coarse estimate from a confirmed member, in its σ
+/// ([`AFC_CONFIRM_SPACING`]; QPSK at 1200 Bd near the edge: 0.3…3.1σ, the matched filter's
+/// cut of the far band edge pulling it up to 41 Hz under the carrier).
+pub const AFC_CONFIRM_SIGMAS: f64 = 4.0;
+
 /// Smallest significance (matched score over its noise σ, [`cyclic::cyclic_carrier`]) of the
 /// cyclic feature at cycle frequency Br for the AFC to choose the X^M comb member with it
 /// (P-12). Pure noise: median 1.3, under 6 in 2000 blocks; a shaped BPSK / QPSK / 8-PSK /
@@ -2261,20 +2298,19 @@ impl SymbolSync {
             };
             (c / mf).abs() <= lim
         };
-        // PSK: a clear winner among all the comb's members (> 10 dB, [`COMB_CLEAR_RATIO`],
-        // inside the search) is the carrier, as [`comb_centre`] takes it; only otherwise is the
-        // cyclic check needed (it cost the quality strip ≈ 20 % on every block). Not QAM: its
-        // weak X^4 line can be out-shone by a self-noise line through multipath, which the
-        // check rejects as an alias (2 of the 1728 records of `slow_pp27c_cyclic_afc`).
+        // PSK: with a clear winner among all the comb's members (> 10 dB,
+        // [`COMB_CLEAR_RATIO`], inside the search) the cyclic check is skipped (it cost the
+        // quality strip ≈ 20 % on every block): the fallback below takes the winner as before
+        // the check. Not QAM: its weak X^4 line can be out-shone by a self-noise line through
+        // multipath, which the check rejects as an alias (2 of the 1728 records of
+        // `slow_pp27c_cyclic_afc`).
         let all = comb_evidence(&w, self.out_rate, t.freq, br, |c| {
             c.abs() < 0.5 * self.out_rate
         });
-        if let Some(top) = clear_winner(&all).filter(|&c| psk && allowed(c)) {
-            self.take_afc_line(&w, &ws, t.freq, top, m);
-            return;
-        }
+        let clear = clear_winner(&all).is_some_and(|c| psk && allowed(c));
+        let cyc = if clear { None } else { cyc_of(self) };
         // P-12: with the cyclic estimate, the comb pick without the prior, and no alias.
-        if let Some(fc) = cyc_of(self) {
+        if let Some(fc) = cyc {
             let pick = comb_centre(
                 &w,
                 self.out_rate,
@@ -2292,8 +2328,28 @@ impl SymbolSync {
             self.take_afc_line(&w, &ws, t.freq, pick, m);
             return;
         }
-        // Without a significant cyclic feature (no excess band, a short or weak block) the
-        // comb pick uses the coarse estimate and the prior, as before the check.
+        // The fallback, as before the check (P-12): without a significant cyclic feature
+        // (offset QPSK, no excess band, a short or weak block), for PSK-16 and up, and for a
+        // PSK comb with a clear winner, the comb pick uses the coarse estimate and the prior,
+        // with the near-edge confirmation below.
+        // #27: a comb member of the line (within 10 dB of it, inside the search) confirmed by
+        // the decision-free coarse estimate (within a quarter of the member spacing Br/M) is
+        // the carrier; the prior centred on the entered carrier would otherwise pick the
+        // sideline `M·Δf − Br` near the edge of the search (QPSK at 1200 Bd, +250 Hz at 20 dB:
+        // line +250.0 Hz, coarse +227.6 Hz, the prior took −50.0 Hz, where Medium reported a
+        // lock; another record: the sideline the stronger line, 0.0776 vs 0.0774). Through
+        // multipath the coarse estimate is biased by up to ≈ Br/M (QPSK at 1000 Bd: −233…−278 Hz
+        // with the carrier at 0 or +20 Hz), so a member is taken only with the near-edge
+        // signature below; otherwise the comb pick decides as before.
+        let a_line = dtft(&w, self.out_rate, t.freq).norm();
+        let near = (-3..=3)
+            .map(|j| t.freq + f64::from(j) * br)
+            .filter(|&c| {
+                c.abs() < 0.5 * self.out_rate
+                    && (c / mf - coarse).abs() <= AFC_CONFIRM_SPACING * br / mf
+                    && dtft(&w, self.out_rate, c).norm() * COMB_CLEAR_RATIO >= a_line
+            })
+            .min_by(|x, y| (x / mf - coarse).abs().total_cmp(&(y / mf - coarse).abs()));
         // #27: a carrier beyond the search: its line lies outside, a sideline `M·Δf ∓ Br`
         // inside, which is the false-lock point `Δf ∓ Br/M`, and the decision-directed loops
         // lock on it from the entered carrier (QPSK at 1200 Bd: +285 Hz → −15 Hz; +405 Hz →
@@ -2337,7 +2393,28 @@ impl SymbolSync {
             Some(AFC_PRIOR * br),
             allowed,
         );
-        self.take_afc_line(&w, &ws, t.freq, pick, m);
+        // The near-edge signature (QPSK at 1200 Bd +232…+265 Hz: the prior took the adjacent
+        // sideline): the member is one comb step from the pick, at least
+        // [`AFC_CONFIRM_EDGE`]·Br off, the coarse estimate between the entered carrier and the
+        // member (the matched filter centred on the entered carrier cuts the far band edge,
+        // which pulls the coarse estimate towards it, never past the member) within
+        // [`AFC_CONFIRM_SIGMAS`]σ, and the member's line [`AFC_CONFIRM_AMP`] of the pick's or
+        // stronger. Through multipath (QPSK at 1000 Bd, carriers +40 / −60 / +70 Hz through
+        // random 3-path channels) a biased coarse estimate "confirmed" the sideline 250 Hz
+        // off in 15 of 240 records; each of them fails at least one of these tests.
+        let confirmed = near.filter(|&c| {
+            let (cc, step) = (c / mf, (c - pick).abs() / br);
+            allowed(c)
+                && (0.5..1.5).contains(&step)
+                && cc.abs() >= AFC_CONFIRM_EDGE * br
+                && coarse * cc > 0.0
+                && coarse.abs() <= cc.abs()
+                && (cc - coarse).abs() <= AFC_CONFIRM_SIGMAS * sigma
+                && dtft(&w, self.out_rate, c).norm()
+                    >= AFC_CONFIRM_AMP * dtft(&w, self.out_rate, pick).norm()
+        });
+        let centre = confirmed.unwrap_or(pick);
+        self.take_afc_line(&w, &ws, t.freq, centre, m);
     }
 
     /// The cyclic carrier check ([`cyclic::cyclic_carrier`]) on the AFC block's first `n`
