@@ -45,7 +45,7 @@ use sa_core::Complex32;
 use sa_dsp::fir::C64;
 use serde::Serialize;
 
-use super::blind::{BlindStats, BlindTrack};
+use super::blind::{BlindStats, BlindSync, BlindTrack};
 use super::{ChannelAnalysis, ChannelMod, FormationModel, c64};
 
 /// Results of one analysis computed when first needed and kept with it (O-42): the blind
@@ -56,7 +56,7 @@ use super::{ChannelAnalysis, ChannelMod, FormationModel, c64};
 pub struct EqCache {
     pub(crate) stats: OnceLock<BlindStats>,
     pub(crate) blind_m: OnceLock<Option<u32>>,
-    pub(crate) track: OnceLock<Option<BlindTrack>>,
+    pub(crate) blind: OnceLock<(Option<BlindTrack>, Option<BlindSync>)>,
     qam: OnceLock<EqReference>,
     fallback: OnceLock<Option<EqReference>>,
     channels: Mutex<HashMap<i64, Option<Arc<EqualisedChannel>>>>,
@@ -651,8 +651,9 @@ impl ChannelAnalysis {
         q
     }
 
-    /// Diagnostics of the kept equalisation (O-42): how many times the blind track and a
-    /// channel's running gain were computed for this analysis.
+    /// Diagnostics of the kept equalisation (O-42): how many times the blind search (the
+    /// track and the blind Auto result together) and a channel's running gain were computed
+    /// for this analysis.
     #[doc(hidden)]
     pub fn eq_cache_runs(&self) -> (usize, usize) {
         (
@@ -661,11 +662,14 @@ impl ChannelAnalysis {
         )
     }
 
-    /// Computes what every channel's equalisation shares (the blind track without a pilot
-    /// track, the fallback reference / QAM order), e.g. in the background job right after
-    /// the analysis, so that the first display does not.
+    /// Computes what every channel's equalisation shares (the blind track and the blind
+    /// Auto result without a pilot track, the fallback reference / QAM order), e.g. in the
+    /// background job right after the analysis, so that neither the first display nor the
+    /// Auto (blind) button does.
     pub fn prepare_equalisation(&self) {
-        let _ = self.eq_blind();
+        if self.track.is_none() {
+            let _ = self.blind_results();
+        }
         for b in self.blind_bins() {
             if self.eq_reference(b).is_some() {
                 break;

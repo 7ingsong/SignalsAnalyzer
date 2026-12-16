@@ -19,11 +19,14 @@
 //!    itself, smoothed by local lines over ±32 symbols, is the phase reference of the
 //!    Equalised display without pilots (a wander common to the channels).
 //!
-//! In practice the residual offset must be within about ±Br/(12·M) (66.7 Bd 16-QAM: about
-//! ±1…1.5 Hz): beyond it the M-th power no longer adds up over the blocks of 8 symbols of
+//! In practice the residual offset must be within about ±Br/(12·M) for QPSK / 16-QAM and
+//! ±Br/(20·M) for 64-QAM, less with a timing drift (66.7 Bd 16-QAM: about ±1…1.5 Hz): beyond
+//! it the M-th power no longer adds up over the blocks of 8 symbols of
 //! the noise guard ([`ChannelAnalysis::blind_excess`]) and blind Auto refuses. For model B
 //! the known turn 2π·K·b per symbol is computed from the LS in use and absorbs a timing
-//! drift, so LS is not corrected blind there.
+//! drift, so LS is not corrected blind there. With frequency-selective two-path propagation
+//! and a differential Doppler f_d (echo ≥ about 0.35) the search can lock on a line f_d/M
+//! off (an offset error of f_d/M); the pilot Auto does not.
 //!
 //! The rotation puts the data's M-th power axis at the phase origin's symbol (O-41:
 //! [`ChannelAnalysis::first_symbol`]) on its canonical angle (QAM / QPSK: `arg = π`, the grid
@@ -582,19 +585,28 @@ impl ChannelAnalysis {
     /// interpolated linearly between the block centres (÷ M; a constant multiple of 2π/M
     /// is undetermined). The equaliser's input without pilots.
     pub(crate) fn blind_track(&self) -> Option<&BlindTrack> {
-        self.eq_cache
-            .track
-            .get_or_init(|| {
-                self.eq_cache
-                    .track_runs
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.blind_track_now()
-            })
-            .as_ref()
+        self.blind_results().0.as_ref()
     }
 
-    fn blind_track_now(&self) -> Option<BlindTrack> {
-        let bb = self.blind_blocks()?;
+    /// The blind track and the blind Auto result from one search (computed once per
+    /// analysis, e.g. in the channels job through
+    /// [`ChannelAnalysis::prepare_equalisation`]).
+    pub(crate) fn blind_results(&self) -> &(Option<BlindTrack>, Option<BlindSync>) {
+        self.eq_cache.blind.get_or_init(|| {
+            self.eq_cache
+                .track_runs
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match self.blind_blocks() {
+                Some(bb) => (
+                    Some(self.blind_track_from(&bb)),
+                    self.blind_correct_from(&bb),
+                ),
+                None => (None, None),
+            }
+        })
+    }
+
+    fn blind_track_from(&self, bb: &BlindBlocks) -> BlindTrack {
         let mf = f64::from(bb.m);
         // Each block's values from a local line through ±TRACK_SMOOTH_SYMBOLS of blocks: the
         // block estimates' own noise (16-QAM: about 0.14 rad of the 4th power per block of
@@ -608,7 +620,7 @@ impl ChannelAnalysis {
                 (p / mf, q / mf)
             })
             .unzip();
-        Some((bb.m, bb.bc, pa, ps))
+        (bb.m, bb.bc, pa, ps)
     }
 
     /// O-42 blind Auto (see the module docs): the residual frequency offset and the LS error
@@ -616,8 +628,12 @@ impl ChannelAnalysis {
     /// symbols (with them, [`ChannelAnalysis::auto_correct`] is the reference; this works on
     /// the data channels whatever pilots there are). `None` with fewer than 32 symbols, no data
     /// channel, no M, or an M-th power not above noise ([`ChannelAnalysis::blind_excess`]).
+    /// Computed once per analysis (with the blind track; kept).
     pub fn blind_correct(&self) -> Option<BlindSync> {
-        let bb = self.blind_blocks()?;
+        self.blind_results().1.clone()
+    }
+
+    fn blind_correct_from(&self, bb: &BlindBlocks) -> Option<BlindSync> {
         let m = bb.m;
         let mf = f64::from(m);
         // The common rotation: a line through the per-block common phases (unwrapped about

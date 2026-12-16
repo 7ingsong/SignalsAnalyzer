@@ -2985,7 +2985,7 @@ impl OfdmWin {
                         self.status = Some(
                             "Synced (blind): the channel's M-th power is not coherent: no \
                              identified PSK / QAM, too noisy, or the residual offset too large \
-                             (about ±Br/(12·M) at most) — run Find CT / ADP or correct the offset \
+                             (about ±Br/(12·M) for QPSK / 16-QAM, ±Br/(20·M) for 64-QAM) — run Find CT / ADP or correct the offset \
                              coarsely first"
                                 .into(),
                         );
@@ -3022,7 +3022,7 @@ impl OfdmWin {
                         self.status = Some(if blind {
                             "Auto (blind): the data channels' M-th power is not coherent: no \
                              identified PSK / QAM, too noisy, or the residual offset too large \
-                             (about ±Br/(12·M) at most) — run Find CT / ADP or correct the offset \
+                             (about ±Br/(12·M) for QPSK / 16-QAM, ±Br/(20·M) for 64-QAM) — run Find CT / ADP or correct the offset \
                              coarsely first"
                                 .into()
                         } else {

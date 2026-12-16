@@ -137,10 +137,13 @@ fn auto_blind_button_corrects_a_qam_without_pilots() {
     let p = h
         .node(egui::Role::Button, "Auto (blind)")
         .expect("Auto (blind)");
+    // The blind search ran once, in the channels job; the click only reads its result.
+    assert_eq!(a.eq_cache_runs().0, 1);
     let want = a.blind_correct().expect("blind").sync;
     let before = a.evm_report(None).unwrap().static_db;
     let generation = h.w.ch_gen;
     h.click(p);
+    assert_eq!(a.eq_cache_runs().0, 1, "the click ran a blind search");
     let status = h.w.status.clone().unwrap_or_default();
     assert!(status.starts_with("Auto (blind, M = 4)"), "{status}");
     let q = h.w.chp.unwrap();
