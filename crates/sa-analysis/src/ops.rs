@@ -1082,6 +1082,7 @@ impl Operation {
         let mut out_sr = sr;
         let mut isd_carrier: Option<f64> = None;
         let mut isd_br: Option<Param> = None;
+        let mut isd_n_ary: Option<u32> = None;
         // Every frequency moves by this (Shift, Shift band down, Shift & resample, I/Q → Real):
         // the RF centre (F-11) moves the other way.
         let mut freq_move = 0.0;
@@ -1488,6 +1489,9 @@ impl Operation {
                 // The output is at baseband: the carrier becomes the residual offset.
                 carrier = Box::new(|_| None);
                 isd_carrier = Some(df);
+                // The n-Ary the corrector worked with (PSK / π/4-DQPSK; QAM keeps the
+                // parent's).
+                isd_n_ary = ses.params().output_n_ary();
                 // Br (the re-timing clock) and the residual carrier are intrinsic to the
                 // output: the session's Br / Sc never replace them.
                 isd_br = Some(Param::new(
@@ -1607,7 +1611,7 @@ impl Operation {
                     .carrier
                     .and_then(|c| carrier(c.value).map(|v| Param::new(v, c.source))),
             },
-            n_ary: parent.n_ary,
+            n_ary: isd_n_ary.or(parent.n_ary),
             rf_centre: parent.rf_centre.and_then(|c| match self.kind {
                 // The frequency axis is kept…
                 OpKind::Filter

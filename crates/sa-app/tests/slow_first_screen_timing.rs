@@ -101,6 +101,8 @@ fn first_screen_10min_48k_end_to_end() {
         }
     }
     let _ = std::fs::remove_dir_all(&d);
+    // About 21 ms on the reference Mac (2026-12, release), far under the limit: the shared CI
+    // runners (about 3× slower) need no looser bound.
     assert!(
         worst < Duration::from_millis(300),
         "first screen {worst:?} ≥ 300 ms"

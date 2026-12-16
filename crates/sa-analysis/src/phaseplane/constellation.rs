@@ -56,19 +56,6 @@ impl ConstellationKind {
         }
     }
 
-    /// Modulation order (symbols of the alphabet) for [`sa_core::SignalParams::n_ary`]: the
-    /// n-Ary `n_ary` for PSK, 4 for π/4-DQPSK (4-ary phase steps on 8 points), 16 / 32 / 64
-    /// for QAM.
-    pub fn symbol_order(self, n_ary: u32) -> u32 {
-        match self {
-            ConstellationKind::Psk => n_ary,
-            ConstellationKind::Pi4Dqpsk => 4,
-            ConstellationKind::Qam16 => 16,
-            ConstellationKind::Qam32 => 32,
-            ConstellationKind::Qam64 => 64,
-        }
-    }
-
     /// Parse a name (`psk`, `qam16`, `qam-16`, …).
     pub fn parse(s: &str) -> Option<ConstellationKind> {
         match s
@@ -342,21 +329,6 @@ impl Constellation {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn symbol_order_per_kind() {
-        for n in [1, 2, 4, 8] {
-            assert_eq!(ConstellationKind::Psk.symbol_order(n), n);
-        }
-        for k in [
-            ConstellationKind::Qam16,
-            ConstellationKind::Qam32,
-            ConstellationKind::Qam64,
-        ] {
-            assert_eq!(k.symbol_order(2), Constellation::new(k, 2).order(), "{k:?}");
-        }
-        assert_eq!(ConstellationKind::Pi4Dqpsk.symbol_order(2), 4);
-    }
 
     #[test]
     fn psk_points_decisions_and_gray() {

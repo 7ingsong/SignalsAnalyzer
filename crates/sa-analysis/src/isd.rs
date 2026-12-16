@@ -143,6 +143,20 @@ impl IsdParams {
         Constellation::new(self.kind, self.n_ary)
     }
 
+    /// n-Ary the corrector's output document records ([`sa_core::SignalParams::n_ary`]), the
+    /// same in the app and in `sa op isd-correct`: the PSK n-Ary (2 and up), 4 for π/4-DQPSK.
+    /// `None` (the parent's n-Ary stays) for QAM — `n_ary` is PhasePlane's PSK n-Ary and is
+    /// copied into every derived document, so a QAM order there would open PhasePlane as
+    /// PSK-16 / PSK-32; the family lives in the operation's `isd.kind` demodulation hint —
+    /// and for n-Ary 1 (carrier only).
+    pub fn output_n_ary(&self) -> Option<u32> {
+        match self.kind {
+            ConstellationKind::Psk => (self.n_ary >= 2).then_some(self.n_ary),
+            ConstellationKind::Pi4Dqpsk => Some(4),
+            ConstellationKind::Qam16 | ConstellationKind::Qam32 | ConstellationKind::Qam64 => None,
+        }
+    }
+
     /// Mode label, e.g. `"AM + X^8"`.
     pub fn mode_label(&self) -> String {
         match (self.am, self.xn) {
@@ -1968,6 +1982,29 @@ fn residual_freq(y: &[C64], m: u32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The n-Ary an output document records: PSK n-Ary ≥ 2, 4 for π/4-DQPSK, none for QAM
+    /// (PhasePlane would take a QAM order as a PSK n-Ary) and n-Ary 1.
+    #[test]
+    fn output_n_ary_per_kind() {
+        let p = |kind, n_ary| IsdParams {
+            kind,
+            n_ary,
+            ..IsdParams::default()
+        };
+        for n in [2, 4, 8, 16] {
+            assert_eq!(p(ConstellationKind::Psk, n).output_n_ary(), Some(n));
+        }
+        assert_eq!(p(ConstellationKind::Psk, 1).output_n_ary(), None);
+        assert_eq!(p(ConstellationKind::Pi4Dqpsk, 2).output_n_ary(), Some(4));
+        for k in [
+            ConstellationKind::Qam16,
+            ConstellationKind::Qam32,
+            ConstellationKind::Qam64,
+        ] {
+            assert_eq!(p(k, 16).output_n_ary(), None, "{k:?}");
+        }
+    }
 
     #[test]
     fn residual_frequency_of_rotating_qpsk() {

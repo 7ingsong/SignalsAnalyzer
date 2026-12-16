@@ -1370,11 +1370,10 @@ pub fn run_isd_output(
         Some(sr / sa_analysis::isd::OUTPUT_SPS),
         sa_core::ParamSource::Derived,
     );
-    // The n-Ary (PSK / QAM order) the corrector worked with, as the other derived documents
-    // keep theirs (an n-Ary 1 "carrier only" keeps the parent's).
-    let order = p.kind.symbol_order(p.n_ary);
-    if order >= 2 {
-        params.n_ary = Some(order);
+    // The n-Ary the corrector worked with, as `sa op isd-correct` records it (PSK /
+    // π/4-DQPSK; QAM and n-Ary 1 keep the parent's).
+    if let Some(n) = p.output_n_ary() {
+        params.n_ary = Some(n);
     }
     let op = OpRecord::new(
         OpKind::IsdCorrect.name(),
@@ -2274,10 +2273,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The ISD corrector's output document keeps the n-Ary (PSK / QAM order) of the analysis
-    /// the corrector ran with, as the other derived documents keep their parameters; Br and
-    /// the residual carrier are its own (`Derived`), the rest is the parent's. An n-Ary 1
-    /// ("carrier only") keeps the parent's n-Ary.
+    /// The ISD corrector's output document keeps the PSK n-Ary the corrector ran with (4 for
+    /// π/4-DQPSK), as `sa op isd-correct` does; Br and the residual carrier are its own
+    /// (`Derived`), the rest is the parent's. QAM (the family is the op's `isd.kind` hint: a
+    /// QAM order in `n_ary` would open PhasePlane as PSK-16) and n-Ary 1 ("carrier only")
+    /// keep the parent's n-Ary.
     #[test]
     fn isd_output_keeps_the_n_ary() {
         use sa_analysis::isd::{IsdParams, IsdSession};
@@ -2306,7 +2306,8 @@ mod tests {
         for (kind, n, want) in [
             (ConstellationKind::Psk, 4, Some(4)),
             (ConstellationKind::Psk, 8, Some(8)),
-            (ConstellationKind::Qam16, 16, Some(16)),
+            (ConstellationKind::Qam16, 16, Some(2)),
+            (ConstellationKind::Pi4Dqpsk, 4, Some(4)),
             (ConstellationKind::Psk, 1, Some(2)),
         ] {
             let ip = IsdParams {

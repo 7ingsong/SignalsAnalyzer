@@ -1,8 +1,8 @@
 //! Follow-up of #36 (V-17 / V-11): the Y zoom is never zoomed out past the whole record at
 //! the raster's current height, but that clamp is applied when drawing and mapping
-//! ([`VmwPanel::y_zoom`]), not stored. Opening and closing the `More ▾` panel or resizing the
-//! window changes the raster's height; afterwards the user's zoom comes back and a raster
-//! zoomed out over the whole record fills the raster's height again.
+//! ([`VmwPanel::y_zoom`]), not stored. Zoomed out over the whole record (the wheel stopped at
+//! it), the raster keeps the whole record at every height (the `More ▾` panel opened or
+//! closed, the window resized); a zoom the user chose comes back once the raster has room.
 
 use super::*;
 use eframe::egui::{Event, Modifiers, Pos2, RawInput, Rect, vec2};
@@ -20,6 +20,7 @@ struct Rig {
     p: VmwPanel,
     /// Window size (points).
     size: egui::Vec2,
+    sig: Signal,
 }
 
 impl Rig {
@@ -32,6 +33,7 @@ impl Rig {
             time: 0.0,
             p: VmwPanel::new(1, &s, 0, Some(TS), 0.0),
             size: vec2(1400.0, 900.0),
+            sig: s,
         };
         r.settle();
         r
@@ -67,15 +69,20 @@ impl Rig {
 
     /// Alt + wheel out over the raster until the whole record is shown.
     fn zoom_all_out(&mut self) {
+        self.alt_wheel(-3000.0, 30);
+    }
+
+    /// `n` Alt + wheel steps of `d` points over the raster (Y zoom, V-11).
+    fn alt_wheel(&mut self, d: f32, n: usize) {
         let c = self.p.raster_rect().center();
-        for _ in 0..30 {
+        for _ in 0..n {
             let m = Modifiers::ALT;
             self.frame(vec![
                 Event::ModifiersChanged(m),
                 Event::PointerMoved(c),
                 Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
-                    delta: vec2(0.0, -3000.0),
+                    delta: vec2(0.0, d),
                     phase: egui::TouchPhase::Move,
                     source: egui::MouseWheelSource::Unknown,
                     modifiers: m,
@@ -123,79 +130,103 @@ impl Rig {
     }
 }
 
-/// More opened, then closed: zoomed out over the whole record with the panel open (a shorter
-/// raster), the raster gets the full height back once it closes — and back the panel's
-/// zoom once it opens again (no ratchet).
+/// More opened, then closed, zoomed out over the whole record once (with the panel closed):
+/// the whole record stays in the raster at both heights, without zooming again.
 #[test]
-fn more_open_close_keeps_the_zoom() {
+fn more_open_close_keeps_the_whole_record() {
     let mut r = Rig::new();
     let h_full = r.h();
-    // Zoomed out with More closed.
     r.zoom_all_out();
+    assert!(r.p.y_fit());
     r.assert_whole_record_fills("More closed");
     let z_full = r.p.y_zoom();
-    // More open: a shorter raster.
-    r.p.apply_kv("more", "1");
-    r.settle();
-    let h_more = r.h();
-    assert!(
-        h_more < h_full,
-        "the More panel takes height ({h_more} vs {h_full})"
-    );
-    // Zoomed out over the whole record in the shorter raster.
-    r.zoom_all_out();
-    r.assert_whole_record_fills("More open");
-    let z_more = r.p.y_zoom();
-    assert!(z_more < z_full, "more rows merge in the shorter raster");
-    // Closed: the full height again, the whole record fills it.
-    r.p.apply_kv("more", "0");
-    r.settle();
-    assert_eq!(r.h(), h_full);
-    r.assert_whole_record_fills("More closed again");
-    assert_eq!(r.p.y_zoom(), z_full);
-    // Open again: the zoom of the shorter raster comes back (it was not raised for good).
-    r.p.apply_kv("more", "1");
-    r.settle();
-    assert_eq!(r.h(), h_more);
-    r.assert_whole_record_fills("More open again");
-    assert_eq!(r.p.y_zoom(), z_more);
+    for round in 0..2 {
+        // More open: a shorter raster, more rows merge — the last rows do not drop off.
+        r.p.apply_kv("more", "1");
+        r.settle();
+        let h_more = r.h();
+        assert!(
+            h_more < h_full,
+            "the More panel takes height ({h_more} vs {h_full})"
+        );
+        r.assert_whole_record_fills(&format!("More open ({round})"));
+        assert!(
+            r.p.y_zoom() < z_full,
+            "more rows merge in the shorter raster"
+        );
+        // Closed: the full height again, the whole record fills it.
+        r.p.apply_kv("more", "0");
+        r.settle();
+        assert_eq!(r.h(), h_full);
+        r.assert_whole_record_fills(&format!("More closed ({round})"));
+        assert_eq!(r.p.y_zoom(), z_full);
+    }
 }
 
-/// The window shrunk, then grown back (and the other way round): the user's zoom stays, a
-/// raster zoomed out over the whole record fills each height.
+/// The window shrunk, then grown back (and the other way round), zoomed out over the whole
+/// record once: the whole record fills each height. A session keeps "the whole record".
 #[test]
-fn window_shrink_grow_keeps_the_zoom() {
+fn window_shrink_grow_keeps_the_whole_record() {
     let mut r = Rig::new();
     let big = r.size;
     let small = vec2(big.x, 500.0);
-    // Zoomed out in the small window.
-    r.size = small;
-    r.settle();
-    let h_small = r.h();
+    // Zoomed out in the big window, then shrunk and grown.
     r.zoom_all_out();
-    r.assert_whole_record_fills("small window");
-    let z_small = r.p.y_zoom();
-    // Grown: the clamp follows the height (no zooming out past the whole record).
+    r.assert_whole_record_fills("big window");
+    for size in [small, big, small] {
+        r.size = size;
+        r.settle();
+        r.assert_whole_record_fills(&format!("window {size:?}"));
+    }
+    let h_small = r.h();
+    // Zoomed out again in the small window (nothing to do: already fitted), then grown.
+    r.zoom_all_out();
     r.size = big;
     r.settle();
     assert!(r.h() > h_small);
     r.assert_whole_record_fills("grown");
-    assert!(r.p.y_zoom() > z_small);
-    // Shrunk back: the small window's zoom again.
-    r.size = small;
-    r.settle();
-    assert_eq!(r.h(), h_small);
-    r.assert_whole_record_fills("shrunk back");
-    assert_eq!(r.p.y_zoom(), z_small);
-    // The session keeps the user's zoom, not the clamp of one height.
+    // The session keeps "the whole record", not the zoom of one height.
     let st = r.p.session_state();
-    assert_eq!(st.y_zoom, Some(z_small));
-    // Zoom: full reset goes to the preset from any of them (V-16).
-    r.size = big;
-    r.settle();
+    let mut q = VmwPanel::new(2, &r.sig, 0, Some(TS), 0.0);
+    q.restore_session(&st);
+    assert!(q.y_fit(), "restored: zoomed out over the whole record");
+    // Zoom: full reset goes to the preset (V-16) and ends the fit.
     r.p.full_reset();
     r.settle();
+    assert!(!r.p.y_fit());
     assert_eq!((r.p.yzoom, r.p.y_zoom(), r.p.merge()), (2.0, 2.0, 1));
+}
+
+/// A zoom in ends the fit; a zoom the user chose (not the whole record) is kept across
+/// height changes: raised only while the raster is too tall for it, back after (no ratchet).
+#[test]
+fn zoom_in_ends_the_fit_and_a_chosen_zoom_survives_resizes() {
+    let mut r = Rig::new();
+    r.zoom_all_out();
+    assert!(r.p.y_fit());
+    let z_fit = r.p.y_zoom();
+    r.alt_wheel(200.0, 1);
+    assert!(!r.p.y_fit(), "a zoom in ends the fit");
+    assert!(r.p.y_zoom() > z_fit);
+    // A chosen zoom: the whole record's zoom of a small window.
+    let small = vec2(1400.0, 500.0);
+    r.size = small;
+    r.settle();
+    let z = r.p.y_min(SECS, r.h());
+    r.p.apply_kv("yzoom", &z.to_string());
+    r.settle();
+    assert!(!r.p.y_fit());
+    assert_eq!(r.p.y_zoom(), z);
+    r.size = vec2(1400.0, 900.0);
+    r.settle();
+    assert!(
+        r.p.y_zoom() > z,
+        "raised to the taller raster's whole record"
+    );
+    r.size = small;
+    r.settle();
+    assert_eq!(r.p.y_zoom(), z, "the chosen zoom again");
+    assert_eq!(r.p.session_state().y_zoom, Some(z));
 }
 
 /// A zoom in (≥ 1 px per row) is never touched by the clamp, whatever the height.

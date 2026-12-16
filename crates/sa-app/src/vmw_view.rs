@@ -125,6 +125,10 @@ pub const X_MAX_LINES: f64 = 8.0;
 const X_MIN_SAMPLES: f64 = 8.0;
 /// Largest Y zoom (V-11), pixels per row.
 pub const Y_MAX_PX: f64 = 40.0;
+/// Y zoom a session stores for "zoomed out over the whole record" ([`VmwPanel::y_zoom`]):
+/// below the whole-record zoom of any raster (merges are capped at 1e9 rows), so a session
+/// read by an older version shows the whole record too.
+const Y_FIT: f64 = 1e-9;
 /// Colour of the row markers (V-12).
 const ROW_MK: Color32 = Color32::from_rgb(240, 200, 60);
 /// Colour of the `TS` multiples on the X scale (V-10).
@@ -426,6 +430,10 @@ pub struct VmwPanel {
     /// Smallest Y zoom at the raster's current height (the whole record, [`VmwPanel::y_min`]),
     /// set each frame; 0 before the first frame.
     y_floor: f64,
+    /// Zoomed out over the whole record (the wheel stopped at [`Self::y_floor`]): the Y zoom
+    /// follows the floor of every raster height (More panel, window size) until a zoom in,
+    /// a `Y scale` preset or a reset.
+    y_fit: bool,
     combine: Combine,
     /// Vertical wheel pan not yet a whole row (points).
     pan_acc: f32,
@@ -686,6 +694,7 @@ impl VmwPanel {
             xv: (0.0, 1.0),
             yzoom: 2.0,
             y_floor: 0.0,
+            y_fit: false,
             combine: Combine::Mean,
             pan_acc: 0.0,
             rmarks: None,
@@ -724,7 +733,11 @@ impl VmwPanel {
             levels: (!self.auto_levels).then_some(self.levels),
             mult: self.mult,
             x_view: (self.xv != (0.0, 1.0)).then_some(self.xv),
-            y_zoom: (self.yzoom != f64::from(self.row_px)).then_some(self.yzoom),
+            y_zoom: if self.y_fit {
+                Some(Y_FIT)
+            } else {
+                (self.yzoom != f64::from(self.row_px)).then_some(self.yzoom)
+            },
             combine: self.combine,
             row_markers: self.rmarks,
         }
@@ -757,6 +770,8 @@ impl VmwPanel {
             Some(z) if fin(z) && z > 0.0 => z.min(Y_MAX_PX),
             _ => f64::from(self.row_px),
         };
+        // A zoom at or below [`Y_FIT`]: zoomed out over the whole record.
+        self.y_fit = self.yzoom <= Y_FIT;
         self.xv = match s.x_view {
             Some((a, w)) if fin(a) && fin(w) && w > 0.0 => {
                 let (lo, hi) = crate::plot_util::clamp_range(
@@ -904,6 +919,7 @@ impl VmwPanel {
     pub fn set_y_scale(&mut self, n: u32) {
         self.row_px = n.clamp(1, 10);
         self.yzoom = f64::from(self.row_px);
+        self.y_fit = false;
     }
 
     /// Data rows merged into one pixel row (V-11): 1 from 1 px per row up, else the nearest
@@ -920,9 +936,20 @@ impl VmwPanel {
     /// The Y zoom drawn and mapped: the user's zoom, never zoomed out past the whole record at
     /// the raster's current height (a session, a longer TS or strobe step, a shorter raster).
     /// The clamp is not stored, so the user's zoom comes back when the raster grows again
-    /// (the More panel closed, the window enlarged).
+    /// (the More panel closed, the window enlarged). Zoomed out over the whole record
+    /// ([`Self::y_fit`]): the whole record at the current height, whatever it is.
     pub fn y_zoom(&self) -> f64 {
-        self.yzoom.max(self.y_floor)
+        if self.y_fit && self.y_floor > 0.0 {
+            self.y_floor
+        } else {
+            self.yzoom.max(self.y_floor)
+        }
+    }
+
+    /// Zoomed out over the whole record at every raster height (tests).
+    #[cfg(test)]
+    pub fn y_fit(&self) -> bool {
+        self.y_fit
     }
 
     /// Points per data row (V-11): the Y zoom, `1 / merge` when rows merge.
@@ -1014,7 +1041,17 @@ impl VmwPanel {
             let py = f64::from((p.y - rect.top()).clamp(0.0, rect.height()));
             let before = py / f64::from(self.row_h());
             self.y_floor = self.y_min(dur, rect.height());
-            self.yzoom = (self.y_zoom() * w.zoom_y).clamp(self.y_floor, Y_MAX_PX);
+            let z = self.y_zoom() * w.zoom_y;
+            if w.zoom_y < 1.0 && z <= self.y_floor {
+                // Out to the whole record: it stays fitted when the raster's height changes.
+                self.y_fit = true;
+                self.yzoom = self.y_floor;
+            } else {
+                if w.zoom_y > 1.0 {
+                    self.y_fit = false;
+                }
+                self.yzoom = z.clamp(self.y_floor, Y_MAX_PX);
+            }
             let after = py / f64::from(self.row_h());
             self.pan_rows((before - after).round(), dur);
             self.pan_acc = 0.0;
@@ -1073,7 +1110,10 @@ impl VmwPanel {
             ("detune", Some(f)) => self.fine = f,
             ("step", Some(s)) => self.step = (s as u32).clamp(1, 1000),
             ("rows" | "row_px", Some(r)) => self.set_y_scale((r as u32).clamp(1, 10)),
-            ("yzoom", Some(z)) if z > 0.0 => self.yzoom = z.min(Y_MAX_PX),
+            ("yzoom", Some(z)) if z > 0.0 => {
+                self.yzoom = z.min(Y_MAX_PX);
+                self.y_fit = false;
+            }
             ("xview", _) => {
                 let mut it = v.split(',').filter_map(|s| s.trim().parse::<f64>().ok());
                 if let (Some(a), Some(w)) = (it.next(), it.next()) {
@@ -1218,7 +1258,7 @@ impl VmwPanel {
                 .selected_text(self.y_scale_text())
                 .show_ui(ui, |ui| {
                     for n in 1..=10u32 {
-                        let on = self.yzoom == f64::from(n);
+                        let on = !self.y_fit && self.yzoom == f64::from(n);
                         if ui.selectable_label(on, format!("Y scale - {n}")).clicked() {
                             self.set_y_scale(n);
                         }
@@ -1294,7 +1334,9 @@ impl VmwPanel {
     /// Text of the Y scale combo: the preset `Y scale - N`, or the zoom (V-11).
     fn y_scale_text(&self) -> String {
         match self.merge() {
-            1 if self.yzoom == f64::from(self.row_px) => format!("Y scale - {}", self.row_px),
+            1 if !self.y_fit && self.yzoom == f64::from(self.row_px) => {
+                format!("Y scale - {}", self.row_px)
+            }
             1 => format!("Y scale - {:.1}", self.row_h()),
             m => format!("Y scale - 1/{m}"),
         }
@@ -1439,7 +1481,7 @@ impl VmwPanel {
         });
         if ui
             .add_enabled(
-                self.xv != (0.0, 1.0) || self.yzoom != f64::from(self.row_px),
+                self.xv != (0.0, 1.0) || self.y_fit || self.yzoom != f64::from(self.row_px),
                 egui::Button::new("Zoom: X 0…TS, Y scale preset"),
             )
             .clicked()
@@ -1596,8 +1638,6 @@ impl VmwPanel {
             });
             self.apply_wheel(w, p, rect, dur);
         }
-        // The floor again: TS / strobe step may have changed in this frame's widgets.
-        self.y_floor = self.y_min(dur, rect.height());
         // Right scroll bar: shift relative to zero = both colour levels move (V-6).
         self.level_bar(
             ui,
@@ -1737,6 +1777,7 @@ impl VmwPanel {
     /// Y back to the `Y scale - N` preset (V-11: a double-click on the Y scale; V-16).
     fn reset_y(&mut self) {
         self.yzoom = f64::from(self.row_px);
+        self.y_fit = false;
     }
 
     /// `Zoom: full reset` (V-16): X = 0…TS and Y = the `Y scale` preset, the two per-axis
