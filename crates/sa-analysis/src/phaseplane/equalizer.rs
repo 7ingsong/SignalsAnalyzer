@@ -361,6 +361,9 @@ pub struct Equalizer {
     psum: f64,
     /// The state kept over a long fade of noise ([`Equalizer::save`]).
     saved: Option<Box<EqSaved>>,
+    /// Restarts so far (taps back to the centre spike: a divergence or a reset), the
+    /// acquisition counter of the probe training ([`super::probe`]) starts over on each.
+    generation: u64,
 }
 
 /// Equalizer state kept over a long fade of noise: taps, mode, running MER, input power.
@@ -413,6 +416,7 @@ impl Equalizer {
             warm: 0,
             psum: 0.0,
             saved: None,
+            generation: 0,
         };
         e.reset_taps();
         e.clear();
@@ -496,6 +500,7 @@ impl Equalizer {
 
     /// After a divergence: centre spike, CMA, running MER cleared.
     fn restart(&mut self) {
+        self.generation += 1;
         self.reset_taps();
         self.mode = EqMode::Cma;
         self.in_mode = 0;
@@ -612,6 +617,25 @@ impl Equalizer {
         out.extend(self.line.iter().map(|t| t.x));
     }
 
+    /// The taps may adapt on the delay line now: after the warm-up, no strobe of a fade in
+    /// the line, no outlier (a strobe 20 dB above the running input power, or the line
+    /// 20 dB below it). The guards of [`Self::adapt`], also used by the probe training.
+    pub(crate) fn can_adapt(&self) -> bool {
+        if self.warm < EQ_WARMUP || self.line.iter().any(|t| t.faded) {
+            return false;
+        }
+        let p: f64 = self.line.iter().map(|t| t.x.norm_sqr()).sum();
+        !self.pin.is_some_and(|m| {
+            self.line.iter().any(|t| t.x.norm_sqr() > EQ_OUTLIER * m)
+                || p < m * self.w.len() as f64 / EQ_OUTLIER
+        })
+    }
+
+    /// Restarts so far (divergences and resets: the taps back to the centre spike).
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// Data-aided normalized LMS step on a known symbol (probe training, P-58): the delay
     /// line `x` that made an output, the derotation `rot` it had and the reference `a` (in
     /// the derotated domain). Returns `true` on divergence (taps reset as in [`Self::adapt`]).
@@ -666,20 +690,10 @@ impl Equalizer {
         // while either passes (the MER and the mode stay too).
         // Warm-up: the input AGC (and its power watchdog) settles first; CMA's error grows
         // with the cube of the level, so a level far from 1 would throw the taps away.
-        if self.warm < EQ_WARMUP {
-            return false;
-        }
-        // Fade guard: hold while a strobe of a fade is in the line.
-        if self.line.iter().any(|t| t.faded) {
+        if !self.can_adapt() {
             return false;
         }
         let p: f64 = self.line.iter().map(|t| t.x.norm_sqr()).sum();
-        if let Some(m) = self.pin
-            && (self.line.iter().any(|t| t.x.norm_sqr() > EQ_OUTLIER * m)
-                || p < m * self.w.len() as f64 / EQ_OUTLIER)
-        {
-            return false;
-        }
         let a = C64::new(f64::from(a.re), f64::from(a.im));
         let z = y * rot;
         let ed = z - a;

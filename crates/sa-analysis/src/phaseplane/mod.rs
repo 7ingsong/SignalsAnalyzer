@@ -1761,8 +1761,10 @@ impl SymbolSync {
         if let Some(e) = &mut self.eq {
             e.clear();
         }
+        // The probe figures are those of the last pass (the one shown).
         if let Some(t) = &mut self.eq_probe {
             t.clear();
+            t.new_pass();
         }
         if self.p.non_stop && self.count > 0 && self.count <= self.p.max_symbols {
             // AutoReset: the tracked values step back to the entered ones (the value before
@@ -3112,6 +3114,10 @@ impl SymbolSync {
             };
             if old > 0.0 && old.is_finite() {
                 eq.scale_line(self.gain / old);
+                // The delay lines kept for the probe training follow the new gain too.
+                if let Some(t) = self.eq_probe.as_mut() {
+                    t.scale_lines(self.gain / old);
+                }
             }
             if noise {
                 // A long fade of noise taken as the level: keep the last burst's taps.
@@ -3211,7 +3217,7 @@ impl SymbolSync {
         }
         // Probe training (P-57…P-60): search this output, train on a probe found.
         if let (Some(eq), Some(tr)) = (self.eq.as_mut(), self.eq_probe.as_mut()) {
-            let ok = adapt && c.real && !c.silent && !eq.held();
+            let ok = adapt && c.real && !c.silent && eq.can_adapt();
             let (was, resets) = (eq.mode(), eq.resets());
             tr.push(eq, y * rot, rot, ok, n);
             if eq.resets() > resets {

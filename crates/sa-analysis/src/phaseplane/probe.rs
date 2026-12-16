@@ -22,41 +22,50 @@
 //! * **Learned** ([`ProbeSymbols::learn`], the app's `From selection…`, `sa demod
 //!   --learn-probe`): the decided symbols of a clean selected stretch (32…256 symbols) become
 //!   the probe, e.g. the 112-symbol BPSK probe of a QAM modem whose sequence is not
-//!   published. A JSON file (`sa demod --probe FILE`) gives the same (`null` entries are
-//!   unknown symbols, skipped).
+//!   published; symbols on which the selection's other occurrences in the result disagree
+//!   (data caught in the selection) become unknown. A JSON file (`sa demod --probe FILE`)
+//!   gives the same (`null` entries are unknown symbols, skipped; a file whose power is more
+//!   than [`PROBE_POWER_TOL_DB`] off is scaled to unit power, [`ProbeSymbols::normalized`]).
 //!
 //! # Locating the probe
 //! Every equalizer output is correlated against the probe: per run of known symbols (cut
 //! into chunks of at most [`PROBE_CHUNK`]) `C_s = Σ z·p*` on the derotated outputs `z`, the
 //! detection metric `ρ = Σ|C_s| / √(Σ|z|²·Σ|p|²)` (0…1, phase-blind within a chunk, so a
 //! carrier loop that is still slipping does not hide it). A position is a **hit** when
-//! `ρ` reaches the threshold ([`Probe::threshold`]: 0.5, raised for short probes so that
-//! data alone crosses it with a probability of about 10⁻¹⁰ per symbol) and stays the
-//! largest for half a probe span more symbols (at least [`PROBE_GUARD`]: the STANAG 4285
-//! sync sequence repeats after 31 symbols, so ρ has a side peak of ≈ 0.55 a period before
-//! the true one); hits are at least half a probe apart.
+//! `ρ` reaches the threshold ([`Probe::threshold`]: at least 0.5, set so that data alone
+//! reaches it with a probability of at most [`PROBE_PFA`] per position — a bound, from the
+//! Gamma tail of `Σ|C_s|²/n_s`; one chunk of 32 symbols needs 0.85, the S4285 probe 0.53),
+//! the chunks that agree on their own (normalized `|C_s|` ≥ [`PROBE_CHUNK_AGREE`]) hold at
+//! least [`PROBE_AGREE`] of the known symbols, and `ρ` stays the largest for half a probe
+//! span more symbols (at least [`PROBE_GUARD`]: the STANAG 4285 sync sequence repeats after
+//! 31 symbols, so ρ has a side peak of ≈ 0.55 a period before the true one); hits are at
+//! least half a probe apart.
 //!
 //! # Training on a hit
 //! The **phase ambiguity** of the decisions (the carrier loop locks onto any of the
-//! constellation's `2π/symmetry` rotations) is resolved by the coherent correlation's phase
-//! `arg Σ_s C_s`, rounded to the nearest rotation; a hit whose chunks disagree in phase
-//! (`|Σ C_s| < 0.7·Σ|C_s|`: the carrier loop is not locked) is counted but not trained on.
-//! The references `a_k = p_k·e^{jφ}` then match the decisions of a correct lock, so the
-//! training never fights the carrier loop. Each known symbol of the occurrence is trained
-//! on again, from the equalizer input it had (the delay line kept with it), in normalized
-//! data-aided LMS: `e = (y·e^{−jθ} − a)·e^{jθ}`, `w ← w − μ_t·e·x*/‖x‖²` with
-//! `μ_t =` [`PROBE_MU`] (at least the entered μ; [`PROBE_EPOCHS`] passes over the first
-//! trained hit, one fewer over each next, at least one); then the
-//! equalizer continues in decision-directed LMS ([`super::Equalizer::force_lms`]). The MER
-//! of the probe symbols before the training (the received outputs against the references) is
-//! the probe's read-out.
+//! constellation's `2π/symmetry` rotations) is resolved per chunk: `arg C_s` rounded to the
+//! nearest rotation. The hit's rotation is the one with the largest `Σ|C_s|` among the
+//! agreeing chunks, and only the agreeing chunks at that rotation are trained on (a carrier
+//! slip inside the probe, or data caught in a learned probe, is left out). The references
+//! `a_k = p_k·e^{jφ}` match the decisions of a correct lock, so the training never fights
+//! the carrier loop. Each such known symbol is trained on again, from the equalizer input it
+//! had (the delay line kept with it, rescaled when the input gain jumps to a new level), in
+//! normalized data-aided LMS: `e = (y·e^{−jθ} − a)·e^{jθ}`, `w ← w − μ_t·e·x*/‖x‖²` with
+//! `μ_t =` [`PROBE_MU`] (at least the entered μ, at most [`PROBE_MU_MAX`]), only where the
+//! equalizer itself may adapt (warm-up, fade and outlier guards). [`PROBE_EPOCHS`] passes go
+//! over the first trained hit after every (re)start of the equalizer, one fewer over each
+//! next, at least one. Then the equalizer continues in decision-directed LMS
+//! ([`super::Equalizer::force_lms`]); a training that diverges leaves it restarted in CMA.
+//! The MER of the trained probe symbols before the training (the received outputs against
+//! the references) is the probe's read-out; the figures are those of the last pass.
 //!
 //! **Accuracy target** (unit tests, sa-gen STANAG-4285-like 8-PSK, RRC 0.35, 2400 Bd at
-//! 8 kHz through `h = [1, 0.5∠1.2, 0.3∠−2.5]`, 15…25 dB): every frame's probe is found
-//! (hits ≥ 95 % of the frames, none on data without a probe), the trained equalizer's MER
-//! over the run is at least 1 dB above blind CMA → LMS and it reaches its final MER within
-//! 2 frames of the first hit instead of thousands of symbols; at every 45° rotation of the
-//! signal the reported rotation steps by 45°.
+//! 8 kHz through `h = [1, 0.5∠1.2, 0.3∠−2.5]`, 15…25 dB, 60 frames): the probe is found and
+//! trained in at least 56 of the 59 whole frames and never in data without it, the MER over
+//! symbols 1024…4096 is at least 1.5 dB above blind CMA → LMS, the block MER (256 symbols)
+//! settles within 1 dB of its final value by block 8 (blind: 12 or later), and the final
+//! MER is not more than 0.2 dB below blind's; at every 45° rotation of the signal the
+//! decided known symbols are the probe turned by the reported rotation.
 
 use std::collections::VecDeque;
 use std::f64::consts::TAU;
@@ -65,7 +74,7 @@ use sa_core::Complex32;
 use sa_dsp::fir::C64;
 use serde::{Deserialize, Serialize};
 
-use super::{Constellation, ConstellationKind, Equalizer, Symbol};
+use super::{Constellation, ConstellationKind, Equalizer};
 
 /// Most symbols of a probe (span, known and unknown).
 pub const PROBE_MAX: usize = 256;
@@ -77,17 +86,30 @@ pub const PROBE_CHUNK: usize = 32;
 pub const PROBE_GUARD: usize = 8;
 /// Lowest detection threshold of `ρ`.
 pub const PROBE_THRESHOLD: f64 = 0.5;
-/// Training step size (normalized LMS) on the probe symbols.
+/// Bound on the probability that data alone reaches the threshold, per position and
+/// hypothesis ([`Probe::threshold`]).
+pub const PROBE_PFA: f64 = 1e-10;
+/// Training step size (normalized LMS) on the probe symbols (at least the entered μ, at
+/// most [`PROBE_MU_MAX`]).
 pub const PROBE_MU: f64 = 0.1;
+/// Largest training step.
+pub const PROBE_MU_MAX: f64 = 0.25;
 /// A chunk agrees when its own normalized correlation `|C_s| / √(Σ|z|²·Σ|p|²)` reaches this.
 pub const PROBE_CHUNK_AGREE: f64 = 0.5;
 /// Share of the known symbols in agreeing chunks needed for a hit (a side peak of a
 /// repeated part, e.g. the STANAG 4285 sync shifted by its period, has only that part).
 pub const PROBE_AGREE: f64 = 0.75;
-/// Passes over the first trained hit (one fewer on each next, at least one).
+/// Passes over the first trained hit after a (re)start of the equalizer (one fewer on each
+/// next, at least one).
 pub const PROBE_EPOCHS: usize = 4;
-/// Coherence `|Σ C_s| / Σ|C_s|` needed to train on a hit.
-pub const PROBE_COHERENCE: f64 = 0.7;
+/// A learned symbol is kept when the decisions agree with it in at least this share of the
+/// probe's other occurrences in the result ([`ProbeSymbols::learn`]).
+pub const LEARN_REPEAT: f64 = 0.5;
+/// Symbols searched on each side of the selection for other occurrences of a learned probe.
+pub const LEARN_SEARCH: usize = 50_000;
+/// A file probe whose known symbols' mean power is further than this from 1 (dB) is
+/// scaled to unit power ([`ProbeSymbols::normalized`]).
+pub const PROBE_POWER_TOL_DB: f64 = 3.0;
 /// Most hits kept in the report (thinned evenly beyond).
 pub const PROBE_MAX_HITS: usize = 4096;
 
@@ -159,7 +181,8 @@ static PROBES: std::sync::LazyLock<std::sync::Mutex<Vec<std::sync::Arc<ProbeSymb
 
 /// A probe in the demodulator's parameters: a `Copy` handle of interned [`ProbeSymbols`]
 /// (so [`super::DemodParams`] stays small and `Copy`); equal handles are equal symbols.
-/// Serialized as its symbols (sessions, `--save-probe`), interned again on load.
+/// Serialized as its symbols (sessions, `--save-probe`), interned again on load. The handle
+/// is process-local: its index means nothing in another run and must never be persisted.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ProbeId(usize);
 
@@ -206,6 +229,10 @@ pub struct Learned {
     pub mer_db: f64,
     /// The MER is below the equalizer's CMA → LMS threshold: some decisions may be wrong.
     pub noisy: bool,
+    /// Other occurrences of the selection found in the result (by the decisions).
+    pub repeats: usize,
+    /// Selected symbols dropped (made unknown) because they do not repeat there (data).
+    pub dropped: usize,
 }
 
 impl ProbeSymbols {
@@ -271,8 +298,34 @@ impl ProbeSymbols {
         self.syms.clone()
     }
 
+    /// The known symbols scaled to unit mean power when their power is further than
+    /// [`PROBE_POWER_TOL_DB`] from 1 (a probe file written on another scale would train the
+    /// output to that level), with the power found in dB; `None`: kept as they are.
+    pub fn normalized(self) -> (ProbeSymbols, Option<f64>) {
+        let n = self.known().max(1) as f64;
+        let p = self
+            .syms
+            .iter()
+            .flatten()
+            .map(|v| f64::from(v.norm_sqr()))
+            .sum::<f64>()
+            / n;
+        let db = 10.0 * p.log10();
+        if !(db.is_finite() && db.abs() > PROBE_POWER_TOL_DB) {
+            return (self, None);
+        }
+        let k = (1.0 / p.sqrt()) as f32;
+        let syms = self.syms.iter().map(|v| v.map(|v| v * k)).collect();
+        (ProbeSymbols { syms }, Some(db))
+    }
+
     /// Learn a probe from a demodulation (the app's `From selection…`): the decided points of
-    /// the stored symbols of the last pass whose record sample lies in `[s, e)`.
+    /// the stored symbols of the last pass whose record sample lies in `[s, e)`. The
+    /// selection's other occurrences in the result (up to [`LEARN_SEARCH`] symbols on each
+    /// side; decisions matching at any rotation of the constellation in 60 % or more of the
+    /// symbols beyond chance) vote per symbol: a symbol on which fewer than [`LEARN_REPEAT`] of
+    /// them agree is data caught in the selection and becomes unknown. Without another
+    /// occurrence all symbols are kept.
     pub fn learn(
         r: &super::DemodResult,
         (s, e): (usize, usize),
@@ -299,18 +352,38 @@ impl ProbeSymbols {
         if c.is_unmodulated() {
             return Err("n-Ary 1 makes no decisions".into());
         }
-        let syms: Vec<&Symbol> = ks.iter().map(|&k| &r.symbols[k]).collect();
-        let pts: Vec<Option<Complex32>> = syms
+        let len = ks.len();
+        if len < PROBE_MIN_KNOWN {
+            return Err(format!(
+                "a probe needs at least {PROBE_MIN_KNOWN} known symbols (got {len})"
+            ));
+        }
+        let idx: Vec<u32> = r.symbols.iter().map(|s| u32::from(s.index)).collect();
+        let sel: Vec<u32> = ks.iter().map(|&k| idx[k]).collect();
+        let (repeats, keep) = repeated(c, &idx[last..n], first - last, &sel);
+        let dropped = keep.iter().filter(|k| !**k).count();
+        let pts: Vec<Option<Complex32>> = sel
             .iter()
-            .map(|s| Some(c.point(u32::from(s.index))))
+            .zip(&keep)
+            .map(|(&i, &k)| k.then(|| c.point(i)))
             .collect();
-        let probe = ProbeSymbols::new(&pts)?.intern();
+        let probe = ProbeSymbols::new(&pts).map_err(|e| {
+            if dropped > 0 {
+                format!(
+                    "{e}: only {} of the {len} selected symbols repeat",
+                    len - dropped
+                )
+            } else {
+                e
+            }
+        })?;
         // The stored symbols carry the exact phase tune; the decisions were made before it.
         let tune = C64::from_polar(1.0, r.params.phase_offset_deg.to_radians()).conj();
         let (mut err, mut refp) = (0.0, 0.0);
-        for (s, a) in syms.iter().zip(&pts) {
-            let a = a.unwrap_or_default();
-            let z = C64::new(f64::from(s.z.re), f64::from(s.z.im)) * tune;
+        for (&k, &i) in ks.iter().zip(&sel) {
+            let a = c.point(i);
+            let z = r.symbols[k].z;
+            let z = C64::new(f64::from(z.re), f64::from(z.im)) * tune;
             err += (z - C64::new(f64::from(a.re), f64::from(a.im))).norm_sqr();
             refp += f64::from(a.norm_sqr());
         }
@@ -321,12 +394,84 @@ impl ProbeSymbols {
         };
         let switch = Equalizer::new(3, 0.02, c).switch_db();
         Ok(Learned {
-            probe,
+            probe: probe.intern(),
             first,
             mer_db,
             noisy: mer_db.is_nan() || mer_db < switch,
+            repeats,
+            dropped,
         })
     }
+}
+
+/// Other occurrences of the decided symbols `sel` (starting at `at` in `d`) in `d`, and per
+/// symbol whether at least [`LEARN_REPEAT`] of them agree (all `true` without another
+/// occurrence). See [`ProbeSymbols::learn`].
+fn repeated(c: &Constellation, d: &[u32], at: usize, sel: &[u32]) -> (usize, Vec<bool>) {
+    let len = sel.len();
+    let sym = c.symmetry().max(1);
+    // The selection turned by each rotation of the constellation.
+    let turned: Vec<Vec<u32>> = (0..sym)
+        .map(|r| {
+            let t = Complex32::from_polar(1.0, (TAU * f64::from(r) / f64::from(sym)) as f32);
+            sel.iter().map(|&i| c.decide(c.point(i) * t)).collect()
+        })
+        .collect();
+    let chance = 1.0 / f64::from(c.order().max(2));
+    let need = ((chance + (1.0 - chance) * 0.6) * len as f64).ceil() as usize;
+    let lo = at.saturating_sub(LEARN_SEARCH);
+    let hi = (at + len + LEARN_SEARCH).min(d.len());
+    let score = |o: usize| {
+        turned
+            .iter()
+            .enumerate()
+            .map(|(r, t)| {
+                (
+                    t.iter().zip(&d[o..o + len]).filter(|(a, b)| a == b).count(),
+                    r,
+                )
+            })
+            .max()
+            .unwrap_or((0, 0))
+    };
+    let mut occ: Vec<(usize, usize)> = Vec::new();
+    let mut o = lo;
+    while o + len <= hi {
+        // Not the selection itself.
+        if o + len > at && o < at + len {
+            o = at + len;
+            continue;
+        }
+        let (m, _) = score(o);
+        if m >= need {
+            // The best position within half a probe.
+            let end = (o + len / 2).min(hi - len);
+            let best = (o..=end)
+                .filter(|&q| !(q + len > at && q < at + len))
+                .map(|q| (score(q), q))
+                .max_by_key(|&((m, _), q)| (m, std::cmp::Reverse(q)))
+                .map(|((_, r), q)| (q, r));
+            if let Some((q, r)) = best {
+                occ.push((q, r));
+                o = q + len;
+                continue;
+            }
+        }
+        o += 1;
+    }
+    if occ.is_empty() {
+        return (0, vec![true; len]);
+    }
+    let keep = (0..len)
+        .map(|i| {
+            let agree = occ
+                .iter()
+                .filter(|&&(q, r)| turned[r][i] == d[q + i])
+                .count();
+            agree as f64 >= LEARN_REPEAT * occ.len() as f64
+        })
+        .collect();
+    (occ.len(), keep)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -452,23 +597,14 @@ impl Probe {
                 a = i;
             }
         }
-        let n = known.len().max(1) as f64;
-        // ρ of data alone: mean ≈ 0.886·Σ√n_s / N, standard deviation ≈ 0.463/√N; the
-        // threshold is 6.5 deviations over the mean (two hypotheses with conj_too).
-        let mean = 0.886
-            * chunks
-                .iter()
-                .map(|&(a, b)| ((b - a) as f64).sqrt())
-                .sum::<f64>()
-            / n;
-        let sd = 0.463 / n.sqrt();
+        let threshold = false_alarm_threshold(known.len(), chunks.len());
         Probe {
             name,
             span,
             known,
             chunks,
             conj_too,
-            threshold: (mean + 6.5 * sd).max(PROBE_THRESHOLD),
+            threshold,
         }
     }
 
@@ -491,7 +627,7 @@ impl Probe {
     /// conjugate.
     fn correlate(&self, z: &dyn Fn(usize) -> C64, conj: bool) -> Corr {
         let mut r = Corr::default();
-        let (mut ez, mut ep, mut agree) = (0.0, 0.0, 0);
+        let (mut ez, mut ep, mut agree, mut sum_abs) = (0.0, 0.0, 0, 0.0);
         for &(a, b) in &self.chunks {
             let (mut c, mut ez_s, mut ep_s) = (C64::new(0.0, 0.0), 0.0, 0.0);
             for &(k, p) in &self.known[a..b] {
@@ -506,25 +642,51 @@ impl Probe {
             }
             ez += ez_s;
             ep += ep_s;
-            r.sum_abs += c.norm();
-            r.coh += c;
+            sum_abs += c.norm();
         }
         let d = (ez * ep).sqrt();
         if d > 0.0 && d.is_finite() {
-            r.rho = r.sum_abs / d;
+            r.rho = sum_abs / d;
         }
         r.agree = agree as f64 / self.known.len().max(1) as f64;
         r
     }
 }
 
-/// [`Probe::correlate`]: `ρ`, the coherent sum `Σ C_s`, `Σ|C_s|` and the share of the known
-/// symbols in chunks that agree on their own.
+/// The detection threshold of `ρ` for `n` known symbols in `k` chunks: by Cauchy–Schwarz
+/// `ρ ≥ t` on data alone needs `Σ_s |C_s|²/n_s ≥ t²·n`, a sum of `k` unit exponentials for
+/// circular data of unit power, so `t = √(x/n)` with the Gamma(k) tail at `x` equal to
+/// [`PROBE_PFA`] bounds the false-alarm probability per position (one chunk: `e^{−t²n}`,
+/// 32 symbols 0.85; S4285, 128 in 6 chunks: 0.53; 112 in 4: 0.53); at least
+/// [`PROBE_THRESHOLD`].
+fn false_alarm_threshold(n: usize, k: usize) -> f64 {
+    let k = k.max(1);
+    let tail = |x: f64| {
+        let mut term = 1.0;
+        let mut sum = 1.0;
+        for i in 1..k {
+            term *= x / i as f64;
+            sum += term;
+        }
+        (-x).exp() * sum
+    };
+    let (mut lo, mut hi) = (0.0f64, 500.0f64);
+    for _ in 0..100 {
+        let m = 0.5 * (lo + hi);
+        if tail(m) > PROBE_PFA {
+            lo = m;
+        } else {
+            hi = m;
+        }
+    }
+    (hi / n.max(1) as f64).sqrt().max(PROBE_THRESHOLD)
+}
+
+/// [`Probe::correlate`]: `ρ` and the share of the known symbols in chunks that agree on
+/// their own.
 #[derive(Debug, Clone, Copy, Default)]
 struct Corr {
     rho: f64,
-    coh: C64,
-    sum_abs: f64,
     agree: f64,
 }
 
@@ -541,8 +703,12 @@ pub struct ProbeHit {
     pub rotation_deg: f64,
     /// The conjugate sequence matched (spectrum inverted).
     pub conj: bool,
-    /// The equalizer was trained on it (the chunks agreed in phase).
+    /// The equalizer was trained on it (at least one chunk, without divergence).
     pub trained: bool,
+    /// Known symbols trained on: those of the chunks that agree on their own at the hit's
+    /// rotation (a chunk at another rotation — a carrier slip within the probe — or one that
+    /// does not agree is left out).
+    pub trained_symbols: usize,
 }
 
 /// What the probe training did ([`super::EqReport::probe`]).
@@ -554,12 +720,14 @@ pub struct ProbeReport {
     pub known: usize,
     /// Detection threshold of ρ.
     pub threshold: f64,
-    /// Occurrences found (all passes).
+    /// Occurrences found in the last pass (the one shown; with NonStop the first pass is
+    /// not counted).
     pub hits: usize,
-    /// Occurrences trained on.
+    /// Occurrences trained on in the last pass.
     pub trained: usize,
-    /// MER of the probe symbols before training on them, over the hits of the statistics
-    /// region (all hits when none is there), dB (NaN without hits).
+    /// MER of the probe symbols before training on them (the trained chunks), over the
+    /// hits of the statistics region (all hits of the last pass when none is there), dB
+    /// (NaN without hits).
     pub mer_db: f64,
     /// The hits (at most [`PROBE_MAX_HITS`], thinned evenly).
     pub hit_list: Vec<ProbeHit>,
@@ -599,8 +767,6 @@ struct Entry {
 struct Cand {
     rho: f64,
     end: usize,
-    coh: C64,
-    coherent: bool,
     conj: bool,
 }
 
@@ -614,12 +780,16 @@ pub(crate) struct ProbeTrainer {
     spare: Vec<Vec<C64>>,
     /// Outputs pushed in this pass (the newest has number `pushed − 1`).
     pushed: usize,
-    /// Candidate: ρ, number of its window's last output, coherent sum, its coherence, conj.
+    /// Candidate: ρ, number of its window's last output, conj.
     cand: Option<Cand>,
     /// No new candidate ending before this output number.
     next_from: usize,
     hits: usize,
     trained: usize,
+    /// Hits trained on since the equalizer's last (re)start (the acquisition passes,
+    /// [`PROBE_EPOCHS`]) and that start ([`Equalizer::generation`]).
+    acq: usize,
+    acq_gen: u64,
     list: Vec<ProbeHit>,
     every: usize,
     /// MER accumulators (reference power, error power): statistics region, all.
@@ -631,7 +801,7 @@ impl ProbeTrainer {
     /// Trainer for `probe` on constellation `c`, entered step `mu`.
     pub fn new(probe: Probe, c: &Constellation, mu: f64) -> ProbeTrainer {
         ProbeTrainer {
-            step: PROBE_MU.max(mu),
+            step: PROBE_MU.max(mu).min(PROBE_MU_MAX),
             sym: f64::from(c.symmetry().max(1)),
             hist: VecDeque::with_capacity(probe.span + probe.guard() + 1),
             probe,
@@ -641,6 +811,8 @@ impl ProbeTrainer {
             next_from: 0,
             hits: 0,
             trained: 0,
+            acq: 0,
+            acq_gen: 0,
             list: Vec::new(),
             every: 1,
             acc: [(0.0, 0.0); 2],
@@ -651,6 +823,23 @@ impl ProbeTrainer {
     /// Statistics from equalizer output `n` on.
     pub fn set_stats_from(&mut self, n: usize) {
         self.stats_from = n;
+    }
+
+    /// A new pass: the figures of the report start again (they are the last pass's).
+    pub fn new_pass(&mut self) {
+        self.hits = 0;
+        self.trained = 0;
+        self.list.clear();
+        self.every = 1;
+        self.acc = [(0.0, 0.0); 2];
+    }
+
+    /// The input gain changed at once by `k` (a new level, [`Equalizer::scale_line`]): the
+    /// kept delay lines follow, so a hit trains on strobes at the gain of the taps.
+    pub fn scale_lines(&mut self, k: f64) {
+        for e in &mut self.hist {
+            e.x.iter_mut().for_each(|v| *v *= k);
+        }
     }
 
     /// A new pass or a reset: the kept outputs no longer follow on.
@@ -700,8 +889,6 @@ impl ProbeTrainer {
                     self.cand = Some(Cand {
                         rho: r.rho,
                         end,
-                        coh: r.coh,
-                        coherent: r.coh.norm() >= PROBE_COHERENCE * r.sum_abs,
                         conj,
                     });
                 }
@@ -716,7 +903,11 @@ impl ProbeTrainer {
         }
     }
 
-    /// Train on the occurrence of candidate `c`.
+    /// Train on the occurrence of candidate `c`. Each chunk's rotation is its own
+    /// `arg C_s` rounded to `2π/symmetry`; the hit's rotation is the one with the largest
+    /// `Σ|C_s|` among the chunks that agree on their own, and only those chunks at that
+    /// rotation are trained on (a carrier slip inside the probe, or data caught in a learned
+    /// probe, is left out).
     fn hit(&mut self, eq: &mut Equalizer, c: Cand) {
         let span = self.probe.span;
         let back = self.pushed - 1 - c.end;
@@ -725,22 +916,58 @@ impl ProbeTrainer {
         };
         let conj = c.conj;
         let q = TAU / self.sym;
-        let k = (c.coh.arg() / q).round();
-        let turn = C64::from_polar(1.0, k * q);
-        let rotation_deg = (k * q).to_degrees().rem_euclid(360.0);
-        let coherent = c.coherent;
-        let refs: Vec<(usize, C64)> = self
+        let sym = self.sym as usize;
+        let pk = |p: C64| if conj { p.conj() } else { p };
+        // Per chunk: (rotation index, |C_s|, agrees).
+        let chunks: Vec<(usize, f64, bool)> = self
             .probe
-            .known
+            .chunks
             .iter()
-            .map(|&(k, p)| (start + k, if conj { p.conj() } else { p } * turn))
+            .map(|&(a, b)| {
+                let (mut cs, mut ez, mut ep) = (C64::new(0.0, 0.0), 0.0, 0.0);
+                for &(k, p) in &self.probe.known[a..b] {
+                    let (v, p) = (self.hist[start + k].z, pk(p));
+                    cs += v * p.conj();
+                    ez += v.norm_sqr();
+                    ep += p.norm_sqr();
+                }
+                let r = ((cs.arg() / q).round() as i64).rem_euclid(sym as i64) as usize;
+                (
+                    r,
+                    cs.norm(),
+                    cs.norm() >= PROBE_CHUNK_AGREE * (ez * ep).sqrt(),
+                )
+            })
             .collect();
+        let mut weight = vec![0.0; sym];
+        for &(r, m, ok) in &chunks {
+            if ok {
+                weight[r] += m;
+            }
+        }
+        let rot = (0..sym)
+            .max_by(|&a, &b| weight[a].total_cmp(&weight[b]))
+            .unwrap_or(0);
+        let turn = C64::from_polar(1.0, rot as f64 * q);
+        let rotation_deg = (rot as f64 * q).to_degrees();
+        let mut refs: Vec<(usize, C64)> = Vec::new();
+        for (&(a, b), &(r, _, ok)) in self.probe.chunks.iter().zip(&chunks) {
+            if ok && r == rot {
+                refs.extend(
+                    self.probe.known[a..b]
+                        .iter()
+                        .map(|&(k, p)| (start + k, pk(p) * turn)),
+                );
+            }
+        }
         let (mut rp, mut ep) = (0.0, 0.0);
         for &(i, a) in &refs {
             rp += a.norm_sqr();
             ep += (self.hist[i].z - a).norm_sqr();
         }
-        let mer_db = if ep > 0.0 {
+        let mer_db = if refs.is_empty() {
+            f64::NAN
+        } else if ep > 0.0 {
             10.0 * (rp / ep).log10()
         } else {
             f64::INFINITY
@@ -751,19 +978,35 @@ impl ProbeTrainer {
         self.acc[0].1 += ep * region as f64;
         self.acc[1].0 += rp;
         self.acc[1].1 += ep;
-        if coherent {
+        // The acquisition passes start again after every restart of the equalizer.
+        if eq.generation() != self.acq_gen {
+            self.acq_gen = eq.generation();
+            self.acq = 0;
+        }
+        let mut trained = false;
+        if !refs.is_empty() {
             // Acquisition: the first trained hits go over the probe several times.
-            let epochs = PROBE_EPOCHS.saturating_sub(self.trained).max(1);
+            let epochs = PROBE_EPOCHS.saturating_sub(self.acq).max(1);
+            let mut diverged = false;
             'train: for _ in 0..epochs {
                 for &(i, a) in &refs {
                     let e = &self.hist[i];
                     if eq.train(&e.x, e.rot, a, self.step) {
+                        diverged = true;
                         break 'train;
                     }
                 }
             }
-            eq.force_lms();
-            self.trained += 1;
+            if diverged {
+                // Restarted at the centre spike in CMA: the next hit acquires again.
+                self.acq_gen = eq.generation();
+                self.acq = 0;
+            } else {
+                eq.force_lms();
+                self.acq += 1;
+                self.trained += 1;
+                trained = true;
+            }
         }
         self.hits += 1;
         if self.hits.is_multiple_of(self.every) {
@@ -773,7 +1016,8 @@ impl ProbeTrainer {
                 mer_db,
                 rotation_deg,
                 conj,
-                trained: coherent,
+                trained,
+                trained_symbols: if trained { refs.len() } else { 0 },
             });
             if self.list.len() > PROBE_MAX_HITS {
                 self.every *= 2;
@@ -882,14 +1126,15 @@ mod tests {
         let s = EqTraining::S4285.probe(&c).unwrap();
         assert_eq!(s.known(), 128);
         assert_eq!(s.chunks.len(), 6);
-        assert!((s.threshold() - PROBE_THRESHOLD).abs() < 1e-12);
+        // The Gamma(6) tail at 128 symbols: 0.533 (PFA 1e-10 per position).
+        assert!((s.threshold() - 0.533).abs() < 0.005, "{}", s.threshold());
         let short = Probe::new(
             "t",
             32,
             (0..32).map(|k| (k, C64::new(1.0, 0.0))).collect(),
             false,
         );
-        assert!(short.threshold() > 0.65, "{}", short.threshold());
+        assert!(short.threshold() > 0.84, "{}", short.threshold());
         // S4285 needs PSK-8.
         let q = Constellation::new(ConstellationKind::Psk, 4);
         assert!(EqTraining::S4285.probe(&q).is_none());
@@ -925,9 +1170,125 @@ mod tests {
         let r = p.correlate(&|k| frame[k], false);
         assert!((r.rho - 1.0).abs() < 1e-9);
         assert!((r.agree - 1.0).abs() < 1e-12);
-        assert!((r.coh.arg() - TAU * 3.0 / 8.0).abs() < 1e-9);
         // The conjugate sequence: only the (real) sync agrees.
         let r = p.correlate(&|k| frame[k].conj(), false);
         assert!(r.agree < PROBE_AGREE, "{r:?}");
+    }
+
+    fn rnd(seed: u64) -> impl FnMut() -> u64 {
+        let mut x = seed | 1;
+        move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        }
+    }
+
+    /// Feed the trainer `z` (derotation 1, an empty delay line) and return its hits.
+    fn hits_of(probe: Probe, c: &Constellation, z: &[C64]) -> Vec<ProbeHit> {
+        let mut eq = Equalizer::new(3, 0.02, c);
+        let mut t = ProbeTrainer::new(probe, c, 0.02);
+        for (n, &v) in z.iter().enumerate() {
+            t.push(&mut eq, v, C64::new(1.0, 0.0), true, n);
+        }
+        t.report().hit_list
+    }
+
+    /// Review finding: a carrier slip inside the probe (the S4285 sync at 0°, the probes at
+    /// +45°) trains only the sync's chunks at their rotation; two learned chunks 90° apart
+    /// train only one of them, never at a rotation between.
+    #[test]
+    fn slip_inside_the_probe_trains_one_rotation() {
+        let c = Constellation::new(ConstellationKind::Psk, 8);
+        let mut r = rnd(5);
+        let mut data = |n: usize| -> Vec<C64> {
+            (0..n)
+                .map(|_| C64::from_polar(1.0, TAU * (r() % 8) as f64 / 8.0))
+                .collect()
+        };
+        let p = EqTraining::S4285.probe(&c).unwrap();
+        let mut z = data(300);
+        let mut frame = data(S4285_SPAN);
+        for &(k, v) in &p.known {
+            frame[k] = if k < 80 {
+                v
+            } else {
+                v * C64::from_polar(1.0, TAU / 8.0)
+            };
+        }
+        z.extend(frame);
+        z.extend(data(300));
+        let h = hits_of(p, &c, &z);
+        assert_eq!(h.len(), 1, "{h:?}");
+        assert_eq!((h[0].symbol, h[0].rotation_deg), (300, 0.0));
+        assert!(h[0].trained && h[0].trained_symbols == 80, "{h:?}");
+        // A learned probe of two chunks, the second turned by 90°.
+        let pts = data(64);
+        let syms: Vec<Option<Complex32>> = pts
+            .iter()
+            .map(|v| Some(Complex32::new(v.re as f32, v.im as f32)))
+            .collect();
+        let id = ProbeSymbols::new(&syms).unwrap().intern();
+        let p = EqTraining::Probe(id).probe(&c).unwrap();
+        let mut z = data(200);
+        z.extend(pts.iter().enumerate().map(
+            |(k, &v)| {
+                if k < 32 { v } else { v * C64::new(0.0, 1.0) }
+            },
+        ));
+        z.extend(data(200));
+        let h = hits_of(p, &c, &z);
+        assert_eq!(h.len(), 1, "{h:?}");
+        assert!(
+            h[0].rotation_deg == 0.0 || h[0].rotation_deg == 90.0,
+            "{h:?}"
+        );
+        assert_eq!(h[0].trained_symbols, 32);
+    }
+
+    /// Review finding: a short probe (one chunk of 32) is not found in long random data
+    /// (threshold 0.85: e^{−0.85²·32} ≈ 1e-10 per position).
+    #[test]
+    fn short_probe_threshold_on_random_data() {
+        let c = Constellation::new(ConstellationKind::Psk, 8);
+        let mut r = rnd(17);
+        let pts: Vec<Option<Complex32>> = (0..32)
+            .map(|_| {
+                Some(Complex32::from_polar(
+                    1.0,
+                    (TAU * (r() % 8) as f64 / 8.0) as f32,
+                ))
+            })
+            .collect();
+        let id = ProbeSymbols::new(&pts).unwrap().intern();
+        let p = EqTraining::Probe(id).probe(&c).unwrap();
+        assert!((p.threshold() - 0.848).abs() < 0.01, "{}", p.threshold());
+        let data: Vec<C64> = (0..1_000_000)
+            .map(|_| C64::from_polar(1.0, TAU * (r() % 8) as f64 / 8.0))
+            .collect();
+        let max = (0..data.len() - 32)
+            .map(|s| p.correlate(&|k| data[s + k], false).rho)
+            .fold(0.0, f64::max);
+        assert!(max < p.threshold() - 0.05, "{max}");
+        assert!(hits_of(p, &c, &data[..200_000]).is_empty());
+    }
+
+    /// Review finding: a probe file on another scale is brought to unit power (with the
+    /// power found); one within 3 dB (a QAM probe on inner points) is kept.
+    #[test]
+    fn file_probes_are_normalized() {
+        let ten: Vec<Option<Complex32>> = (0..40)
+            .map(|k| Some(Complex32::new(if k % 3 == 0 { 10.0 } else { -10.0 }, 0.0)))
+            .collect();
+        let (p, db) = ProbeSymbols::new(&ten).unwrap().normalized();
+        assert!((db.unwrap() - 20.0).abs() < 1e-6);
+        assert!((p.get(0).unwrap().re - 1.0).abs() < 1e-6);
+        let inner: Vec<Option<Complex32>> = (0..40)
+            .map(|_| Some(Complex32::new(0.514, 0.514)))
+            .collect();
+        let q = ProbeSymbols::new(&inner).unwrap();
+        let (q2, db) = q.clone().normalized();
+        assert!(db.is_none() && q2 == q);
     }
 }

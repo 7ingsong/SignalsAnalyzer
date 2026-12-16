@@ -162,9 +162,9 @@ fn mean(m: &[f64], a: usize, b: usize) -> f64 {
 
 /// P-57 / P-58 acceptance: a STANAG-4285-like 8-PSK (60 frames) through
 /// `[1, 0.5∠1.2, 0.3∠−2.5]` at 15, 20 and 25 dB. The probe is found in every whole frame and
-/// trained on; the equalizer reaches its final MER within a few frames (blind CMA → LMS
-/// takes 4000…7000 symbols), is more than 2 dB better than blind over symbols 1024…4096 and
-/// never worse at the end.
+/// trained on; the equalizer settles within 4…8 blocks of 256 symbols (blind: 16…27; CMA →
+/// LMS after 2000…3000 symbols), is more than 1.5 dB better than blind over symbols
+/// 1024…4096 (measured 2.0…5.3 dB) and not worse at the end.
 #[test]
 fn s4285_probe_training_beats_blind() {
     let idx = s4285_frames(60 * 256, 11);
@@ -225,9 +225,14 @@ fn probe_found_at_every_rotation() {
         let e = r.eq.as_ref().unwrap();
         let pr = e.probe.as_ref().unwrap();
         assert!(pr.hits >= 21 && pr.trained == pr.hits, "{k}: {pr:?}");
+        // The PLL may still slip during the first two frames (a hit then trains at the
+        // rotation of that moment, or only the chunks of one rotation); from the third on,
+        // every hit has one rotation and all 128 symbols agree.
         let rot = pr.hit_list[pr.hit_list.len() / 2].rotation_deg;
         assert!(
-            pr.hit_list[1..].iter().all(|h| h.rotation_deg == rot),
+            pr.hit_list[2..]
+                .iter()
+                .all(|h| h.rotation_deg == rot && h.trained_symbols == 128),
             "{k}: {pr:?}"
         );
         let turn = (rot / 45.0).round() as u32;
@@ -336,11 +341,13 @@ fn learned_probe_from_a_selection() {
     // two at this MER).
     let first = l.first - k0;
     let ps = l.probe.symbols();
-    let p0 = ps.get(0).unwrap();
-    let wrong = (0..ps.known())
+    let i0 = (0..ps.len()).find(|&i| ps.get(i).is_some()).unwrap();
+    let p0 = ps.get(i0).unwrap();
+    let wrong = (0..ps.len())
         .filter(|&i| {
-            let v = ps.get(i).unwrap() * p0.conj();
-            let want = signs[first + i] * signs[first] * f64::from(p0.norm_sqr());
+            let Some(v) = ps.get(i) else { return false };
+            let v = v * p0.conj();
+            let want = signs[first + i] * signs[first + i0] * f64::from(p0.norm_sqr());
             (f64::from(v.re) - want).abs() > 1e-3 || v.im.abs() > 1e-3
         })
         .count();
@@ -365,6 +372,16 @@ fn learned_probe_from_a_selection() {
     assert!(et.lms_from.unwrap() < 1000, "{:?}", et.lms_from);
     assert!(mean(&mt, 4, 24) > mean(&mb, 4, 24) + 2.0);
     assert!(et.mer_after_db > eb.mer_after_db - 0.3);
+    // A selection with 40 data symbols before the probe: the data do not repeat and are
+    // dropped (unknown), the probe part is kept and trains as well.
+    let sel = (blind.sample_of(k0 - 38, sr), blind.sample_of(k0 + 110, sr));
+    let l = ProbeSymbols::learn(&blind, sel, sr).unwrap();
+    assert!(l.repeats >= 8 && l.dropped >= 36, "{l:?}");
+    assert!((104..=110).contains(&l.probe.known()), "{l:?}");
+    let tr = demod(&s, &qam32_params(EqTraining::Probe(l.probe)));
+    let pr = tr.eq.as_ref().unwrap().probe.clone().unwrap();
+    assert!(pr.hits >= 38 && pr.trained == pr.hits, "{pr:?}");
+    assert!(mean(&block_mer(&tr, 256), 4, 24) > mean(&mb, 4, 24) + 2.0);
 }
 
 /// `learn` refuses an empty or too long selection.

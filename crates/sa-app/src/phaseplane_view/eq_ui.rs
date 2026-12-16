@@ -209,9 +209,15 @@ impl PhasePlaneWin {
                 self.params.eq.training = EqTraining::Probe(l.probe);
                 self.eq_note = Some((
                     format!(
-                        "Learned {} symbols, MER {:.1} dB{}",
+                        "Learned {} symbols, MER {:.1} dB, found {} more times{}{}",
                         l.probe.known(),
                         l.mer_db,
+                        l.repeats,
+                        if l.dropped > 0 {
+                            format!(" ({} not repeated: dropped)", l.dropped)
+                        } else {
+                            String::new()
+                        },
                         if l.noisy {
                             ": noisy, some decisions may be wrong"
                         } else {

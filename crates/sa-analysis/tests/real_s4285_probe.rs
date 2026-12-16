@@ -1,7 +1,7 @@
 //! P-57 / P-58 on a real STANAG 4285 record (8-PSK, 2400 Bd, Fc ≈ 1817 Hz, 8 kHz, HF
 //! multipath): the built-in probe is found in every frame and the trained equalizer beats
-//! the blind one (measured on 20–35 s, 100–115 s and 200–215 s: 139…140 hits of ≈ 140.6
-//! frames, MER 3.5 → 4.4, 8.6 → 9.9 and 12.8 → 13.9 dB).
+//! the blind one (measured on 20–35 s, 100–115 s and 200–215 s: 139 hits of ≈ 140.6
+//! frames, MER 3.5 → 4.3, 8.6 → 9.6 and 12.8 → 13.9 dB).
 //!
 //! Env-gated, the record stays outside the repository:
 //! `SA_TEST_S4285=<path> cargo test --release -p sa-analysis --test real_s4285_probe -- --ignored`.

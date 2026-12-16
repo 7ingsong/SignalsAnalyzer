@@ -206,11 +206,38 @@ fn learn_save_and_load_a_probe() {
     // The file loads back and gives the same run.
     let file: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&pf).unwrap()).unwrap();
-    assert_eq!(file["symbols"].as_array().unwrap().len() as u64, n);
-    let (j2, _) = ok(&[&base[..], &["--probe", pf.to_str().unwrap(), "--json"]].concat());
+    let syms = file["symbols"].as_array().unwrap();
+    assert_eq!(syms.iter().filter(|s| !s.is_null()).count() as u64, n);
+    let (j2, e2) = ok(&[&base[..], &["--probe", pf.to_str().unwrap(), "--json"]].concat());
+    assert!(!e2.contains("mean power"), "{e2}");
     let v2: serde_json::Value = serde_json::from_str(&j2).unwrap();
     assert_eq!(v2["equalizer"]["probe"]["hits"], p["hits"]);
     assert_eq!(v2["stats"]["mer_db"], v["stats"]["mer_db"]);
+    // The same probe ten times larger: scaled back with a warning, the same hits.
+    let big: Vec<serde_json::Value> = syms
+        .iter()
+        .map(|s| match s.as_array() {
+            Some(a) => {
+                serde_json::json!([a[0].as_f64().unwrap() * 10.0, a[1].as_f64().unwrap() * 10.0])
+            }
+            None => serde_json::Value::Null,
+        })
+        .collect();
+    let bf = d.join("big.json");
+    std::fs::write(&bf, serde_json::json!({ "symbols": big }).to_string()).unwrap();
+    let (j3, e3) = ok(&[&base[..], &["--probe", bf.to_str().unwrap(), "--json"]].concat());
+    // The learned points are decisions of the unit-power QAM-32 (this one's power is
+    // within 3 dB of 1, so the file above loaded as it is).
+    let p0 = syms
+        .iter()
+        .filter_map(|s| s.as_array())
+        .map(|a| a[0].as_f64().unwrap().powi(2) + a[1].as_f64().unwrap().powi(2))
+        .sum::<f64>()
+        / n as f64;
+    let want = format!("mean power is {:+.1} dB: scaled", 20.0 + 10.0 * p0.log10());
+    assert!(e3.contains(&want), "{e3} / {want}");
+    let v3: serde_json::Value = serde_json::from_str(&j3).unwrap();
+    assert_eq!(v3["equalizer"]["probe"]["hits"], p["hits"]);
     // A bad file, a selection without symbols.
     let bad = d.join("bad.json");
     std::fs::write(&bad, "{\"symbols\": [[1, 0]]}").unwrap();

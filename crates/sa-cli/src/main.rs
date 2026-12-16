@@ -1972,10 +1972,13 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
             let l = phaseplane::ProbeSymbols::learn(&r, span, sr)
                 .map_err(|e| anyhow::anyhow!("--learn-probe: {e}"))?;
             eprintln!(
-                "Learned a probe of {} symbols from symbol {} (MER {:.2} dB){}",
+                "Learned a probe of {} symbols from symbol {} (MER {:.2} dB; found {} more \
+                 times in the result, {} symbols that do not repeat dropped){}",
                 l.probe.known(),
                 l.first,
                 l.mer_db,
+                l.repeats,
+                l.dropped,
                 if l.noisy {
                     ": below the equalizer's LMS threshold, some decisions may be wrong"
                 } else {
@@ -2096,6 +2099,8 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
                 "first_symbol": l.first,
                 "mer_db": l.mer_db,
                 "noisy": l.noisy,
+                "repeats": l.repeats,
+                "dropped": l.dropped,
                 "probe": l.probe,
             })),
             "tracked": {
@@ -2222,12 +2227,23 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
 fn load_probe(path: &Path) -> Result<sa_analysis::phaseplane::probe::ProbeId> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| {
-        format!(
-            "--probe {}: expected s4285 or a JSON probe {{\"symbols\": [[re, im], null, …]}}",
+    let p: sa_analysis::phaseplane::ProbeSymbols =
+        serde_json::from_str(&text).with_context(|| {
+            format!(
+                "--probe {}: expected s4285 or a JSON probe {{\"symbols\": [[re, im], null, …]}}",
+                path.display()
+            )
+        })?;
+    // A probe on another scale would train the output to that level.
+    let (p, scaled) = p.normalized();
+    if let Some(db) = scaled {
+        eprintln!(
+            "warning: --probe {}: the symbols' mean power is {db:+.1} dB: scaled to the \
+             unit-power constellation",
             path.display()
-        )
-    })
+        );
+    }
+    Ok(p.intern())
 }
 
 /// The equalizer's figures (`sa demod --eq --json`): mode, MER before / after, the taps.
