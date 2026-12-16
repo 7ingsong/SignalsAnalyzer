@@ -5674,7 +5674,8 @@ mod tests {
             (1300.0, 31.25, 31.25, 1000, 2000, 4000, 12.0),
             (1577.2, 125.0, 125.0, 1084, 2084, 26_667, 12.0),
         ];
-        // Seeds 0…5: each shift × Br once (the former 12-seed sweep ran each twice).
+        // Seeds 0…5: each shift × Br once; seeds 6…11 (the second pass of the former 12-seed
+        // sweep) are `tests/slow_h4q_rule6.rs::fsk8_8db_seed_sweep_no_agreement`.
         for seed in 0..6u64 {
             let shift = [400.0, 250.0, 170.0][seed as usize % 3];
             let baud = [75.0, 50.0][(seed / 3) as usize % 2];

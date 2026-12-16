@@ -334,7 +334,9 @@ fn user_range_is_not_flagged_as_gating() {
     assert_eq!(b.kind, LineKind::Clock);
 }
 
-// Noise with 50 Hz mains hum: `b2t_adp_tester.rs::mains_hum_on_noise_is_flagged` (the same noise and depth).
+// Noise with 50 Hz mains hum (removed here): covered by `b2t_adp_tester.rs::mains_hum_on_noise_is_flagged`,
+// which uses the same noise and depth 0.2 in 300-3300 Hz. Not an exact duplicate: b2t accepts the hum
+// line in `periodicity` as well as in `candidates`, and its no-Br check also covers 2-4x the hum.
 
 /// Two steady tones: their beat is no clock.
 #[test]

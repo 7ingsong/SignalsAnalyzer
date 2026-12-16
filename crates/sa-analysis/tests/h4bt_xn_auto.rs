@@ -481,8 +481,7 @@ fn slow_gmsk_at_8k_is_msk_like() {
 #[test]
 fn cochannel_bpsk_pairs_are_never_msk() {
     let mut cases = Vec::new();
-    // 10 / 25 / 100 Hz apart (the full 10…100 Hz grid: `slow_h4b_tester.rs::cochannel_sweep`).
-    for d in [10.0, 25.0, 100.0] {
+    for d in [10.0, 15.0, 25.0, 50.0, 75.0, 100.0] {
         for weak in [1.0, 0.5] {
             cases.push((d, weak));
         }
@@ -1051,8 +1050,7 @@ fn psk8_with_residual_carrier_keeps_its_n_ary() {
 /// Expected: the PSK's n-Ary at 1800 Hz.
 #[test]
 fn hum_comb_below_the_band_does_not_hide_the_psk() {
-    // PSK-8 with 9 lines and no Br is a case of `hum_comb_below_the_band_is_removed`.
-    let cases = [("8", 9, Some(1200.0)), ("4", 5, None)];
+    let cases = [("8", 9, None), ("8", 9, Some(1200.0)), ("4", 5, None)];
     check_all(&cases, |&(m, lines, given)| {
         let mut a = args(&[
             "psk", "--order", m, "--pulse", "rrc", "--alpha", "0.35", "--sr", "8000", "--freq",

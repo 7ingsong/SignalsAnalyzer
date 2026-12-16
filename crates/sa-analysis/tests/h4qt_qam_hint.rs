@@ -122,9 +122,10 @@ fn qam64_llr_margin_across_seeds_and_snr() {
 fn qpsk_through_multipath_profiles_gets_no_note() {
     let chs = channels();
     let mut cases = Vec::new();
-    // Two of the four rates of the original matrix (48000 / 1800 runs in `slow_qam_hint.rs`,
-    // 11025 / 1200 in the low-SNR and short-fragment tests below); the seeds are those the
-    // cases had in the full matrix.
+    // RRC at all four rates, rect only at 8000 / 1200 and 22050 / 2400 (the rate of the
+    // fixed bug). Reduced coverage: rect QPSK at 11025 / 1200 and 48000 / 1800 through these
+    // profiles is not run anywhere else with the hf4 profile and `check_consistency`. The
+    // seeds are those the cases had in the full matrix.
     let mut k = 0u64;
     for (ci, (_, ch)) in chs.iter().enumerate() {
         for (sr, br, fc, keep) in [
@@ -135,7 +136,7 @@ fn qpsk_through_multipath_profiles_gets_no_note() {
         ] {
             for rect in [false, true] {
                 k += 1;
-                if !keep {
+                if rect && !keep {
                     continue;
                 }
                 let mut s = Spec::new(Constellation::Qpsk, sr, fc, br);
@@ -763,7 +764,7 @@ fn bug_qpsk_echo_rect_22050_wrong_carrier_hinted_qam() {
     s.rect = true;
     s.channel = chs[3].1.clone();
     // Other seeds of this signal: `qpsk_echo_wrong_carrier_is_off_centre_across_seeds`
-    // (4 seeds here, 12 in `slow_qam_hint.rs`).
+    // (4 seeds here, 12 in `slow_qam_hint_h4qt.rs`).
     s.seed = 329;
     let a = s.run(None);
     let what = format!("{}: {}", s.name(), summary(&a));

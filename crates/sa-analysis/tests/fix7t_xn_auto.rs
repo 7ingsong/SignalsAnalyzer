@@ -309,14 +309,14 @@ fn msk_iq_with_band_is_not_bpsk() {
 /// asymmetrically around it.
 #[test]
 fn iq_carrier_near_zero_is_not_an_artefact() {
-    // Two asymmetric bands, one on each side of 0 Hz (the whole record and a symmetric band
-    // are covered by `h4t_xn_auto::iq_at_zero_hz_with_and_without_dc_offset`).
+    // The whole record and two asymmetric bands, one on each side of 0 Hz (the symmetric
+    // ±500 Hz band was dropped: it lies between the whole record and the asymmetric bands).
     let mut fails: Vec<String> = [(2u32, 0.2), (3, 0.0), (3, -0.4), (4, 0.3), (8, 0.1)]
         .par_iter()
         .flat_map_iter(|&(m, fc)| {
             let mut fails = Vec::new();
             let s = psk(m, fc, true, 40 + m);
-            for band in [Some((-350.0, 900.0)), Some((-1000.0, 420.0))] {
+            for band in [None, Some((-350.0, 900.0)), Some((-1000.0, 420.0))] {
                 let a = auto(&s, band);
                 eprintln!(
                     "I/Q PSK-{m} fc {fc} band {band:?}: order {:?} carrier {:?}",

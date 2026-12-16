@@ -9,7 +9,9 @@
 //! top answer (`k4t_common::check`). Known, tracked issues are `#[ignore]`d with their reason;
 //! tests whose doc says "Found by the tester" fail on a new bug. The HF modem PSK, integer-h
 //! MFSK, biased FSK-2, FSK-2 through echo / tilt and rect OQPSK matrices are in
-//! `slow_k4t_sweeps.rs` (their "quick" subsets were removed from here).
+//! `slow_k4t_sweeps.rs`. Their "quick" subsets were removed from here, except
+//! `integer_h_mfsk_quick`: it also asserts a confident answer with all tones, which the
+//! sweep (violations only) does not.
 
 mod k4t_common;
 mod k_common;
@@ -18,6 +20,46 @@ use k_common::*;
 use k4t_common::*;
 use sa_analysis::classify::{GUESS_CAP, SignalClass};
 use sa_core::Samples;
+
+/// MFSK-3 / MFSK-4 with an integer index: the outer tones are plain-spectrum lines and the
+/// inner tones comparable to them — never collapsed to FSK-2; tone spacing and count right.
+#[test]
+fn integer_h_mfsk_quick() {
+    let mut cases = Vec::new();
+    for (m, br, h, seed) in [
+        (3u32, 100.0, 1.0, 11u64),
+        (3, 50.0, 2.0, 12),
+        (4, 100.0, 2.0, 13),
+        (4, 300.0, 1.0, 14),
+    ] {
+        let shift = h * br;
+        let a: Vec<String> = format!(
+            "fsk --levels {m} --baud {br} --shift {shift} --sr 8000 --freq 1500 --dur 6 \
+             --snr 15 --seed {seed}"
+        )
+        .split_whitespace()
+        .map(String::from)
+        .collect();
+        cases.push((a.join(" "), Truth::fsk(m, br, shift), make_args(&a)));
+    }
+    let out = cases
+        .iter()
+        .map(|(n, t, s)| (n.clone(), t.clone(), auto(s)))
+        .collect::<Vec<_>>();
+    let mut fails = Vec::new();
+    for (name, t, r) in &out {
+        println!("{name}: {}", summary(r));
+        let mut v = violations(t, r);
+        // The goldens are clean enough for a confident answer with all tones.
+        if r.confidence <= GUESS_CAP || r.params.tone_count != Some(t.n_ary[0] as usize) {
+            v.push(format!("not a confident MFSK-{}", t.n_ary[0]));
+        }
+        if !v.is_empty() {
+            fails.push(format!("{name}: {v:?}: {}", summary(r)));
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
 
 /// iid data with 85 % mark at 300 Bd, shift 600 Hz: AOF sees the rare space tone and the
 /// transitions as a 100 Hz grid (six tones 1198…1800 Hz, the space tone holding under a quarter
