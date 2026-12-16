@@ -1659,7 +1659,12 @@ tabs:
     symbol 0 is the first whole symbol after the selection start, so a preamble before the
     search start can be stepped through and played. The current symbol, First / Last and the
     symbol zoom keep pointing at the same symbols, and the values and constellations (and a
-    rotation found by Sync to pilot / Auto) are the same on the symbols both analyses share. Kept in sessions; screenshot mode:
+    rotation found by Sync to pilot / Auto) are the same on the symbols both analyses share.
+    The channels themselves are still found on the symbols from the start of the search, so a
+    noise lead-in does not change them, except when fewer than 2 of the analysed symbols lie
+    from the search start on (a lead-in of 1999 symbols or more fills the 2000-symbol limit):
+    then they are found on the symbols from the selection start, lead-in included, and can
+    differ. Kept in sessions; screenshot mode:
     `--demod from_selection=1`. `sa ofdm channels` always works from the start of the
     selection.
   * **Auto without pilots: Auto (blind)** (GitHub #35; not in SA). A QAM constellation needs
@@ -2065,6 +2070,19 @@ tour sets the markers, presses the toolbar function, opens the module or presses
 you. **Next**, **Back**, **Skip** and **Exit** move through the tour; **Esc** ends it. The
 windows stay open when the tour ends, so you can continue from there. While the pointer is
 over the callout, the keyboard shortcuts (Space too) do not reach the application.
+
+### Show tooltips
+
+**Help ▸ Show tooltips** switches the hover tooltips of the whole program on or off: the
+explanations that appear when the pointer rests on a menu item, a toolbar button or a control
+of any window. It is **off** by default; tick it to get the tooltips back. The choice is
+remembered between runs. It does not hide the read-outs: the values under the pointer
+(cursor time and frequency, marker values, the bit under the pointer in Bits, the cell of
+the multitone matrix, the equalizer tap, the FSK level display's symbol and value, the Open
+file preview's frequency and time) and the figures shown only on hover (the PhasePlane
+status bar's Br / MER / EVM / locks, the FSK dem's progress-bar figures, the file details on
+the main status bar's path). Nor does it hide the tour callouts, context menus or drop-down
+lists.
 
 ## Screenshot mode
 

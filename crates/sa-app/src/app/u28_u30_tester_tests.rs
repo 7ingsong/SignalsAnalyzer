@@ -195,6 +195,8 @@ impl Run {
     /// The back icon of the WF, left of its `■` (Stop): the point whose tooltip starts with
     /// `tip` (tour anchors exist only during a tour).
     fn find_back_icon(&mut self, tip: &str) -> Pos2 {
+        // The search reads the tooltip: Help ▸ Show tooltips is off by default (U-36).
+        crate::tooltips::set_show_tooltips(&self.a.ctx, true);
         self.frames(2);
         let stop = self
             .texts_with_rects()

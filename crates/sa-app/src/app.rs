@@ -140,6 +140,8 @@ mod u34t_tester_tests;
 mod u35_tests;
 #[cfg(test)]
 mod u35t_tester_tests;
+#[cfg(test)]
+mod u36_tests;
 #[cfg(all(test, unix))]
 mod u7_tests;
 #[cfg(test)]
@@ -787,6 +789,8 @@ impl SaApp {
         crate::palette_defaults::set_vmw(opts.vmw_palette.unwrap_or(settings.vmw_palette));
         // Options ▸ Info by default; `--show info-overlay` turns it on for this run only.
         app.info_default = settings.info_default || opts.info_overlay;
+        // Help ▸ Show tooltips (U-36; off by default, GitHub #37).
+        crate::tooltips::set_show_tooltips(&app.ctx, settings.show_tooltips);
         app.settings = settings;
         // The last used filter rows of the WF window and the FSK dem (U-32).
         app.apply_remembered_filters();
@@ -3851,6 +3855,8 @@ impl SaApp {
                         }
                     });
                 }
+                ui.separator();
+                self.show_tooltips_item(ui);
             });
             ids.push(("Help", r.response.id));
         });
@@ -4225,6 +4231,31 @@ impl SaApp {
         }
     }
 
+    /// Help ▸ Show tooltips (U-36, GitHub #37): the checkable item that switches every hover
+    /// tooltip of the program on or off at once; remembered in settings.json.
+    fn show_tooltips_item(&mut self, ui: &mut egui::Ui) {
+        let mut on = crate::tooltips::show_tooltips(ui.ctx());
+        if ui
+            .checkbox(&mut on, "Show tooltips")
+            .on_hover_text(
+                "Hover tooltips on the menus, toolbars and windows. The read-outs of the \
+                 plots (cursor time / frequency, markers) are always shown",
+            )
+            .changed()
+        {
+            self.choose_show_tooltips(ui.ctx(), on);
+        }
+    }
+
+    /// Help ▸ Show tooltips (U-36): apply now and remember it.
+    pub(crate) fn choose_show_tooltips(&mut self, ctx: &egui::Context, on: bool) {
+        crate::tooltips::set_show_tooltips(ctx, on);
+        self.settings.show_tooltips = on;
+        if self.persist_settings {
+            self.settings.save();
+        }
+    }
+
     /// Options ▸ Theme (U-12): apply `choice` now and remember it (also over a `--theme` of
     /// this run).
     fn choose_theme(&mut self, ctx: &egui::Context, choice: ThemeChoice) {
@@ -4468,7 +4499,8 @@ impl SaApp {
             let r = ui.add(egui::Label::new(path).truncate());
             let details = self.views.get(&node.id).map(|v| v.details.clone());
             let dc = sa_analysis::ops::removed_dc(&node.op);
-            r.on_hover_ui(|ui| {
+            // The file's details are shown only here: not a tooltip (U-36).
+            crate::tooltips::details_on_hover(&r, |ui| {
                 info_grid(
                     ui,
                     node.id,
@@ -6553,6 +6585,82 @@ mod tests {
             1500.0,
         );
         assert_eq!((pp.params.carrier, pp.params.br), (1800.0, 1199.9));
+    }
+
+    /// Review of ad1a669: PhasePlane opened on a QAM-16 ISD corrector output opens as QAM-16
+    /// (the op's hint), and on a Copy of it (no hint; `n_ary` is copied into every derived
+    /// document) not as PSK-16: the output keeps the parent's n-Ary, never the QAM order.
+    #[test]
+    fn copy_of_a_qam_isd_output_is_not_psk16() {
+        use sa_analysis::isd::{IsdParams, IsdSession};
+        use sa_analysis::phaseplane::ConstellationKind;
+        let g = sa_gen::ShapedParams {
+            constellation: sa_gen::Constellation::Qam16,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: 8000.0,
+            carrier: 1800.0,
+            baud: 1200.0,
+            len: 16_000,
+            amp: 0.3,
+            complex: false,
+            seed: 11,
+        };
+        let sig = sa_core::Signal::new(
+            sa_gen::add_awgn(&sa_gen::shaped(&g), 30.0, 12),
+            8000.0,
+            "qam16",
+        );
+        let mut parent = sa_core::SignalParams::default();
+        parent.set_baud_rate(Some(1200.0), sa_core::ParamSource::Adp);
+        parent.set_carrier(Some(1800.0), sa_core::ParamSource::Adp);
+        let ip = IsdParams {
+            carrier: 1800.0,
+            br: 1200.0,
+            kind: ConstellationKind::Qam16,
+            n_ary: 16,
+            rrc: Some(0.35),
+            ..IsdParams::default()
+        };
+        let mut ses =
+            IsdSession::new(&sig, &Selection::default(), &ip, &sa_dsp::no_progress).unwrap();
+        ses.step();
+        let ses = Box::new(ses);
+        let h = sa_jobs::spawn("isd out", move |ctx| {
+            loader::run_isd_output(DocId(1), "qam16".into(), None, parent, false, ses, ctx)
+        });
+        let Some(sa_jobs::JobOutcome::Done(Ok(loader::JobResult::Loaded(l)))) = h.join() else {
+            panic!("no ISD output document");
+        };
+        assert_eq!(l.params.n_ary, None, "the parent's n-Ary, not 16");
+        let shared = Shared::default();
+        let open = |p: &sa_core::SignalParams, op: &sa_core::OpRecord| {
+            let mut pp = PhasePlaneWin::new(
+                1,
+                DocId(2),
+                "d".into(),
+                Selection::default(),
+                p,
+                &shared,
+                1500.0,
+            );
+            apply_demod_hints(&mut pp, op);
+            (pp.params.kind, pp.params.n_ary)
+        };
+        assert_eq!(open(&l.params, &l.op).0, ConstellationKind::Qam16);
+        let copy = sa_analysis::Operation::new(sa_analysis::OpKind::Copy)
+            .apply(
+                &l.signal,
+                &Selection::default().with_time(0, l.signal.samples.len() / 2),
+                &l.params,
+                &sa_dsp::no_progress,
+            )
+            .unwrap();
+        assert_eq!(copy.params.n_ary, None);
+        let (kind, n) = open(&copy.params, &copy.record);
+        assert!(
+            !(kind == ConstellationKind::Psk && n == 16),
+            "a Copy of a QAM-16 ISD output opens as PSK-16"
+        );
     }
 
     /// PhasePlane › LoadFile after an ISD output: the ordinary document gets clock recovery

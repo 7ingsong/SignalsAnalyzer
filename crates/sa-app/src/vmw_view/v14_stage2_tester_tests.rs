@@ -462,7 +462,7 @@ fn limits_and_bad_values() {
     // A tiny zoom from a session / key is clamped by the next frame.
     r.p.apply_kv("yzoom", "0.000001");
     r.frame(Vec::new());
-    assert!(r.p.yzoom >= r.p.y_min(10.0, h) - 1e-12);
+    assert!(r.p.y_zoom() >= r.p.y_min(10.0, h) - 1e-12);
     // Strobe step 100: 5 rows — the merge goes away.
     r.p.yzoom = 0.01;
     r.p.apply_kv("step", "100");

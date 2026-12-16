@@ -1957,11 +1957,29 @@ impl FskWin {
         crate::plot_cursor::apply(ui.ctx(), hit, drag);
         if let Some(q) = resp.hover_pos() {
             let k = self.pos + (f64::from(q.x - rect.left()) * spp) as usize;
-            resp.clone().on_hover_text_at_pointer(format!(
-                "symbol {k}, {:.2}  (drag the ▶ markers / lines, between the ▶ at the left \
-                 edge: all levels; popup: other displays)",
-                v_of(q.y)
-            ));
+            // The value under the pointer is a read-out (shown with Help ▸ Show tooltips off
+            // too, U-36); the gesture help under it is a tooltip.
+            let help = "Drag the ▶ markers / lines, between the ▶ at the left edge: all levels; \
+                        popup: other displays";
+            crate::tooltips::readout_at_pointer(resp, {
+                let mut job = egui::text::LayoutJob::default();
+                let style = ui.style();
+                RichText::new(format!("symbol {k}, {:.2}", v_of(q.y))).append_to(
+                    &mut job,
+                    style,
+                    egui::FontSelection::Default,
+                    egui::Align::Center,
+                );
+                if crate::tooltips::show_tooltips(ui.ctx()) {
+                    RichText::new(format!("\n{help}")).weak().append_to(
+                        &mut job,
+                        style,
+                        egui::FontSelection::Default,
+                        egui::Align::Center,
+                    );
+                }
+                job
+            });
         }
     }
 
@@ -2284,14 +2302,15 @@ impl FskWin {
                 .filt_job
                 .as_ref()
                 .map_or(if busy { 0.5 } else { 0.0 }, |(_, h)| h.progress());
-            ui.add(
+            let bar = ui.add(
                 egui::ProgressBar::new(frac)
                     .desired_width(80.0)
                     .desired_height(12.0)
                     .corner_radius(0.0)
                     .animate(busy && !busy_filter),
-            )
-            .on_hover_text(stats);
+            );
+            // The dem's figures are shown only here: details, not a tooltip (U-36).
+            crate::tooltips::details_text_on_hover(&bar, stats);
             ui.add_space(6.0);
             // Input filter (U-26): ▶F runs it on the dem's input, ↺ goes back to the initial
             // input (and stops a running filter). SA has no stop button here.

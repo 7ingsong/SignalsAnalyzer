@@ -404,7 +404,8 @@ impl MultitoneWin {
             )
         };
         if let Some(p) = resp.hover_pos() {
-            resp.clone().on_hover_text_at_pointer(describe(cell(p)));
+            // A read-out, not a tooltip: shown with Help ▸ Show tooltips off too (U-36).
+            crate::tooltips::readout_at_pointer(&resp, describe(cell(p)));
         }
         if resp.clicked()
             && let Some(p) = resp.interact_pointer_pos()
