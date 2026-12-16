@@ -105,8 +105,8 @@
 //! follow-up, `SymbolSync::recheck_afc`): a carrier step the loop does not follow, or a wide
 //! loop that wandered, is taken from the new line when it is the entered or the previous
 //! AFC carrier, or clearly stronger than at the tracked carrier outside a gap or a fade (the
-//! leak then pulls towards it, not towards the old carrier); a steady tone (a line with a
-//! first moment, [`AFC_RECHECK_CW_RATIO`]) is never taken.
+//! leak then pulls towards it, not towards the old carrier); a steady tone (a line that goes
+//! with the tone at its carrier, [`modulated_line_share`]) is never taken.
 //!
 //! **Integral gain on unreliable decisions** (task H, [`PllSpeed::carrier_ki_max`]): once the
 //! carrier has locked or the AFC has measured it, the carrier loop's integral gain of an
@@ -626,9 +626,10 @@ pub const AFC_RECHECK_MARGIN: f64 = 3.0;
 /// A re-checked line within this many of its bins (`Br/(2048·M)`: 2.3 Hz for 8-PSK at
 /// 2400 Bd) of the tracked carrier leaves the loop as it is (`SymbolSync::recheck_afc`).
 pub const AFC_RECHECK_NEAR_BINS: f64 = 16.0;
-/// A re-checked line whose first-moment line (the raw block's, `M = 1`) at the same carrier
-/// is more than this fraction of its X^M line is an unmodulated tone (a CW interferer), not
-/// an M-PSK, whose first-moment line is nearly zero (`SymbolSync::recheck_afc`).
+/// A re-checked line that keeps less than this fraction of its X^M line once the steady tone
+/// at its carrier is removed ([`modulated_line_share`]) is a tone's (a CW interferer), not an
+/// M-PSK's, whose line stays with the modulation also when it carries a residual carrier
+/// (`SymbolSync::recheck_afc`).
 pub const AFC_RECHECK_CW_RATIO: f64 = 0.5;
 /// Symbols after an equalizer (re)start or a new acquisition for which the acquisition keeps
 /// the full integral gain while the equalizer is blind (CMA), without an AFC line: the CMA's
@@ -796,6 +797,58 @@ fn limit(z: Complex32, lim: Option<f32>) -> Complex32 {
         Some(l) if z.norm() > l => z * (l / z.norm()),
         _ => z,
     }
+}
+
+/// How much of the X^M line (magnitude-normalized, at `m·f`) of `block` (sample rate `sr`)
+/// is left once the steady tone at its carrier `f` is removed: the first-moment line (the
+/// raw block's) is searched within ±`res` of `f` (17 points), its tone (that frequency, its
+/// complex amplitude) is subtracted, and the ratio of the X^M lines after and before, each
+/// over its local floor (4…11 bins either side), is returned (the line before counted as at
+/// least three floors). An M-PSK keeps its line (a residual
+/// carrier of the signal is a line of the PSK at the same carrier: removing it leaves the
+/// modulation, ≥ 1); a line made by a tone collapses with the tone (a CW in a gap, or a tone
+/// as strong as a PSK at another carrier: ≪ 1). Scale-free, so a residual carrier of any
+/// size short of the whole signal is no tone (P-12 follow-up, `SymbolSync::recheck_afc`).
+pub fn modulated_line_share(block: &[Complex32], sr: f64, m: u32, f: f64, res: f64) -> f64 {
+    let mf = f64::from(m);
+    let n = block.len().max(1) as f64;
+    // The X^M line's power over its local floor (the mean power 4…11 bins of the block either
+    // side: the X^M self-noise of a shaped PSK is not white), and the floor.
+    let bin = sr / n;
+    let excess = |x: &[Complex32]| {
+        let w = involution::power(x, m, Normalize::Magnitude);
+        let at = |g: f64| dtft(&w, sr, g).norm_sqr();
+        let line = at(mf * f);
+        let fl = (4..12)
+            .flat_map(|k| [-1.0, 1.0].map(|sg| at(mf * f + sg * f64::from(k) * bin)))
+            .sum::<f64>()
+            / 16.0;
+        ((line - fl).max(0.0), fl)
+    };
+    // At least a few floors (a line barely over the floor, or a PSK whose large residual
+    // carrier bends its constellation: its line comes back with the carrier removed).
+    let (before, fl) = excess(block);
+    let before = before.max(3.0 * fl);
+    if before.is_nan() || before <= 0.0 {
+        return 0.0;
+    }
+    let (f1, a) = (-8..=8)
+        .map(|k| {
+            let g = f + f64::from(k) * res / 8.0;
+            (g, dtft(block, sr, g))
+        })
+        .fold((f, C64::new(0.0, 0.0)), |b, c| {
+            if c.1.norm() > b.1.norm() { c } else { b }
+        });
+    let rest: Vec<Complex32> = block
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| {
+            let t = a * sa_dsp::spectral::phasor(i, f1, sr);
+            x - Complex32::new(t.re as f32, t.im as f32)
+        })
+        .collect();
+    (excess(&rest).0 / before).sqrt()
 }
 
 /// `Σ w[i]·e^{−j2πfi/sr} / n`.
@@ -2643,10 +2696,11 @@ impl SymbolSync {
     ///   not see — so a real step that close to a whole Br/M, 8-PSK at 2400 Bd 300 ± 2.3 Hz,
     ///   is not taken on its strength);
     ///
-    /// and in both cases it is modulated: a line whose first moment (the raw block's line at
-    /// that carrier) is over [`AFC_RECHECK_CW_RATIO`] of its X^M line is a steady tone (a CW
-    /// interferer in a gap, whose M2M4 S/N reads high and on which an M-PSK loop then reads
-    /// locked). Otherwise nothing changes, also the AFC's resolution and block.
+    /// and in both cases it is modulated: a line that keeps less than
+    /// [`AFC_RECHECK_CW_RATIO`] of its X^M line once the steady tone at its carrier is removed
+    /// ([`modulated_line_share`]) is a tone's (a CW interferer in a gap, whose M2M4 S/N reads
+    /// high and on which an M-PSK loop then reads locked); a PSK with a residual carrier keeps
+    /// it. Otherwise nothing changes, also the AFC's resolution and block.
     fn recheck_afc(&mut self, abs0: usize) {
         let saved = (
             self.omega,
@@ -2697,9 +2751,9 @@ impl SymbolSync {
         if (new - cur).abs() <= AFC_RECHECK_NEAR_BINS * res {
             return restore(self);
         }
-        // An unmodulated line: a steady tone, not the M-PSK.
+        // An unmodulated line: a steady tone, not the M-PSK (its X^M line goes with the tone).
         let line = score(new);
-        if dtft(block, self.out_rate, new).norm() > AFC_RECHECK_CW_RATIO * line {
+        if modulated_line_share(block, self.out_rate, m, new, res) < AFC_RECHECK_CW_RATIO {
             return restore(self);
         }
         // The loop is off a carrier the AFC confirms: the entered one or the previous AFC
@@ -4389,6 +4443,96 @@ pub fn histogram(angles: &[f32], bins: usize) -> AngleHistogram {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P-12 follow-up: the re-check's tone test. An 8-PSK (RRC 0.35, 4 samples per symbol,
+    /// Es/N0 14 dB) keeps its X^M line when its residual carrier (0, 1, 10, 25 % of its power)
+    /// is removed (measured 1.0 / 1.1 / 4.6 / 6.4); a tone 10 dB over the in-band noise alone
+    /// (0.005), or 3 / 6 dB over an 8-PSK 100 Hz away, loses it.
+    #[test]
+    fn modulated_line_share_tells_a_residual_carrier_from_a_tone() {
+        let (br, sps) = (2400.0, 4usize);
+        let sr = br * sps as f64;
+        let n = 2048 * sps;
+        let res = sr / (n as f64 * 8.0);
+        let psk = |df: f64, seed: u64| {
+            let x = sa_gen::shaped(&sa_gen::ShapedParams {
+                constellation: sa_gen::Constellation::Psk8,
+                pulse: sa_gen::Pulse::rrc(0.35),
+                sample_rate: sr,
+                carrier: df,
+                baud: br,
+                len: n,
+                amp: 1.0,
+                complex: true,
+                seed,
+            });
+            let Samples::Complex(v) = x else {
+                unreachable!()
+            };
+            let p = v.iter().map(|z| f64::from(z.norm_sqr())).sum::<f64>() / n as f64;
+            v.iter().map(|z| z / p.sqrt() as f32).collect::<Vec<_>>()
+        };
+        let tone = |df: f64, pw: f64| {
+            (0..n)
+                .map(|i| {
+                    let t = sa_dsp::spectral::phasor(i, df, sr) * pw.sqrt();
+                    Complex32::new(t.re as f32, t.im as f32)
+                })
+                .collect::<Vec<_>>()
+        };
+        // Noise at Es/N0 14 dB (a unit-power signal) per sample, as on the matched filter's
+        // output the re-check measures (its noise is in-band).
+        let noisy = |x: Vec<Complex32>, seed: u64| {
+            let n0 = 10f64.powf(-1.4);
+            let Samples::Complex(w) = sa_gen::white_noise(n, n0.sqrt(), true, seed) else {
+                unreachable!()
+            };
+            x.iter()
+                .zip(w.iter())
+                .map(|(a, b)| a + b)
+                .collect::<Vec<_>>()
+        };
+        let add = |a: Vec<Complex32>, b: Vec<Complex32>| {
+            a.iter().zip(&b).map(|(x, y)| x + y).collect::<Vec<_>>()
+        };
+        let share = |x: &[Complex32], f: f64| modulated_line_share(x, sr, 8, f, res);
+        for resid in [0.0, 0.01, 0.1, 0.25] {
+            let x = noisy(add(psk(30.0, 3), tone(30.0, resid)), 4);
+            let r = share(&x, 30.0);
+            assert!(r >= 0.8, "residual {resid}: {r:.3}");
+        }
+        let gap = noisy(tone(100.0, 10.0 * 10f64.powf(-1.4)), 5);
+        let r = share(&gap, 100.0);
+        assert!(r < AFC_RECHECK_CW_RATIO / 2.0, "a tone in a gap: {r:.3}");
+        // A tone 3 / 6 dB over an 8-PSK 100 Hz away: its X^8 line is the block's strongest
+        // (the line the AFC takes), and it goes with the tone.
+        for pw in [2.0, 4.0] {
+            let both = noisy(add(psk(30.0, 6), tone(130.0, pw)), 7);
+            let l = |f: f64| {
+                dtft(
+                    &involution::power(&both, 8, Normalize::Magnitude),
+                    sr,
+                    8.0 * f,
+                )
+                .norm()
+            };
+            assert!(
+                l(130.0) > l(30.0),
+                "tone {pw}: its line is not the strongest"
+            );
+            let r = share(&both, 130.0);
+            assert!(
+                r < AFC_RECHECK_CW_RATIO,
+                "a tone {pw} times the PSK: {r:.3}"
+            );
+        }
+        // Off by a fraction of the line's resolution: the search finds the tone.
+        let r = share(&gap, 100.0 + 0.6 * res);
+        assert!(
+            r < AFC_RECHECK_CW_RATIO / 2.0,
+            "a tone a little off: {r:.3}"
+        );
+    }
 
     /// P-12: the cyclic check reads the wide input when one is attached, the buffer with RRC
     /// off, and nothing with RRC on but no input attached (the buffer is then the matched

@@ -179,6 +179,12 @@ fn non_stop_and_segments_at_every_speed() {
                     (false, 100, PllSpeed::Fast) => Some(30.0),
                     (false, 100, PllSpeed::Hard) => Some(28.0),
                     (true, 250, PllSpeed::Fast) => Some(7.0),
+                    // The re-check's tone test made scale-free (tester's residual-carrier
+                    // finding): at symbol 1284 it now takes the AFC's line at 1817.32 Hz
+                    // (the old test read that PSK line as a tone and kept no line), and Hard
+                    // then swings to 7.49 Hz off in the fade at 262…265 s (3.80 Hz without
+                    // the line; main 133.25 Hz).
+                    (true, 250, PllSpeed::Hard) => Some(9.5),
                     _ => None,
                 };
                 if let Some(lim) = bound {

@@ -8,8 +8,8 @@
 //! - A permanent drop of 13 dB, then a carrier step: the lock on the lower level clears the
 //!   fade guard's gap state, so the re-check takes the step on its strength again.
 //! - A CW interferer that appears together with a carrier step is never taken.
-//! - A PSK with a residual carrier (1…10 % of its power) should still have its step taken
-//!   (`#[ignore]`d: BUG, the re-check's CW test rejects it).
+//! - A PSK with a residual carrier (8-PSK 1 / 5 %, QPSK 10 % of its power) still has its
+//!   step taken; 8-PSK with 10 % is `#[ignore]`d (the AFC takes no line on it at all).
 //! - Offset QPSK and π/4-DQPSK bursts after a gap, 100 Hz apart.
 //! - NonStop (two passes) with and without AutoReset on a burst record.
 //!
@@ -276,42 +276,14 @@ fn a_tone_that_appears_with_a_step_is_not_taken() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
-/// A PSK with a small residual carrier (it moves with the signal) and a step that only the
-/// AFC's re-check takes: 8-PSK +30 Hz at Es/N0 14 dB (Hard) and QPSK +60 Hz at 12 dB (Fast,
-/// Hard), at 4 s. Without the residual carrier every run is within its limit after 6 s
-/// (8-PSK Hard 0.62 / 0.60 Hz, QPSK Fast 1.0, Hard 2.2 / 1.8 Hz without / with the
-/// equalizer); a carrier of 1 % (8-PSK) or 10 % (both) of the signal's power must not change
-/// that — the re-check's CW test is for a steady tone, not for a modulated line with a
-/// small carrier.
-///
-/// BUG (P-12 follow-up, `SymbolSync::recheck_afc`): the re-check rejects the step as a CW
-/// line. Measured after 6 s (eq off / on): 8-PSK 1 % Hard 34.7 / 30.8 Hz off (also with
-/// 2…7 %: 24…35 Hz), 10 % 31.9 / 31.6 Hz; QPSK 10 % Fast 67.8 / 60.0, Hard 63.2 / 54.0 Hz
-/// (QPSK still follows with 1…3 %, not from 5 %). The CW test compares the raw block's line at the new carrier
-/// (not normalized) with half the magnitude-normalized X^M line, which on a shaped, noisy
-/// 8-PSK is small, so a first-moment line of 0.1 (1 % of the power) already exceeds it. The
-/// base f83aac9 has no re-check and misses these steps too (8-PSK 1 % Hard −26.3 Hz, QPSK
-/// 10 % Fast / Hard −57.9 / −57.4 Hz at the end, the same as this branch).
-#[test]
-#[ignore = "BUG: the AFC re-check's CW test rejects a PSK with a 1…10 % residual carrier"]
-fn a_residual_carrier_does_not_block_a_step() {
+/// The residual-carrier runs: `(modulation, Es/N0, step Hz at 4 s, residual carrier powers,
+/// speeds)`, each with and without the equalizer; the failures (over the speed's limit after
+/// 6 s).
+type ResidualCase<'a> = (Mod, f64, f64, &'a [f64], &'a [PllSpeed]);
+
+fn residual_runs(cases: &[ResidualCase<'_>]) -> Vec<String> {
     let mut fails = Vec::new();
-    for (m, esn0, df, resids, speeds) in [
-        (
-            Mod::Psk8,
-            14.0,
-            30.0,
-            &[0.01, 0.1][..],
-            &[PllSpeed::Hard][..],
-        ),
-        (
-            Mod::Qpsk,
-            12.0,
-            60.0,
-            &[0.1][..],
-            &[PllSpeed::Fast, PllSpeed::Hard][..],
-        ),
-    ] {
+    for &(m, esn0, df, resids, speeds) in cases {
         let step = move |t: f64| if t >= 4.0 { df } else { 0.0 };
         for &resid in resids {
             let mut rec = Rec::new(m, esn0, 12.0, 27);
@@ -334,6 +306,48 @@ fn a_residual_carrier_does_not_block_a_step() {
             }
         }
     }
+    fails
+}
+
+/// A PSK with a small residual carrier (it moves with the signal) and a step that only the
+/// AFC's re-check takes: 8-PSK +30 Hz at Es/N0 14 dB (Hard) and QPSK +60 Hz at 12 dB (Fast,
+/// Hard), at 4 s. Without the residual carrier every run is within its limit after 6 s
+/// (8-PSK Hard 0.62 / 0.60 Hz, QPSK Fast 1.0, Hard 2.2 / 1.8 Hz without / with the
+/// equalizer); a carrier of 1 or 5 % (8-PSK) or 10 % (QPSK) of the signal's power must not
+/// change that — the re-check's CW test is for a steady tone, not for a modulated line with
+/// a small carrier.
+///
+/// Fixed (tester's finding on 8189c70): the CW test compared the raw block's line (not
+/// normalized) with half the magnitude-normalized X^M line, so a residual carrier of 1 %
+/// already read as a tone (8-PSK 1 % Hard 34.7 / 30.8 Hz off, QPSK 10 % Fast 67.8 / 60.0,
+/// Hard 63.2 / 54.0 Hz; the base f83aac9 has no re-check and misses these steps too). It now
+/// removes the steady tone at the line's carrier and keeps the line when its X^M line stays
+/// (`modulated_line_share`): measured after 6 s (eq off / on) 8-PSK 1 % 0.98 / 0.97 Hz, 5 %
+/// 2.40 / 2.01 Hz, QPSK 10 % Fast 1.66 / 1.15, Hard 1.22 / 1.64 Hz.
+#[test]
+fn a_residual_carrier_does_not_block_a_step() {
+    let fails = residual_runs(&[
+        (Mod::Psk8, 14.0, 30.0, &[0.01, 0.05], &[PllSpeed::Hard]),
+        (
+            Mod::Qpsk,
+            12.0,
+            60.0,
+            &[0.1],
+            &[PllSpeed::Fast, PllSpeed::Hard],
+        ),
+    ]);
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// 8-PSK with a residual carrier of 7…10 % of its power: the step (+30 Hz at 4 s, Hard) is
+/// not followed (31.9 / 31.6 Hz off with 10 %, eq off / on; the base f83aac9 the same). Not
+/// the re-check's CW test: the AFC takes no line on any block, also the first (the carrier,
+/// a third of the signal's amplitude, bends the 8-PSK points, so the X^8 line collapses), and
+/// the decision-directed loop stays unlocked from the start.
+#[test]
+#[ignore = "AFC limitation: no X^8 line on an 8-PSK with a 7…10 % residual carrier (also base)"]
+fn a_large_residual_carrier_on_8psk_is_followed() {
+    let fails = residual_runs(&[(Mod::Psk8, 14.0, 30.0, &[0.1], &[PllSpeed::Hard])]);
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
