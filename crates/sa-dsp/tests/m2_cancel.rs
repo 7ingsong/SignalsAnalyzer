@@ -124,18 +124,14 @@ fn g6_every_long_op_cancels_promptly() {
     let mut failures = Vec::new();
     for (name, run) in ops(&r, &c, cv) {
         pool.install(|| {
-            // Full run for reference.
-            let t = Instant::now();
-            run(&|_| ControlFlow::Continue(())).unwrap();
-            let full = t.elapsed();
+            // (No uncancelled reference run: its time was only printed, and every op runs to
+            // completion in `g6_progress_is_monotonic_and_completes`.)
             // Cancel at the first report ≥ 20 %. One retry absorbs a single preemption
             // spike on a loaded runner; a real uncancellable stretch fails both runs.
             let report = |(res, total, latency): &(Result<(), Cancelled>, Duration, Duration),
                           tag: &str| {
                 println!(
-                    "{name}: full {:.0} ms; cancelled run {:.0} ms, stop latency {:.1} ms, \
-                     result {:?}{tag}",
-                    full.as_secs_f64() * 1e3,
+                    "{name}: cancelled run {:.0} ms, stop latency {:.1} ms, result {:?}{tag}",
                     total.as_secs_f64() * 1e3,
                     latency.as_secs_f64() * 1e3,
                     res.as_ref().err(),

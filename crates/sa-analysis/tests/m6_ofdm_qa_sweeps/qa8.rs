@@ -102,8 +102,9 @@ struct Rec {
     warn: String,
 }
 
-/// Find CT (family of the truth) → ADP with `k`; error vs the truth.
-fn run(s: &Signal, p: &OfdmParams, k: Option<(u64, u64)>) -> (Rec, ofdm::OfdmAdpResult) {
+/// Prepare + Find CT (the candidate of the truth's family). Find CT does not depend on the
+/// assumed K, so one run serves every K variant of a signal.
+fn ct(s: &Signal, p: &OfdmParams) -> (ofdm::Prepared, ofdm::CtCandidate) {
     let pr = ofdm::prepare(s, &Selection::default(), &no_progress).unwrap();
     let ls_t = p.ls() as f64 * s.info.sample_rate / p.fd;
     let r = ofdm::find_ct(&pr.z, pr.sr, &CtParams::default(), &no_progress).unwrap();
@@ -113,6 +114,22 @@ fn run(s: &Signal, p: &OfdmParams, k: Option<(u64, u64)>) -> (Rec, ofdm::OfdmAdp
         .take(3)
         .find(|c| (c.ls as f64 - ls_t).abs() <= 1.5)
         .unwrap_or(&r.candidates[0]);
+    (pr, c)
+}
+
+/// Find CT (family of the truth) → ADP with `k`; error vs the truth.
+fn run(s: &Signal, p: &OfdmParams, k: Option<(u64, u64)>) -> (Rec, ofdm::OfdmAdpResult) {
+    let (pr, c) = ct(s, p);
+    adp(&pr, c, p, k)
+}
+
+/// ADP with `k` on a prepared signal and its Find CT candidate; error vs the truth.
+fn adp(
+    pr: &ofdm::Prepared,
+    c: ofdm::CtCandidate,
+    p: &OfdmParams,
+    k: Option<(u64, u64)>,
+) -> (Rec, ofdm::OfdmAdpResult) {
     let mut ap = OfdmAdpParams::new(c.lu, c.lg);
     ap.ls = Some(c.ls as f64);
     ap.band = pr.band;
@@ -195,14 +212,16 @@ fn assumed_k_correct_wrong_and_absent() {
                         if (sr - fd).abs() < 1e-6 { "(=Fd)" } else { "" },
                         snr.map_or("clean".into(), |v| format!("{v} dB"))
                     );
-                    // Without and with assumed K = None: identical.
-                    let (r0, a0) = run(&s, &p, None);
+                    // Without and with assumed K = None: identical (the second run repeats
+                    // the whole Find CT → ADP path; the K variants below share one Find CT).
+                    let (pr, c) = ct(&s, &p);
+                    let (r0, a0) = adp(&pr, c, &p, None);
                     let (_, a0b) = run(&s, &p, None);
                     if a0.offset_hz != a0b.offset_hz || a0.offset_method != a0b.offset_method {
                         fails.push(format!("{tag}: ADP not deterministic"));
                     }
                     // Correct K.
-                    let (rt, _) = run(&s, &p, Some(k_true));
+                    let (rt, _) = adp(&pr, c, &p, Some(k_true));
                     n_ok += 1;
                     n_cov += usize::from(rt.err <= rt.unc);
                     eprintln!(
@@ -239,7 +258,7 @@ fn assumed_k_correct_wrong_and_absent() {
                     // Wrong K (far and near).
                     for (kind, ks) in [("far", &far), ("near", &near)] {
                         for &k in ks.iter() {
-                            let (rw, _) = run(&s, &p, Some(k));
+                            let (rw, _) = adp(&pr, c, &p, Some(k));
                             n_wrong += 1;
                             if !rw.accepted {
                                 n_refused += 1;
