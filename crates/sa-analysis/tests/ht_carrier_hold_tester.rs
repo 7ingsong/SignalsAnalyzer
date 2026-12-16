@@ -9,9 +9,6 @@
 //! - QAM is not capped: static QAM-16 / QAM-64 at every speed within the limits.
 //!
 //! Numbers in the comments "main" are of the same records on main (94c96d9, before task H).
-//! Two tests fail on purpose (bugs for the developer):
-//! `burst_after_noise_is_reacquired_at_every_speed` and
-//! `pi4_dqpsk_medium_follows_20_hz_per_s_at_4800_bd`.
 
 mod ht_common;
 
@@ -124,19 +121,17 @@ fn equalizer_restart_follows_a_burst_at_another_offset() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
-/// BUG (P-12: "a burst after a noise lead-in (also the equalizer's restart) starts a new
-/// acquisition with the AFC measuring the burst again"; the same on main). The record of
+/// P-12: "a burst after a noise lead-in (also the equalizer's restart) starts a new
+/// acquisition with the AFC measuring the burst again". The record of
 /// `equalizer_restart_follows_a_burst_at_another_offset` (burst 2 100 Hz off after 8 s of
 /// noise):
-/// - 8-PSK 12 dB without the equalizer: neither Fast nor Hard follows burst 2 (108 / 103 Hz
-///   off, the AFC takes no line: `afc_offset_hz` None; main 92 / 109 Hz), while at 18 dB Fast
-///   does (0.5 Hz);
-/// - QPSK 14 dB with the equalizer: no speed follows burst 2 (Medium 100, Fast 100, Hard
-///   104 Hz off; AFC 0.03 Hz: not measured again; main the same), although 8-PSK at 12 dB is
-///   followed at every speed.
-// Coordinator decision (task H): the same on main, queued as a separate task.
+/// - 8-PSK 12 dB without the equalizer, Fast and Hard: burst 2 within 0.9 / 1.1 Hz (before
+///   the PLL follow-up 108 / 103 Hz off: the AFC had taken no line on the lead-in, so the rise
+///   started no new measurement, and Hard watched no rise at all);
+/// - QPSK 14 dB with the equalizer, Medium / Fast / Hard: 0.2 / 1.0 / 2.3 Hz (before: 100,
+///   100, 104 Hz off — the noise gap, 14 dB under the burst, was no fade and never became
+///   the fade guard's level, so the burst was no rise and the equalizer did not restart).
 #[test]
-#[ignore = "pre-existing, follow-up"]
 fn burst_after_noise_is_reacquired_at_every_speed() {
     let mut fails = Vec::new();
     for (m, esn0, eq, speeds) in [

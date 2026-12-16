@@ -99,7 +99,14 @@
 //! ([`PLL_UNLOCKED_BELOW`], [`PLL_UNLOCKED_HOLD`] symbols) leaks back towards the AFC's
 //! offset ([`PLL_UNLOCKED_LEAK`]): an unlocked decision-directed loop takes wrong decisions
 //! as its error and its frequency random-walks. Never during an acquisition (from a reset
-//! or an equalizer restart until the first lock), which it would fight.
+//! or an equalizer restart until the first lock), which it would fight. With the AFC on, a
+//! PSK loop clearly unlocked for [`PLL_UNLOCKED_HOLD`] symbols (locked before or not) is also
+//! measured again by the AFC, then at doubling intervals up to [`AFC_RECHECK_MAX`] (PLL
+//! follow-up, `SymbolSync::recheck_afc`): a carrier step the loop does not follow, or a wide
+//! loop that wandered, is taken from the new line when it is the entered or the previous
+//! AFC carrier, or clearly stronger than at the tracked carrier outside a gap or a fade (the
+//! leak then pulls towards it, not towards the old carrier); a steady tone (a line that goes
+//! with the tone at its carrier, [`modulated_line_share`]) is never taken.
 //!
 //! **Integral gain on unreliable decisions** (task H, [`PllSpeed::carrier_ki_max`]): once the
 //! carrier has locked or the AFC has measured it, the carrier loop's integral gain of an
@@ -114,11 +121,18 @@
 //! Fast ran to 1769 Hz and Hard over 1806…1828 Hz from 1817.4 Hz; now Medium stays within
 //! 1 Hz, Fast within 2.5 Hz and Hard within 2.1 Hz, while a clean 8-PSK at Es/N0 12 dB still
 //! follows a 20 Hz/s drift. A line the AFC took makes the carrier known as an entered range
-//! does (Fast / Hard skip the wide acquisition); a burst after a noise lead-in (also the
-//! equalizer's restart) then starts a new acquisition with the wide loop and the AFC
-//! measures the burst again. QAM keeps the design gains. With the AFC off and an entered
-//! carrier range the full gain stays on for the acquisition window (up to 6.8 s at
-//! 2400 Bd) until the first lock.
+//! does (Fast / Hard skip the wide acquisition). With the AFC on, a burst 10 dB over a noise
+//! lead-in or gap (also the equalizer's restart; a gap 10…20 dB under the burst becomes the
+//! fade guard's level after [`equalizer::EQ_FADE_MAX`] strobes) starts a new acquisition at
+//! every speed, from the AFC's carrier, and the AFC measures the burst again, unless the
+//! loop stayed locked through the drop (a shallow fade). QAM keeps the
+//! design gains. With the AFC off the full gain stays on for the acquisition window (up to
+//! 6.8 s at 2400 Bd) until the first lock; with the AFC on but without a line (it abstained
+//! on a poor signal) the acquisition's integral gain follows the running S/N as after a
+//! lock (the design gain from the reliable level, capped 3 dB under it), at every speed,
+//! except for the first [`PLL_CMA_FULL_GAIN`] symbols of a blind equalizer's convergence: a
+//! full-gain pull-in on such a signal wandered 20…78 Hz (8-PSK through fading at a MER of
+//! 7…9 dB).
 //!
 //! Fast tracks a linear Doppler drift `ḟ` while the steady-state phase error
 //! `2π·ḟ/(Br²·ω_n²)` stays small (5 Hz/s at 300 Bd: ≈ 0.1 rad; Medium ≈ 1 rad).
@@ -602,6 +616,25 @@ pub const KI_SNR_SYMBOLS: f64 = 128.0;
 pub const KI_SNR_BLEND_DB: f64 = 3.0;
 /// Symbols in a row of a clearly unlocked PSK carrier before [`PLL_UNLOCKED_LEAK`] acts.
 pub const PLL_UNLOCKED_HOLD: usize = 4 * LOCK_WINDOW;
+/// The longest interval (symbols) between two AFC re-checks of a PSK carrier that stays
+/// clearly unlocked (P-12 follow-up, `SymbolSync::recheck_afc`): the first after
+/// [`PLL_UNLOCKED_HOLD`] symbols, then twice as long each time up to this.
+pub const AFC_RECHECK_MAX: usize = 16 * PLL_UNLOCKED_HOLD;
+/// A re-check takes a new carrier only when its X^M line on the block is this many times the
+/// line at the tracked, the entered and the previous AFC carrier (`SymbolSync::recheck_afc`).
+pub const AFC_RECHECK_MARGIN: f64 = 3.0;
+/// A re-checked line within this many of its bins (`Br/(2048·M)`: 2.3 Hz for 8-PSK at
+/// 2400 Bd) of the tracked carrier leaves the loop as it is (`SymbolSync::recheck_afc`).
+pub const AFC_RECHECK_NEAR_BINS: f64 = 16.0;
+/// A re-checked line that keeps less than this fraction of its X^M line once the steady tone
+/// at its carrier is removed ([`modulated_line_share`]) is a tone's (a CW interferer), not an
+/// M-PSK's, whose line stays with the modulation also when it carries a residual carrier
+/// (`SymbolSync::recheck_afc`).
+pub const AFC_RECHECK_CW_RATIO: f64 = 0.5;
+/// Symbols after an equalizer (re)start or a new acquisition for which the acquisition keeps
+/// the full integral gain while the equalizer is blind (CMA), without an AFC line: the CMA's
+/// warm-up and its shortest stretch in a mode (`SymbolSync::carrier_ki`).
+pub const PLL_CMA_FULL_GAIN: usize = equalizer::EQ_WARMUP + equalizer::EQ_MIN_MODE_SYMBOLS;
 /// Normalized lock metric (see [`DemodStats::carrier_lock`]) under which the loop counts as
 /// clearly unlocked for [`PLL_UNLOCKED_LEAK`].
 pub const PLL_UNLOCKED_BELOW: f64 = 0.5 * CARRIER_LOCK_THRESHOLD;
@@ -764,6 +797,58 @@ fn limit(z: Complex32, lim: Option<f32>) -> Complex32 {
         Some(l) if z.norm() > l => z * (l / z.norm()),
         _ => z,
     }
+}
+
+/// How much of the X^M line (magnitude-normalized, at `m·f`) of `block` (sample rate `sr`)
+/// is left once the steady tone at its carrier `f` is removed: the first-moment line (the
+/// raw block's) is searched within ±`res` of `f` (17 points), its tone (that frequency, its
+/// complex amplitude) is subtracted, and the ratio of the X^M lines after and before, each
+/// over its local floor (4…11 bins either side), is returned (the line before counted as at
+/// least three floors). An M-PSK keeps its line (a residual
+/// carrier of the signal is a line of the PSK at the same carrier: removing it leaves the
+/// modulation, ≥ 1); a line made by a tone collapses with the tone (a CW in a gap, or a tone
+/// as strong as a PSK at another carrier: ≪ 1). Scale-free, so a residual carrier of any
+/// size short of the whole signal is no tone (P-12 follow-up, `SymbolSync::recheck_afc`).
+pub fn modulated_line_share(block: &[Complex32], sr: f64, m: u32, f: f64, res: f64) -> f64 {
+    let mf = f64::from(m);
+    let n = block.len().max(1) as f64;
+    // The X^M line's power over its local floor (the mean power 4…11 bins of the block either
+    // side: the X^M self-noise of a shaped PSK is not white), and the floor.
+    let bin = sr / n;
+    let excess = |x: &[Complex32]| {
+        let w = involution::power(x, m, Normalize::Magnitude);
+        let at = |g: f64| dtft(&w, sr, g).norm_sqr();
+        let line = at(mf * f);
+        let fl = (4..12)
+            .flat_map(|k| [-1.0, 1.0].map(|sg| at(mf * f + sg * f64::from(k) * bin)))
+            .sum::<f64>()
+            / 16.0;
+        ((line - fl).max(0.0), fl)
+    };
+    // At least a few floors (a line barely over the floor, or a PSK whose large residual
+    // carrier bends its constellation: its line comes back with the carrier removed).
+    let (before, fl) = excess(block);
+    let before = before.max(3.0 * fl);
+    if before.is_nan() || before <= 0.0 {
+        return 0.0;
+    }
+    let (f1, a) = (-8..=8)
+        .map(|k| {
+            let g = f + f64::from(k) * res / 8.0;
+            (g, dtft(block, sr, g))
+        })
+        .fold((f, C64::new(0.0, 0.0)), |b, c| {
+            if c.1.norm() > b.1.norm() { c } else { b }
+        });
+    let rest: Vec<Complex32> = block
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| {
+            let t = a * sa_dsp::spectral::phasor(i, f1, sr);
+            x - Complex32::new(t.re as f32, t.im as f32)
+        })
+        .collect();
+    (excess(&rest).0 / before).sqrt()
 }
 
 /// `Σ w[i]·e^{−j2πfi/sr} / n`.
@@ -1458,6 +1543,18 @@ pub struct SymbolSync {
     /// Equalizer restart on a burst after noise: the AFC runs again on the samples from this
     /// one on (the first AFC measured the noise ahead of it), once enough are buffered.
     afc_again: Option<usize>,
+    /// The pending `afc_again` is a re-check of a carrier that stays unlocked
+    /// ([`Self::recheck_afc`]), not a burst's new measurement.
+    afc_recheck: bool,
+    /// `unlocked_run` at which the next re-check is made, and the interval after it
+    /// ([`AFC_RECHECK_MAX`]).
+    recheck_at: usize,
+    recheck_gap: usize,
+    /// The last [`Self::run_afc`] took a line.
+    afc_took: bool,
+    /// The equalizer's restart generation last seen and the symbol count at which it
+    /// changed (the time limit of the CMA's full gain, [`PLL_CMA_FULL_GAIN`]).
+    eq_gen: (u64, usize),
     /// In [`Self::flush`]: no more samples will come.
     flushing: bool,
     afc_offset: Option<f64>,
@@ -1613,6 +1710,11 @@ impl SymbolSync {
             gain_init: false,
             afc_pending: false,
             afc_again: None,
+            afc_recheck: false,
+            recheck_at: PLL_UNLOCKED_HOLD,
+            recheck_gap: PLL_UNLOCKED_HOLD,
+            afc_took: false,
+            eq_gen: (0, 0),
             flushing: false,
             afc_offset: None,
             afc_res: 0.0,
@@ -1722,6 +1824,9 @@ impl SymbolSync {
         self.t_prev = None;
         self.afc_pending = self.p.afc && self.pll_on();
         self.afc_again = None;
+        self.afc_recheck = false;
+        self.recheck_at = PLL_UNLOCKED_HOLD;
+        self.recheck_gap = PLL_UNLOCKED_HOLD;
         self.lock_c = Window::default();
         self.unlocked_run = 0;
         self.snr_mom = (Ema::new(KI_SNR_SYMBOLS), Ema::new(KI_SNR_SYMBOLS));
@@ -1876,9 +1981,12 @@ impl SymbolSync {
     }
 
     /// The carrier loop's integral gain per symbol (task H). The loop design's
-    /// ([`loop_gains`]) during an acquisition (no lock yet since the last reset or new
-    /// acquisition and no AFC line, for at most [`PLL_ACQ_WINDOW`] symbols: a pull-in from a
-    /// carrier error, also at a low S/N). Afterwards it follows the running decision-free
+    /// ([`loop_gains`]) during an acquisition with the AFC off (no lock yet since the last
+    /// reset or new acquisition, for at most [`PLL_ACQ_WINDOW`] symbols: a pull-in from a
+    /// carrier error, also at a low S/N); with the AFC on but without a line (PLL follow-up)
+    /// the design gain from `ki_snr_db` on and capped as below under it (capped for the first
+    /// [`KI_SNR_SYMBOLS`] symbols of the acquisition, while the running S/N settles).
+    /// Afterwards it follows the running decision-free
     /// M2M4 S/N of the symbols (over [`KI_SNR_SYMBOLS`]; the modulus does not depend on the
     /// carrier phase, so a slipping loop after a carrier jump still sees a strong signal),
     /// with `B` = [`KI_SNR_BLEND_DB`] and the speed in use (Fast during a gear shift):
@@ -1890,14 +1998,14 @@ impl SymbolSync {
     /// - Hard from `ki_snr_db + 2·B` on: its own design gain (a fast frequency swing at a
     ///   high S/N);
     ///
-    /// geometrically blended in between. With the AFC off and an entered carrier range there
-    /// is no AFC line, so the full gain stays on for the whole acquisition window (up to
-    /// [`PLL_ACQ_WINDOW`] symbols, 6.8 s at 2400 Bd) unless the carrier locks before.
+    /// geometrically blended in between. With the AFC off there is no AFC line, so the full
+    /// gain stays on for the whole acquisition window (up to [`PLL_ACQ_WINDOW`] symbols,
+    /// 6.8 s at 2400 Bd) unless the carrier locks before.
     fn carrier_ki(&self) -> f64 {
         let ki = self.kc.1;
         let acquiring =
             !(self.locked_once || self.afc_line) && self.count < self.acq_from + PLL_ACQ_WINDOW;
-        if self.c.kind().is_qam() || acquiring {
+        if self.c.kind().is_qam() || (acquiring && !self.p.afc) {
             return ki;
         }
         let s = if self.fast_until >= 2 && self.count < self.fast_until {
@@ -1905,13 +2013,38 @@ impl SymbolSync {
         } else {
             self.p.pll
         };
-        let mid = s.carrier_ki_full(ki, self.p.br);
-        let cap = s.carrier_ki_at(mid, self.p.br);
         let thr = match s {
             PllSpeed::Slow | PllSpeed::Medium => self.ki_snr_db_slow,
             PllSpeed::Fast | PllSpeed::Hard => self.ki_snr_db,
         };
         let x = (self.symbol_snr_db() - thr) / KI_SNR_BLEND_DB;
+        if acquiring {
+            // The AFC on but without a line (P-12 follow-up): the design gain where the
+            // decisions are reliable, capped below as after a lock — a signal whose X^M line
+            // the AFC cannot see is too poor for a full-gain decision-directed pull-in, whose
+            // integrator random-walks (8-PSK through fading at a MER of 7…9 dB: Fast / Hard
+            // 20…78 Hz off). Capped until the running S/N has its length of symbols (its
+            // first values read a strong signal). Not for the first [`PLL_CMA_FULL_GAIN`]
+            // symbols of a blind (CMA) equalizer's convergence (from its restart or the new
+            // acquisition): the S/N of its output rises with its taps, not with the decisions,
+            // and its switch to LMS needs the carrier the pull-in finds (8-PSK through
+            // multipath 60 / 150 Hz off, the AFC without a line: locked 4000 symbols later or
+            // not at all with the cap from the start, also with the design gain down to `B`
+            // under the level). A longer blind stretch (a poor signal the CMA cannot open)
+            // gets the schedule, so its pull-in does not wander either.
+            if self.eq.as_ref().is_some_and(|e| e.mode() == EqMode::Cma)
+                && self.count < self.acq_from.max(self.eq_gen.1) + PLL_CMA_FULL_GAIN
+            {
+                return ki;
+            }
+            let cap = s.carrier_ki_at(ki, self.p.br);
+            if self.count < self.acq_from + KI_SNR_SYMBOLS as usize {
+                return cap;
+            }
+            return cap * (ki / cap).powf((x + 1.0).clamp(0.0, 1.0));
+        }
+        let mid = s.carrier_ki_full(ki, self.p.br);
+        let cap = s.carrier_ki_at(mid, self.p.br);
         if x >= 1.0 {
             mid * (ki / mid).powf((x - 1.0).min(1.0))
         } else {
@@ -1948,6 +2081,9 @@ impl SymbolSync {
     /// carrier locks again, for another [`PLL_ACQ_WINDOW`] symbols.
     fn reopen_acquisition(&mut self) {
         self.unlocked_run = 0;
+        self.recheck_at = PLL_UNLOCKED_HOLD;
+        self.recheck_gap = PLL_UNLOCKED_HOLD;
+        self.afc_recheck = false;
         self.locked_once = false;
         self.acq_from = self.count;
         self.uncap();
@@ -1961,29 +2097,51 @@ impl SymbolSync {
     ///
     /// Task H: likewise where the AFC's line made the carrier known (the cap would bind for
     /// an unknown carrier): the new acquisition starts from the AFC's carrier with the wide
-    /// loop and the AFC measures the burst again.
+    /// loop and the AFC measures the burst again. PLL follow-up: with the AFC on, at every
+    /// speed and also without a line (the first AFC abstained on the lead-in, or Hard, whose
+    /// acquisition is its capped loop): before, a burst 100 Hz off after 8 s of noise was
+    /// not followed (8-PSK at 12 dB, Fast / Hard 108 / 103 Hz off). A loop that stayed
+    /// locked through the drop ([`Self::held_lock`]: a shallow fade of a continuous signal)
+    /// keeps its carrier.
     fn watch_rise(&mut self, p: f32) {
         let br = self.p.br;
         let binds = |s: PllSpeed| s.carrier_bn_at(br) < s.acquisition_bn_at(br);
         let afc_known = self.afc_line
             && !self.p.carrier_known()
             && (binds(self.p.pll) || (self.fast_until >= 2 && binds(PllSpeed::Fast)));
-        if !(self.pll_on() && (self.cap_binds() || afc_known)) || !self.eq_fade.update(f64::from(p))
+        // With the AFC on, at every speed (P-12 follow-up): the AFC measures the burst again.
+        let afc = self.p.afc;
+        if !(self.pll_on() && (self.cap_binds() || afc_known || afc))
+            || !self.eq_fade.update(f64::from(p))
         {
             return;
         }
         if let Some((_, ratio, noise)) = self.eq_fade.take_rescale()
             && !noise
             && ratio >= equalizer::EQ_RESTART_RISE
+            && !self.held_lock()
         {
             self.reopen_acquisition();
-            if afc_known {
+            if afc {
+                // Back to the AFC's carrier (the entered one without a line; the loop may have
+                // wandered on the noise), which no longer counts as known until the AFC
+                // measures the burst.
                 self.omega = self.afc_offset.map_or(0.0, |df| TAU * df / br);
-                self.afc_line = false;
-                self.carrier_gains();
+                if std::mem::take(&mut self.afc_line) {
+                    self.carrier_gains();
+                }
                 self.afc_again = Some(self.t_next.max(0.0) as usize);
+                self.afc_recheck = false;
             }
         }
+    }
+
+    /// The carrier loop has locked and has not been clearly unlocked for
+    /// [`PLL_UNLOCKED_HOLD`] symbols: a rise after a drop it stayed locked through (a shallow
+    /// fade of a continuous signal) keeps the tracked carrier; only a loop that lost the
+    /// signal (a gap, a noise lead-in) starts over from the AFC's carrier.
+    fn held_lock(&self) -> bool {
+        self.locked_once && self.unlocked_run < PLL_UNLOCKED_HOLD
     }
 
     /// Append baseband samples and process every complete symbol.
@@ -2075,6 +2233,7 @@ impl SymbolSync {
             (self.omega, self.theta, self.afc_offset) = before;
             return false;
         }
+        self.afc_took = self.afc_offset.is_some();
         if self.afc_offset.is_none() {
             self.afc_offset = before.2;
         } else if !self.afc_line && !self.c.kind().is_qam() {
@@ -2511,11 +2670,134 @@ impl SymbolSync {
         let prev = self.afc_offset;
         // `t_next` is relative to the sub-buffer already. After a range revert nothing was
         // measured: keep the offset in use.
-        if self.run_afc(0, self.base + o) {
+        if std::mem::take(&mut self.afc_recheck) {
+            self.recheck_afc(self.base + o);
+        } else if self.run_afc(0, self.base + o) {
             self.validate_afc(prev);
         }
         self.t_next = t;
         self.buf = full;
+    }
+
+    /// A re-check of the carrier (P-12 follow-up) on the buffered block (from the absolute
+    /// output index `abs0`), for a PSK carrier loop that has stayed clearly unlocked for
+    /// `recheck_at` symbols with the AFC on: a carrier step the loop does not follow (Hard on
+    /// a QPSK +60 Hz step at Es/N0 10 dB slipped for 4 s; the unlocked leak pulled it back
+    /// to the old AFC carrier meanwhile), or a wide loop that wandered off a poor signal. The
+    /// AFC's line is taken (carrier, phase, the leak's target, a known carrier) when the loop
+    /// is more than [`AFC_RECHECK_NEAR_BINS`] of the line's resolution off it and either
+    /// - it is the entered or the previous AFC carrier (within [`AFC_REFINE_BINS`]), or
+    /// - its X^M line on the block is [`AFC_RECHECK_MARGIN`] times the line at the tracked,
+    ///   the entered and the previous carrier, the running S/N is at most
+    ///   [`KI_SNR_BLEND_DB`] under the level where the decisions are reliable, the block is
+    ///   not of a gap or a fade ([`equalizer::FadeGuard::dropped`]) and the line is not a
+    ///   comb alias (within [`AFC_RECHECK_NEAR_BINS`] of a whole Br/M from the tracked, the
+    ///   entered or the previous AFC carrier: the comb's ambiguity, which the decisions do
+    ///   not see — so a real step that close to a whole Br/M, 8-PSK at 2400 Bd 300 ± 2.3 Hz,
+    ///   is not taken on its strength);
+    ///
+    /// and in both cases it is modulated: a line that keeps less than
+    /// [`AFC_RECHECK_CW_RATIO`] of its X^M line once the steady tone at its carrier is removed
+    /// ([`modulated_line_share`]) is a tone's (a CW interferer in a gap, whose M2M4 S/N reads
+    /// high and on which an M-PSK loop then reads locked); a PSK with a residual carrier keeps
+    /// it. Otherwise nothing changes, also the AFC's resolution and block.
+    fn recheck_afc(&mut self, abs0: usize) {
+        let saved = (
+            self.omega,
+            self.theta,
+            self.afc_offset,
+            self.afc_line,
+            self.afc_res,
+            self.afc_abs,
+        );
+        let br = self.p.br;
+        let cur = self.omega * br / TAU;
+        let restore = |s: &mut Self| {
+            let line = s.afc_line;
+            (
+                s.omega,
+                s.theta,
+                s.afc_offset,
+                s.afc_line,
+                s.afc_res,
+                s.afc_abs,
+            ) = saved;
+            if line != s.afc_line {
+                s.carrier_gains();
+            }
+        };
+        if !(self.run_afc(0, abs0) && self.afc_took) {
+            return restore(self);
+        }
+        let Some(new) = self.afc_offset else {
+            return restore(self);
+        };
+        let m = self.c.order();
+        let mf = f64::from(m);
+        let n = self
+            .buf
+            .len()
+            .min((AFC_COARSE_SYMBOLS as f64 * self.sps) as usize);
+        if n < 64 {
+            return restore(self);
+        }
+        let block = &self.buf[..n];
+        let w = involution::power(block, m, Normalize::Magnitude);
+        let score = |df: f64| dtft(&w, self.out_rate, mf * df).norm();
+        let res = self.out_rate / (n as f64 * mf);
+        // Near the tracked carrier (within the loop's reach) the loop is right: it is finer
+        // than a line re-measured on a poor block (on a real STANAG 4285 record ±1 Hz, which
+        // Slow then took seconds to pull back), so nothing changes.
+        if (new - cur).abs() <= AFC_RECHECK_NEAR_BINS * res {
+            return restore(self);
+        }
+        // An unmodulated line: a steady tone, not the M-PSK (its X^M line goes with the tone).
+        let line = score(new);
+        if modulated_line_share(block, self.out_rate, m, new, res) < AFC_RECHECK_CW_RATIO {
+            return restore(self);
+        }
+        // The loop is off a carrier the AFC confirms: the entered one or the previous AFC
+        // carrier (within a few bins of the line; also back from a comb sideline) …
+        let same = |a: f64| (a - new).abs() <= AFC_REFINE_BINS * res;
+        let refs = [Some(0.0), saved.2];
+        if refs.iter().flatten().any(|&a| same(a)) {
+            return self.recheck_took();
+        }
+        // … or a new carrier: never on a gap's or a fade's block, and never a comb alias.
+        let step = br / mf;
+        let alias = |a: f64| {
+            let d = (new - a) / step;
+            d.round() != 0.0 && (d - d.round()).abs() * step <= AFC_RECHECK_NEAR_BINS * res
+        };
+        let others = [Some(cur), Some(0.0), saved.2];
+        if self.eq_fade.dropped() || others.iter().flatten().any(|&a| alias(a)) {
+            return restore(self);
+        }
+        // A line far over those at the tracked, the entered and the previous carrier, and a
+        // signal whose decisions are nearly reliable (on the record, in fades at an S/N of
+        // 4…7 dB, the AFC took lines 68 / 108 Hz off at 1.6…2.4 times the others; carrier
+        // steps 4.5…35 times at 9.6…12.7 dB).
+        let best = others
+            .iter()
+            .flatten()
+            .map(|&a| score(a))
+            .fold(0.0, f64::max);
+        let thr = match self.p.pll {
+            PllSpeed::Slow | PllSpeed::Medium => self.ki_snr_db_slow,
+            PllSpeed::Fast | PllSpeed::Hard => self.ki_snr_db,
+        };
+        let strong = self.symbol_snr_db() >= thr - KI_SNR_BLEND_DB;
+        if strong && line > AFC_RECHECK_MARGIN * best {
+            self.recheck_took();
+        } else {
+            restore(self);
+        }
+    }
+
+    /// [`Self::recheck_afc`] took the line: the next re-check after the current interval
+    /// (the unlocked run goes on: the loop counts as unlocked through it until it locks).
+    fn recheck_took(&mut self) {
+        self.recheck_at = self.unlocked_run + self.recheck_gap;
     }
 
     /// After [`Self::rerun_afc`]: the re-measured offset is taken only when its X^M line on
@@ -2896,11 +3178,27 @@ impl SymbolSync {
                     if self.cap_from.is_none() {
                         self.cap_from = Some(self.count);
                     }
+                    self.recheck_at = PLL_UNLOCKED_HOLD;
+                    self.recheck_gap = PLL_UNLOCKED_HOLD;
+                    // The level the fade guard took as a gap's is the signal's.
+                    self.eq_fade.clear_quiet();
                 }
                 if lock < PLL_UNLOCKED_BELOW {
                     self.unlocked_run += 1;
                 } else {
                     self.unlocked_run = 0;
+                }
+                // P-12 follow-up: a PSK carrier clearly unlocked for a long stretch is measured
+                // again by the AFC ([`Self::recheck_afc`]), at growing intervals.
+                if self.p.afc
+                    && !self.c.kind().is_qam()
+                    && self.afc_again.is_none()
+                    && self.unlocked_run >= self.recheck_at
+                {
+                    self.recheck_gap = (2 * self.recheck_gap).min(AFC_RECHECK_MAX);
+                    self.recheck_at = self.unlocked_run + self.recheck_gap;
+                    self.afc_recheck = true;
+                    self.afc_again = Some(self.t_next.max(0.0) as usize);
                 }
                 // #27: a PSK loop that was locked and then stays clearly unlocked for a long
                 // stretch leaks back towards the AFC's carrier (with the AFC on; never during
@@ -3056,6 +3354,11 @@ impl SymbolSync {
             self.eq_fade_edge();
         }
         let faded = !silent && (self.eq_fade.fading() || self.eq_fade.spike());
+        if let Some(g) = self.eq.as_ref().map(|e| e.generation())
+            && g != self.eq_gen.0
+        {
+            self.eq_gen = (g, self.count);
+        }
         let Some(eq) = self.eq.as_mut() else {
             // Not reached (dispatched only with the equalizer on): move on.
             return self.advance(t, s, Complex32::new(0.0, 0.0), 0.0);
@@ -3134,6 +3437,11 @@ impl SymbolSync {
                         eq.reset();
                     }
                     self.eq_settle = equalizer::EQ_WARMUP + eq.len();
+                    // P-12 follow-up: a carrier loop that stayed locked through the drop
+                    // keeps its carrier and clock.
+                    if self.held_lock() {
+                        return;
+                    }
                     self.omega = self.afc_offset.map_or(0.0, |df| TAU * df / self.p.br);
                     self.integ = 0.0;
                     self.reopen_acquisition();
@@ -3146,6 +3454,7 @@ impl SymbolSync {
                     // may have measured the noise ahead of it).
                     if self.p.afc && self.pll_on() {
                         self.afc_again = Some(self.t_next.max(0.0) as usize);
+                        self.afc_recheck = false;
                     }
                 }
             }
@@ -4134,6 +4443,96 @@ pub fn histogram(angles: &[f32], bins: usize) -> AngleHistogram {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P-12 follow-up: the re-check's tone test. An 8-PSK (RRC 0.35, 4 samples per symbol,
+    /// Es/N0 14 dB) keeps its X^M line when its residual carrier (0, 1, 10, 25 % of its power)
+    /// is removed (measured 1.0 / 1.1 / 4.6 / 6.4); a tone 10 dB over the in-band noise alone
+    /// (0.005), or 3 / 6 dB over an 8-PSK 100 Hz away, loses it.
+    #[test]
+    fn modulated_line_share_tells_a_residual_carrier_from_a_tone() {
+        let (br, sps) = (2400.0, 4usize);
+        let sr = br * sps as f64;
+        let n = 2048 * sps;
+        let res = sr / (n as f64 * 8.0);
+        let psk = |df: f64, seed: u64| {
+            let x = sa_gen::shaped(&sa_gen::ShapedParams {
+                constellation: sa_gen::Constellation::Psk8,
+                pulse: sa_gen::Pulse::rrc(0.35),
+                sample_rate: sr,
+                carrier: df,
+                baud: br,
+                len: n,
+                amp: 1.0,
+                complex: true,
+                seed,
+            });
+            let Samples::Complex(v) = x else {
+                unreachable!()
+            };
+            let p = v.iter().map(|z| f64::from(z.norm_sqr())).sum::<f64>() / n as f64;
+            v.iter().map(|z| z / p.sqrt() as f32).collect::<Vec<_>>()
+        };
+        let tone = |df: f64, pw: f64| {
+            (0..n)
+                .map(|i| {
+                    let t = sa_dsp::spectral::phasor(i, df, sr) * pw.sqrt();
+                    Complex32::new(t.re as f32, t.im as f32)
+                })
+                .collect::<Vec<_>>()
+        };
+        // Noise at Es/N0 14 dB (a unit-power signal) per sample, as on the matched filter's
+        // output the re-check measures (its noise is in-band).
+        let noisy = |x: Vec<Complex32>, seed: u64| {
+            let n0 = 10f64.powf(-1.4);
+            let Samples::Complex(w) = sa_gen::white_noise(n, n0.sqrt(), true, seed) else {
+                unreachable!()
+            };
+            x.iter()
+                .zip(w.iter())
+                .map(|(a, b)| a + b)
+                .collect::<Vec<_>>()
+        };
+        let add = |a: Vec<Complex32>, b: Vec<Complex32>| {
+            a.iter().zip(&b).map(|(x, y)| x + y).collect::<Vec<_>>()
+        };
+        let share = |x: &[Complex32], f: f64| modulated_line_share(x, sr, 8, f, res);
+        for resid in [0.0, 0.01, 0.1, 0.25] {
+            let x = noisy(add(psk(30.0, 3), tone(30.0, resid)), 4);
+            let r = share(&x, 30.0);
+            assert!(r >= 0.8, "residual {resid}: {r:.3}");
+        }
+        let gap = noisy(tone(100.0, 10.0 * 10f64.powf(-1.4)), 5);
+        let r = share(&gap, 100.0);
+        assert!(r < AFC_RECHECK_CW_RATIO / 2.0, "a tone in a gap: {r:.3}");
+        // A tone 3 / 6 dB over an 8-PSK 100 Hz away: its X^8 line is the block's strongest
+        // (the line the AFC takes), and it goes with the tone.
+        for pw in [2.0, 4.0] {
+            let both = noisy(add(psk(30.0, 6), tone(130.0, pw)), 7);
+            let l = |f: f64| {
+                dtft(
+                    &involution::power(&both, 8, Normalize::Magnitude),
+                    sr,
+                    8.0 * f,
+                )
+                .norm()
+            };
+            assert!(
+                l(130.0) > l(30.0),
+                "tone {pw}: its line is not the strongest"
+            );
+            let r = share(&both, 130.0);
+            assert!(
+                r < AFC_RECHECK_CW_RATIO,
+                "a tone {pw} times the PSK: {r:.3}"
+            );
+        }
+        // Off by a fraction of the line's resolution: the search finds the tone.
+        let r = share(&gap, 100.0 + 0.6 * res);
+        assert!(
+            r < AFC_RECHECK_CW_RATIO / 2.0,
+            "a tone a little off: {r:.3}"
+        );
+    }
 
     /// P-12: the cyclic check reads the wide input when one is attached, the buffer with RRC
     /// off, and nothing with RRC on but no input attached (the buffer is then the matched

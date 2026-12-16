@@ -12,9 +12,6 @@
 //!
 //! Rows that main (94c96d9, before task H) already missed are bounded by main's value (no
 //! regression), measured with these same files on main's tree; see `PRE_EXISTING_*`.
-//! Two tests fail on purpose (bugs for the developer):
-//! `low_mer_fading_8psk_with_the_afc_abstaining_holds_the_carrier` (P-12's acceptance on more
-//! seeds) and `hard_follows_a_qpsk_60_hz_step_at_24_ksps` (a regression against main).
 
 mod ht_common;
 
@@ -26,18 +23,14 @@ const BR: f64 = 2400.0;
 /// Rows of `clean_psk_keeps_the_full_gain_over_seeds` over the developer's limit on main as
 /// well, with the same value on main (`"<mod> <Es/N0> <drift> <step> <seed> <speed>"`, main's
 /// max deviation in Hz): the loop design's gain lags as much there.
+/// (PLL follow-up: the AFC's re-check of a long unlock now makes Fast follow the 60 Hz step
+/// of QPSK at 12 dB, 0.8…1.2 Hz, and Hard the 8-PSK 5 Hz/s of seed 6, 5.2 Hz: those rows
+/// were dropped from the table.)
 const PRE_EXISTING_CLEAN: &[(&str, f64)] = &[
-    ("8-PSK 12 5 0 6 Hard", 10.95),
     ("8-PSK 12 20 0 2 Fast", 8.45),
     ("8-PSK 12 20 0 2 Hard", 15.07),
     ("8-PSK 12 20 0 5 Fast", 11.64),
     ("8-PSK 12 20 0 6 Fast", 7.93),
-    // Fast never followed a 60 Hz step of QPSK at 12 dB (the developer's seed 4 does).
-    ("QPSK 12 0 60 1 Fast", 55.55),
-    ("QPSK 12 0 60 2 Fast", 53.80),
-    ("QPSK 12 0 60 3 Fast", 57.42),
-    ("QPSK 12 0 60 5 Fast", 53.36),
-    ("QPSK 12 0 60 6 Fast", 56.34),
 ];
 
 /// Rows of `modulations_and_rates_hold_the_carrier` over P-12's limit on main (main's max
@@ -74,7 +67,7 @@ fn clean_psk_keeps_the_full_gain_over_seeds() {
     use PllSpeed::{Fast, Hard, Medium};
     type Row<'a> = (Mod, f64, f64, f64, &'a [(PllSpeed, f64)]);
     let all: &[(PllSpeed, f64)] = &[(Medium, 3.0), (Fast, 6.0), (Hard, 6.0)];
-    let rows: [Row<'_>; 10] = [
+    let rows: [Row<'_>; 12] = [
         (Mod::Psk8, 12.0, 5.0, 0.0, all),
         (Mod::Psk8, 14.0, 5.0, 0.0, all),
         (Mod::Psk8, 12.0, 20.0, 0.0, &[(Fast, 6.0), (Hard, 10.0)]),
@@ -83,6 +76,9 @@ fn clean_psk_keeps_the_full_gain_over_seeds() {
         (Mod::Qpsk, 10.0, 20.0, 0.0, all),
         (Mod::Psk8, 12.0, 0.0, 10.0, &[(Fast, 6.0), (Hard, 6.0)]),
         (Mod::Psk8, 16.0, 0.0, 30.0, &[(Hard, 6.0)]),
+        // PLL follow-up: Hard follows the 30 Hz step at 12 / 14 dB too (the AFC's re-check).
+        (Mod::Psk8, 12.0, 0.0, 30.0, &[(Hard, 6.0)]),
+        (Mod::Psk8, 14.0, 0.0, 30.0, &[(Hard, 6.0)]),
         (Mod::Qpsk, 10.0, 0.0, 60.0, &[(Hard, 6.0)]),
         (Mod::Qpsk, 12.0, 0.0, 60.0, &[(Fast, 6.0), (Hard, 6.0)]),
     ];
@@ -257,17 +253,14 @@ fn modulations_and_rates_hold_the_carrier() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
-/// BUG (P-12 acceptance, also on main): 8-PSK at Es/N0 20 dB through the fading two-path
-/// channel of `low_mer_fading_psk_holds_the_carrier` (MER 7…9 dB), seeds on which the AFC
-/// takes no line (`afc_offset_hz` None): with no lock and no AFC line, Fast and Hard stay in
-/// their acquisition (full width and full integral gain, up to `PLL_ACQ_WINDOW` = 16 384
-/// symbols, 6.8 s) and wander 9…78 Hz off between symbols 2400 and 16 384 (after the window
-/// they are within 3 Hz). P-12 requires 6 Hz after the first 2400 symbols "over three seeds";
-/// the developer's seeds 1…3 pass, 7 of 30 seeds (4, 14, 15, 16, 18, 20, 30) do not. Main:
-/// the same seeds, larger.
-// Coordinator decision (task H): documented limitation, not a P-12 failure to fix here.
+/// P-12 acceptance on more seeds: 8-PSK at Es/N0 20 dB through the fading two-path channel
+/// of `low_mer_fading_psk_holds_the_carrier` (MER 7…9 dB), seeds on which the first AFC takes
+/// no line. Before the PLL follow-up Fast and Hard then ran their full-gain acquisition (up
+/// to `PLL_ACQ_WINDOW` = 16 384 symbols) and wandered 20…78 / 20…56 Hz off (Medium up to
+/// 3.13 Hz); now the acquisition's integral gain follows the running S/N while the AFC has
+/// no line and the AFC re-checks a long unlock (it takes the line on a later block): Fast
+/// ≤ 2.6, Hard ≤ 2.8, Medium ≤ 1.1 Hz.
 #[test]
-#[ignore = "known limitation (P-12): no AFC line → full-gain acquisition; see CHANGELOG"]
 fn low_mer_fading_8psk_with_the_afc_abstaining_holds_the_carrier() {
     let mut fails = Vec::new();
     for seed in [4u64, 15, 16, 18, 30] {
@@ -295,14 +288,13 @@ fn low_mer_fading_8psk_with_the_afc_abstaining_holds_the_carrier() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
-/// BUG (regression against main): the developer's row "QPSK, Es/N0 10 dB, +60 Hz carrier step
-/// at 3 s, Hard within 6 Hz from 2 s after it" recorded at 24 kHz (10 samples per symbol)
-/// instead of 8 kHz. Seed 5: Hard ends up to 46 Hz off (it does not follow the step: Hard's
-/// full gain is Fast's up to 3 dB over QPSK's 6.9 dB threshold, and Fast never follows a
-/// 60 Hz step here); main 3.8 Hz. Seeds 1…3 and 6 follow (≤ 1.1 Hz).
-// Coordinator decision (task H): Hard's limited full gain, as the 8-PSK +30 Hz step.
+/// The developer's row "QPSK, Es/N0 10 dB, +60 Hz carrier step at 3 s, Hard within 6 Hz from
+/// 2 s after it" recorded at 24 kHz (10 samples per symbol) instead of 8 kHz. Seed 5 did not
+/// follow the step after task H (46 Hz off: Hard's full gain is Fast's up to 3 dB over
+/// QPSK's 6.9 dB threshold, and the unlocked leak pulled the loop back to the old AFC
+/// carrier); the AFC's re-check of a long unlock (PLL follow-up) takes the new carrier:
+/// ≤ 1.1 Hz on every seed.
 #[test]
-#[ignore = "known limitation (P-12): Hard's full gain is Fast's below 6 dB over the threshold; see CHANGELOG"]
 fn hard_follows_a_qpsk_60_hz_step_at_24_ksps() {
     let mut fails = Vec::new();
     for seed in [1u64, 2, 3, 5, 6] {
