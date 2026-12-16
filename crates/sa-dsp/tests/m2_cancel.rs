@@ -104,11 +104,10 @@ fn cancelled_run(run: &Run<'_>) -> (Result<(), Cancelled>, Duration, Duration) {
 
 #[test]
 fn g6_every_long_op_cancels_promptly() {
-    let n = if cfg!(debug_assertions) {
-        20_000_000
-    } else {
-        60_000_000
-    };
+    // 20 M samples: every op reports progress in chunks whose cost does not grow with the
+    // length, so the stop latency is the same on a longer signal (and larger in debug, the
+    // build the fast suite runs, than in release).
+    let n = 20_000_000;
     let r = big_real(n);
     let c = big_complex(n);
     let cv = c.as_complex().unwrap();

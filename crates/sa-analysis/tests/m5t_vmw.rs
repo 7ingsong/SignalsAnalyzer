@@ -239,7 +239,8 @@ fn stroboscopic_step_rows() {
 }
 
 /// V-5: 10 min @ 48 kHz; the cost of a viewport raster does not depend on the file length
-/// or on T.
+/// or on T. Gross bound (1 s, holds in debug builds); the 0.1 s release budget is
+/// `slow_m5t_vmw_perf.rs`.
 #[test]
 fn large_file_viewport_cost() {
     let n = 10 * 60 * 48_000usize;
@@ -276,8 +277,7 @@ fn large_file_viewport_cost() {
         );
         worst = worst.max(el);
     }
-    let limit = if cfg!(debug_assertions) { 1.0 } else { 0.1 };
-    assert!(worst < limit, "viewport raster {worst} s");
+    assert!(worst < 1.0, "viewport raster {worst} s");
 }
 
 /// Sensitivity of the automatic alignment to the start error and to the share of the frame
