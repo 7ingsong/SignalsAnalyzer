@@ -7,6 +7,7 @@
 //! `sa gen psk8 --sr 11025 --freq 1800 --baud 2400 --dur 10 --snr 20` was reported as
 //! "n-Ary 2, carrier 1200 Hz" (the X² clock line at Br).
 
+use rayon::prelude::*;
 use sa_analysis::involution::{self, AutoHarmonics, Confidence, RejectReason};
 use sa_core::{Selection, Signal};
 use sa_dsp::no_progress;
@@ -56,12 +57,16 @@ fn expect(a: &AutoHarmonics, m: u32, what: &str) {
 /// and the clock lines folded at the sample rate are rejected, X⁸ gives the carrier.
 #[test]
 fn psk_2400_bd_at_1800_hz() {
-    for (kind, m) in [
+    // The cases run in parallel (PSK-8 is the reported bug; PSK-2/4 pin the High confidence).
+    [
         (vec!["psk", "--order", "2"], 2),
         (vec!["psk", "--order", "4"], 4),
         (vec!["psk8"], 8),
-    ] {
-        let s = psk_sig(&kind, 2400.0, 10.0, 20.0, &[]);
+    ]
+    .par_iter()
+    .for_each(|(kind, m)| {
+        let m = *m;
+        let s = psk_sig(kind, 2400.0, 10.0, 20.0, &[]);
         let a = auto(&s, None);
         eprintln!("PSK-{m}: {}", summary(&a));
         expect(&a, m, &format!("PSK-{m}"));
@@ -87,7 +92,7 @@ fn psk_2400_bd_at_1800_hz() {
         // With the Br known (ADP) the result is the same.
         let k = auto(&s, Some(2400.0));
         expect(&k, m, &format!("PSK-{m} with Br"));
-    }
+    });
 }
 
 /// PSK-8 with a CW tone at 1597 Hz (0.6 of the PSK amplitude): the tone was the carrier

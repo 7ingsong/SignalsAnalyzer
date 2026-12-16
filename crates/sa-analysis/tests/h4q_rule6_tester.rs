@@ -10,8 +10,8 @@
 //! All signals are synthetic (`sa_gen`). Covered:
 //! * the pure rule on hand-made lines (PSK-g first, g = 2 / odd g needs 3 orders, QAM
 //!   pattern, X³ veto, X²+X³ veto, SNR / status / band / tone filters, tolerance edge, NaN);
-//! * 16-FSK sweep (h = 0.5 … 2, real and I/Q, short and long, 8 … 30 dB): no agreement;
-//! * 4-FSK with h = 1: no agreement;
+//! * 16-FSK (h = 0.5 … 2, real and I/Q, short and long, 8 … 30 dB) and 4-FSK with h = 1:
+//!   no agreement (two bug repros here, the sweeps in `slow_h4q_rule6_fsk.rs`);
 //! * PSK-8 and QPSK, RRC 0.35, 0 … 25 dB, short and long: an agreement, if any, has the
 //!   right n-Ary and carrier;
 //! * QAM-32 at a clean SNR: an agreement, if any, is the QAM pattern at the right carrier;
@@ -276,80 +276,7 @@ fn rule6_filters_and_tolerance() {
 // MFSK: no agreement
 // ---------------------------------------------------------------------------------------
 
-/// (Br, shift, dur s, SNR, complex, seed) of a 16-FSK at 8000 Hz.
-fn mfsk16_cases(n_seeds: u64) -> Vec<(f64, f64, f64, f64, bool, u64)> {
-    let mut v = Vec::new();
-    for &(br, shift) in &[
-        (31.25, 31.25), // h = 1
-        (62.5, 62.5),
-        (25.0, 12.5), // h = 0.5
-        (20.0, 40.0), // h = 2
-    ] {
-        for &dur in &[0.5, 3.3] {
-            for &snr in &[8.0, 20.0] {
-                for &complex in &[false, true] {
-                    for seed in 0..n_seeds {
-                        v.push((br, shift, dur, snr, complex, seed));
-                    }
-                }
-            }
-        }
-    }
-    v
-}
-
-pub fn mfsk_no_agreement(levels: u32, cases: &[(f64, f64, f64, f64, bool, u64)]) -> Vec<String> {
-    cases
-        .par_iter()
-        .filter_map(|&(br, shift, dur, snr, complex, seed)| {
-            let sr = 8000.0;
-            let fc = 1500.0 + 3.7 * seed as f64;
-            let s = fsk(levels, sr, fc, shift, br, dur, complex, snr, 1000 + seed);
-            let a = run(&s, None, None);
-            let what = format!(
-                "{levels}-FSK {br} Bd shift {shift} {dur} s {snr} dB {} seed {seed}: {}",
-                if complex { "I/Q" } else { "real" },
-                summary(&a)
-            );
-            check_agreement_fields(&a, &what);
-            a.agreement.is_some().then_some(what)
-        })
-        .collect()
-}
-
-/// 16-FSK sweep (the reviewer did not run one): 32 signals, one seed (the seed sweep is in
-/// `slow_h4q_rule6.rs`).
-#[test]
-fn mfsk16_sweep_no_agreement() {
-    let cases = mfsk16_cases(1);
-    let t = std::time::Instant::now();
-    let bad = mfsk_no_agreement(16, &cases);
-    eprintln!(
-        "16-FSK: {} cases, {} agreements, {:.1} s",
-        cases.len(),
-        bad.len(),
-        t.elapsed().as_secs_f64()
-    );
-    assert!(bad.is_empty(), "{}", bad.join("\n"));
-}
-
-/// 4-FSK with h = 1 (shift = Br: every tone is a line of every power).
-#[test]
-fn fsk4_h1_no_agreement() {
-    let mut cases = Vec::new();
-    for &br in &[50.0, 200.0, 300.0] {
-        for &dur in &[0.4, 3.3] {
-            for &snr in &[8.0, 15.0, 30.0] {
-                for &complex in &[false, true] {
-                    cases.push((br, br, dur, snr, complex, br as u64));
-                }
-            }
-        }
-    }
-    let bad = mfsk_no_agreement(4, &cases);
-    eprintln!("4-FSK h=1: {} cases, {} agreements", cases.len(), bad.len());
-    assert!(bad.is_empty(), "{}", bad.join("\n"));
-}
+// The 16-FSK and 4-FSK h = 1 sweeps: `slow_h4q_rule6_fsk.rs`.
 
 /// BUG repro: a 4-FSK with h = 1 (100 Bd, shift 100 Hz, centre 1870 Hz, 8000 Hz, 3.3 s,
 /// real, 15 dB) gets X^4/X^8 agreement "n-Ary 4 (QAM-16/32/64 or QPSK)". The docs: FSK and
@@ -481,6 +408,8 @@ fn psk8_qpsk_rrc_never_wrong_agreement() {
     let out: Vec<Outcome> = cases
         .par_iter()
         .enumerate()
+        // SNR 3 and 6 dB run in `slow_h4q_rule6.rs`; the kept cases keep their seeds.
+        .filter(|(_, c)| c.6 != 3.0 && c.6 != 6.0)
         .map(|(i, &(c, want, sr, fc, br, dur, snr))| {
             check_shaped(
                 c,
@@ -519,6 +448,9 @@ fn qam32_clean_agreement_has_the_right_carrier() {
     let out: Vec<Outcome> = cases
         .par_iter()
         .enumerate()
+        // 1 s dropped (between 0.46 and 3 s; `slow_h4q_rule6.rs` sweeps the lengths over seeds);
+        // the kept cases (with the 3 s / 35 dB seed 80 of the doc comment) keep their seeds.
+        .filter(|(_, c)| c.3 != 1.0)
         .map(|(i, &(sr, fc, br, dur, snr))| {
             check_shaped(
                 Constellation::Qam32,
@@ -683,49 +615,52 @@ fn iq_carrier_near_zero() {
 /// with zeros there; an all-NaN record gives none.
 #[test]
 fn nan_input() {
-    for &complex in &[false, true] {
-        for &(c, dur) in &[
-            (Constellation::Qam32, 0.46),
-            (Constellation::Qam32, 2.0),
-            (Constellation::Psk8, 0.46),
-        ] {
-            let s = shaped(c, 8000.0, 1800.0, 1200.0, dur, complex, Some(30.0), 21);
-            let n = s.samples.len();
-            let marks: Vec<usize> = (0..n)
-                .step_by(997)
-                .chain(n / 2..(n / 2 + 200).min(n))
-                .collect();
-            let (nan, zero) = match &s.samples {
-                Samples::Real(x) => {
-                    let (mut a, mut b) = (x.to_vec(), x.to_vec());
-                    for &i in &marks {
-                        a[i] = if i % 2 == 0 { f32::NAN } else { f32::INFINITY };
-                        b[i] = 0.0;
-                    }
-                    (Samples::Real(a.into()), Samples::Real(b.into()))
+    // QAM-32 and PSK-8, 0.46 s (the 2 s QAM-32 dropped: NaN handling does not depend on the
+    // length; `h4qt_qam_hint.rs` has the NaN cases of the QAM evidence).
+    let cases: Vec<_> = [false, true]
+        .into_iter()
+        .flat_map(|complex| {
+            [(Constellation::Qam32, 0.46), (Constellation::Psk8, 0.46)]
+                .map(|(c, dur)| (complex, c, dur))
+        })
+        .collect();
+    cases.par_iter().for_each(|&(complex, c, dur)| {
+        let s = shaped(c, 8000.0, 1800.0, 1200.0, dur, complex, Some(30.0), 21);
+        let n = s.samples.len();
+        let marks: Vec<usize> = (0..n)
+            .step_by(997)
+            .chain(n / 2..(n / 2 + 200).min(n))
+            .collect();
+        let (nan, zero) = match &s.samples {
+            Samples::Real(x) => {
+                let (mut a, mut b) = (x.to_vec(), x.to_vec());
+                for &i in &marks {
+                    a[i] = if i % 2 == 0 { f32::NAN } else { f32::INFINITY };
+                    b[i] = 0.0;
                 }
-                Samples::Complex(x) => {
-                    let (mut a, mut b) = (x.to_vec(), x.to_vec());
-                    for &i in &marks {
-                        a[i] = Complex32::new(f32::NAN, f32::NEG_INFINITY);
-                        b[i] = Complex32::new(0.0, 0.0);
-                    }
-                    (Samples::Complex(a.into()), Samples::Complex(b.into()))
+                (Samples::Real(a.into()), Samples::Real(b.into()))
+            }
+            Samples::Complex(x) => {
+                let (mut a, mut b) = (x.to_vec(), x.to_vec());
+                for &i in &marks {
+                    a[i] = Complex32::new(f32::NAN, f32::NEG_INFINITY);
+                    b[i] = Complex32::new(0.0, 0.0);
                 }
-            };
-            let an = run(&Signal::new(nan, 8000.0, "nan"), None, None);
-            let az = run(&Signal::new(zero, 8000.0, "zero"), None, None);
-            let what = format!(
-                "{c:?} {dur} s I/Q {complex}:\n nan  {}\n zero {}",
-                summary(&an),
-                summary(&az)
-            );
-            eprintln!("{what}");
-            check_agreement_fields(&an, &what);
-            assert_eq!(an.agreement, az.agreement, "{what}");
-            assert_eq!(an.n_ary, az.n_ary, "{what}");
-        }
-    }
+                (Samples::Complex(a.into()), Samples::Complex(b.into()))
+            }
+        };
+        let an = run(&Signal::new(nan, 8000.0, "nan"), None, None);
+        let az = run(&Signal::new(zero, 8000.0, "zero"), None, None);
+        let what = format!(
+            "{c:?} {dur} s I/Q {complex}:\n nan  {}\n zero {}",
+            summary(&an),
+            summary(&az)
+        );
+        eprintln!("{what}");
+        check_agreement_fields(&an, &what);
+        assert_eq!(an.agreement, az.agreement, "{what}");
+        assert_eq!(an.n_ary, az.n_ary, "{what}");
+    });
     for &complex in &[false, true] {
         let x = if complex {
             Samples::Complex(vec![Complex32::new(f32::NAN, f32::NAN); 8000].into())

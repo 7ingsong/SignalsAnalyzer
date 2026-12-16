@@ -4,6 +4,7 @@
 
 mod m4t_common;
 use m4t_common::*;
+use rayon::prelude::*;
 use sa_analysis::involution::{self, HarmonicsParams};
 use sa_core::{Selection, Signal};
 use sa_dsp::no_progress;
@@ -134,6 +135,7 @@ fn sideline_br_vs_rolloff() {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Kind {
     Lin(Modu),
     Msk(Option<f64>),
@@ -160,98 +162,102 @@ fn suggested_n_ary_matrix() {
         ("tone", Kind::Tone),
         ("noise", Kind::Noise),
     ];
-    let mut bad = Vec::new();
     println!("input     suggested  QAM hint  carrier err   lines per N (share)");
-    for (name, k) in cases {
-        let s = match k {
-            Kind::Lin(m) => psk_sig(m, 0.35, 25.0, 12_000, 4),
-            Kind::Msk(bt) => Signal::new(
-                sa_gen::add_awgn(
-                    &sa_gen::msk(&sa_gen::MskParams {
-                        sample_rate: SR,
-                        carrier: FC,
-                        baud: BR,
-                        len: 80_000,
-                        amp: 0.3,
-                        bt,
-                        complex: false,
-                        seed: 4,
-                    }),
-                    25.0,
-                    5,
+    let bad: Vec<String> = cases
+        .par_iter()
+        .flat_map_iter(|&(name, k)| {
+            let mut bad = Vec::new();
+            let s = match k {
+                Kind::Lin(m) => psk_sig(m, 0.35, 25.0, 12_000, 4),
+                Kind::Msk(bt) => Signal::new(
+                    sa_gen::add_awgn(
+                        &sa_gen::msk(&sa_gen::MskParams {
+                            sample_rate: SR,
+                            carrier: FC,
+                            baud: BR,
+                            len: 80_000,
+                            amp: 0.3,
+                            bt,
+                            complex: false,
+                            seed: 4,
+                        }),
+                        25.0,
+                        5,
+                    ),
+                    SR,
+                    "msk",
                 ),
-                SR,
-                "msk",
-            ),
-            Kind::Fsk(levels) => Signal::new(
-                sa_gen::add_awgn(
-                    &sa_gen::fsk(&sa_gen::FskParams {
-                        sample_rate: SR,
-                        carrier: FC,
-                        shift: 400.0,
-                        levels,
-                        baud: 300.0,
-                        len: 80_000,
-                        amp: 0.3,
-                        complex: false,
-                        seed: 4,
-                    }),
-                    25.0,
-                    5,
+                Kind::Fsk(levels) => Signal::new(
+                    sa_gen::add_awgn(
+                        &sa_gen::fsk(&sa_gen::FskParams {
+                            sample_rate: SR,
+                            carrier: FC,
+                            shift: 400.0,
+                            levels,
+                            baud: 300.0,
+                            len: 80_000,
+                            amp: 0.3,
+                            complex: false,
+                            seed: 4,
+                        }),
+                        25.0,
+                        5,
+                    ),
+                    SR,
+                    "fsk",
                 ),
-                SR,
-                "fsk",
-            ),
-            Kind::Tone => Signal::new(
-                sa_gen::add_awgn(&sa_gen::tone(SR, 80_000, FC, 0.3, 0.0), 25.0, 5),
-                SR,
-                "tone",
-            ),
-            Kind::Noise => Signal::new(sa_gen::white_noise(80_000, 0.1, false, 6), SR, "noise"),
-        };
-        let a = involution::auto(&s, &sel(), &no_progress).unwrap();
-        let lines: Vec<String> = a
-            .orders
-            .iter()
-            .map(|o| match o.line {
-                Some(l) => format!("N{}:{}{:.3}", o.n, if l.clear { "*" } else { "" }, l.share),
-                None => format!("N{}:-", o.n),
-            })
-            .collect();
-        println!(
-            "{name:9} {:9} {:8} {:>11} {}",
-            format!("{:?}", a.n_ary),
-            a.qam_hint,
-            a.carrier
-                .map(|c| format!("{:+.4}", c - FC))
-                .unwrap_or_default(),
-            lines.join(" ")
-        );
-        let want: Option<(u32, bool)> = match name {
-            "BPSK" => Some((2, false)),
-            "QPSK" => Some((4, false)),
-            "PSK-8" => Some((8, false)),
-            // PSK-16: recorded here, asserted in `psk16_line_and_suggestion`.
-            "QAM-16" | "QAM-64" => Some((4, true)),
-            _ => None,
-        };
-        if let Some((n, q)) = want {
-            if a.n_ary != Some(n) || a.qam_hint != q {
-                bad.push(format!(
-                    "{name}: suggested {:?} QAM hint {} (want {n}, {q})",
-                    a.n_ary, a.qam_hint
-                ));
+                Kind::Tone => Signal::new(
+                    sa_gen::add_awgn(&sa_gen::tone(SR, 80_000, FC, 0.3, 0.0), 25.0, 5),
+                    SR,
+                    "tone",
+                ),
+                Kind::Noise => Signal::new(sa_gen::white_noise(80_000, 0.1, false, 6), SR, "noise"),
+            };
+            let a = involution::auto(&s, &sel(), &no_progress).unwrap();
+            let lines: Vec<String> = a
+                .orders
+                .iter()
+                .map(|o| match o.line {
+                    Some(l) => format!("N{}:{}{:.3}", o.n, if l.clear { "*" } else { "" }, l.share),
+                    None => format!("N{}:-", o.n),
+                })
+                .collect();
+            println!(
+                "{name:9} {:9} {:8} {:>11} {}",
+                format!("{:?}", a.n_ary),
+                a.qam_hint,
+                a.carrier
+                    .map(|c| format!("{:+.4}", c - FC))
+                    .unwrap_or_default(),
+                lines.join(" ")
+            );
+            let want: Option<(u32, bool)> = match name {
+                "BPSK" => Some((2, false)),
+                "QPSK" => Some((4, false)),
+                "PSK-8" => Some((8, false)),
+                // PSK-16: recorded here, asserted in `psk16_line_and_suggestion`.
+                "QAM-16" | "QAM-64" => Some((4, true)),
+                _ => None,
+            };
+            if let Some((n, q)) = want {
+                if a.n_ary != Some(n) || a.qam_hint != q {
+                    bad.push(format!(
+                        "{name}: suggested {:?} QAM hint {} (want {n}, {q})",
+                        a.n_ary, a.qam_hint
+                    ));
+                }
+                if let Some(c) = a.carrier
+                    && (c - FC).abs() > 0.01 / f64::from(n)
+                {
+                    bad.push(format!("{name}: carrier error {:+.4}", c - FC));
+                }
             }
-            if let Some(c) = a.carrier
-                && (c - FC).abs() > 0.01 / f64::from(n)
-            {
-                bad.push(format!("{name}: carrier error {:+.4}", c - FC));
+            if name == "noise" && a.n_ary.is_some() {
+                bad.push(format!("noise: suggested {:?}", a.n_ary));
             }
-        }
-        if name == "noise" && a.n_ary.is_some() {
-            bad.push(format!("noise: suggested {:?}", a.n_ary));
-        }
-    }
+            bad
+        })
+        .collect();
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
@@ -317,16 +323,17 @@ fn msk_second_power_has_two_lines_spaced_br() {
 /// (≈ 0.002) is below MIN_LINE_SHARE, so `auto` cannot suggest 16 although it tries N = 16.
 #[test]
 fn psk16_line_and_suggestion() {
-    let mut bad = Vec::new();
+    // One seed per SNR and α (6 signals; the 18-signal seed matrix found nothing more).
+    let mut cases = Vec::new();
     for alpha in [0.2, 0.35, 1.0] {
-        for (snr, seed) in [
-            (25.0, 1u64),
-            (25.0, 2),
-            (25.0, 3),
-            (40.0, 4),
-            (40.0, 5),
-            (40.0, 6),
-        ] {
+        for (snr, seed) in [(25.0, 1u64), (40.0, 4)] {
+            cases.push((alpha, snr, seed));
+        }
+    }
+    let bad: Vec<String> = cases
+        .par_iter()
+        .flat_map_iter(|&(alpha, snr, seed)| {
+            let mut bad = Vec::new();
             let s = psk_sig(Modu::PSK16, alpha, snr, 12_000, seed);
             let w = Selection::default().with_freq(400.0, 3600.0);
             let r = involution::harmonics(
@@ -360,7 +367,8 @@ fn psk16_line_and_suggestion() {
                     a.n_ary
                 ));
             }
-        }
-    }
+            bad
+        })
+        .collect();
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

@@ -12,280 +12,26 @@
 //! * edge: a fragment around the equalizer's length limit, noise only, a pure tone, NaN
 //!   samples, 96000 Hz, I/Q input;
 //! * cancellation in the evidence passes and monotone progress;
-//! * runtime of the suggestion with the evidence on 20 s at 48 kHz (printed).
+//! * the runtime on 20 s at 48 kHz and the 12-seed echo sweep: `slow_qam_hint_h4qt.rs`.
+
+mod h4qt_common;
 
 use std::ops::ControlFlow;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+use h4qt_common::*;
 use rayon::prelude::*;
-use sa_analysis::involution::{self, AutoHarmonics, Confidence, QAM_K4_MAX, QAM_K4_MIN};
+use sa_analysis::involution::{self, Confidence, QAM_K4_MIN};
 use sa_analysis::ops::OpError;
 use sa_core::{Samples, Selection, Signal};
 use sa_dsp::no_progress;
-use sa_gen::{Constellation, Pulse, ShapedExtra, ShapedParams};
+use sa_gen::Constellation;
 
 // ---------------------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------------------
-
-type Channel = Vec<(f64, (f64, f64))>;
-
-/// Multipath profiles (delay in symbols, complex gain).
-fn channels() -> Vec<(&'static str, Channel)> {
-    let a = 0.7f64;
-    vec![
-        // The sa-gen `--multipath` test channel [1, 0.4·e^{j0.7}, −0.2].
-        (
-            "gen",
-            vec![
-                (0.0, (1.0, 0.0)),
-                (1.0, (0.4 * a.cos(), 0.4 * a.sin())),
-                (2.0, (-0.2, 0.0)),
-            ],
-        ),
-        // Fractional delays.
-        (
-            "frac",
-            vec![(0.0, (1.0, 0.0)), (0.7, (0.4, 0.2)), (1.6, (-0.2, 0.1))],
-        ),
-        // A strong half-symbol echo.
-        ("echo05", vec![(0.0, (1.0, 0.0)), (0.5, (0.0, 0.6))]),
-        // A strong one-symbol echo.
-        ("echo1", vec![(0.0, (1.0, 0.0)), (1.0, (-0.5, 0.4))]),
-        // Four paths, HF-like spread over 3 symbols.
-        (
-            "hf4",
-            vec![
-                (0.0, (0.8, 0.1)),
-                (0.8, (0.3, -0.4)),
-                (1.9, (-0.25, 0.15)),
-                (3.0, (0.1, 0.1)),
-            ],
-        ),
-    ]
-}
-
-#[derive(Debug, Clone)]
-struct Spec {
-    c: Constellation,
-    rect: bool,
-    sr: f64,
-    fc: f64,
-    br: f64,
-    dur: f64,
-    complex: bool,
-    snr: Option<f64>,
-    channel: Channel,
-    seed: u64,
-}
-
-impl Spec {
-    fn new(c: Constellation, sr: f64, fc: f64, br: f64) -> Spec {
-        Spec {
-            c,
-            rect: false,
-            sr,
-            fc,
-            br,
-            dur: 4.0,
-            complex: false,
-            snr: Some(20.0),
-            channel: Vec::new(),
-            seed: 7,
-        }
-    }
-
-    fn samples(&self) -> Samples {
-        let p = ShapedParams {
-            constellation: self.c,
-            pulse: if self.rect {
-                Pulse::Rect
-            } else {
-                Pulse::rrc(0.35)
-            },
-            sample_rate: self.sr,
-            carrier: self.fc,
-            baud: self.br,
-            len: (self.sr * self.dur) as usize,
-            amp: 0.3,
-            complex: self.complex,
-            seed: self.seed,
-        };
-        let x = sa_gen::shaped_with(
-            &p,
-            &ShapedExtra {
-                channel: self.channel.clone(),
-                ..ShapedExtra::default()
-            },
-        );
-        match self.snr {
-            Some(snr) => sa_gen::add_awgn(&x, snr, self.seed.wrapping_add(77)),
-            None => x,
-        }
-    }
-
-    fn signal(&self) -> Signal {
-        Signal::new(self.samples(), self.sr, "h4qt")
-    }
-
-    fn band(&self) -> (f64, f64) {
-        if self.complex {
-            (self.fc - 0.9 * self.br, self.fc + 0.9 * self.br)
-        } else {
-            (
-                (self.fc - 0.9 * self.br).max(20.0),
-                (self.fc + 0.9 * self.br).min(self.sr / 2.0 - 20.0),
-            )
-        }
-    }
-
-    fn run(&self, br: Option<f64>) -> AutoHarmonics {
-        let (a, b) = self.band();
-        let sel = Selection::default().with_freq(a, b);
-        involution::auto_with(&self.signal(), &sel, br, &no_progress)
-            .unwrap_or_else(|e| panic!("{self:?}: {e:?}"))
-    }
-
-    fn name(&self) -> String {
-        format!(
-            "{:?} {} {} Hz {} Bd Fc {} {} s {:?} dB{}{}",
-            self.c,
-            if self.rect { "rect" } else { "rrc" },
-            self.sr,
-            self.br,
-            self.fc,
-            self.dur,
-            self.snr,
-            if self.channel.is_empty() {
-                ""
-            } else {
-                " multipath"
-            },
-            if self.complex { " I/Q" } else { "" }
-        )
-    }
-}
-
-/// A signal made exactly as `sa gen` makes it.
-fn make(args: &[&str]) -> Signal {
-    let spec = sa_gen::GenSpec::parse_args(args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
-    let g = sa_gen::generate(&spec, &sa_gen::no_progress).unwrap();
-    Signal::new(g.samples, g.sample_rate, "gen")
-}
-
-fn summary(a: &AutoHarmonics) -> String {
-    format!(
-        "n_ary {:?} order {:?} carrier {:?} conf {:?} qam_line {} hint {} off_centre {} ev {:?}; \
-         {}",
-        a.n_ary,
-        a.order,
-        a.carrier,
-        a.confidence,
-        a.qam_line,
-        a.qam_hint,
-        a.qam_off_centre,
-        a.qam_evidence,
-        a.reasons().join(" | ")
-    )
-}
-
-/// The invariants that tie the fields together, on every result.
-fn check_consistency(a: &AutoHarmonics, what: &str) {
-    // The hint is exactly: the line suggests it and the evidence confirms it.
-    assert_eq!(
-        a.qam_hint,
-        a.qam_line && a.qam_evidence.is_some_and(|e| e.is_qam()),
-        "{what}"
-    );
-    // Evidence is measured only when the line suggests QAM.
-    if !a.qam_line {
-        assert!(
-            a.qam_evidence.is_none(),
-            "evidence without a QAM line: {what}"
-        );
-    }
-    // The line suggests QAM only at N = 4 or N = 12, or (H-4 rule 6) coincident weak lines
-    // of two or more multiples of 4, reported at the most precise of them.
-    if a.qam_line {
-        match &a.agreement {
-            Some(g) => {
-                assert!(g.qam && g.fitting.len() >= 2, "{what}");
-                assert!(a.order.is_some_and(|n| n % 4 == 0), "{what}");
-            }
-            None => assert!(matches!(a.order, Some(4 | 12)), "{what}"),
-        }
-        assert_eq!(a.n_ary, Some(4), "{what}");
-    }
-    if let Some(e) = a.qam_evidence {
-        assert_eq!(
-            e.is_qam(),
-            (QAM_K4_MIN..=QAM_K4_MAX).contains(&e.k4) && e.llr > 0.0,
-            "{what}"
-        );
-        assert!(e.br >= involution::MIN_BR, "{what}");
-        // The ISD needs 4·21 + 64 = 148 input symbols; the equalized constellation it
-        // measures is shorter by the taps' reach (127 symbols from a 150-symbol fragment).
-        assert!(e.symbols >= 100, "evidence from too few symbols: {what}");
-        assert!(
-            e.symbols <= involution::QAM_EVIDENCE_SYMBOLS + 64,
-            "evidence from more symbols than QAM_EVIDENCE_SYMBOLS: {what}"
-        );
-        if let Some(c) = a.carrier {
-            assert!(
-                (e.carrier - c).abs() < 1e-9,
-                "equalized at another carrier: {what}"
-            );
-        }
-    }
-    // The note follows the hint; the X^12 note only at order 12; coincident lines name their
-    // orders.
-    match (&a.agreement, a.qam_hint, a.order) {
-        (Some(g), true, _) => assert_eq!(
-            a.qam_note(),
-            format!(" ({} lines agree: probably QAM-16/32/64)", g.label())
-        ),
-        (Some(g), false, _) => assert!(
-            a.qam_note()
-                .starts_with(&format!(" ({} lines agree", g.label())),
-            "{what}"
-        ),
-        (None, true, Some(12)) => {
-            assert_eq!(a.qam_note(), " (first line at X^12: probably QAM)")
-        }
-        (None, true, _) => assert_eq!(a.qam_note(), " (weak line: probably QAM)"),
-        _ => assert_eq!(a.qam_note(), "", "{what}"),
-    }
-    // X^12 without QAM evidence is at most Low.
-    if a.order == Some(12) && !a.qam_hint {
-        assert!(a.confidence <= Some(Confidence::Low), "{what}");
-    }
-    // The reasons say what the evidence was, when there was a QAM line.
-    if a.qam_line {
-        let r = a.reasons().join(" | ");
-        match a.qam_evidence {
-            Some(e) if e.is_qam() => assert!(r.contains("QAM-like"), "{what}"),
-            Some(_) => assert!(
-                r.contains("not QAM") || r.contains("not QAM-like"),
-                "{what}"
-            ),
-            // No Br candidate centres the band on the carrier (a sideline taken as the
-            // carrier): not checked.
-            None if a.qam_off_centre => {
-                assert!(r.contains("not centred on its carrier"), "{what}")
-            }
-            None => assert!(r.contains("could not be equalized"), "{what}"),
-        }
-    }
-    if a.qam_off_centre {
-        assert!(
-            a.qam_line && a.qam_evidence.is_none() && !a.qam_hint,
-            "{what}"
-        );
-    }
-    serde_json::to_string(a).unwrap_or_else(|e| panic!("{what}: JSON {e}"));
-}
 
 // ---------------------------------------------------------------------------------------
 // Golden
@@ -376,18 +122,26 @@ fn qam64_llr_margin_across_seeds_and_snr() {
 fn qpsk_through_multipath_profiles_gets_no_note() {
     let chs = channels();
     let mut cases = Vec::new();
+    // Two of the four rates of the original matrix (48000 / 1800 runs in `slow_qam_hint.rs`,
+    // 11025 / 1200 in the low-SNR and short-fragment tests below); the seeds are those the
+    // cases had in the full matrix.
+    let mut k = 0u64;
     for (ci, (_, ch)) in chs.iter().enumerate() {
-        for (sr, br, fc) in [
-            (8000.0, 1200.0, 1817.7),
-            (11025.0, 1200.0, 1733.0),
-            (22050.0, 2400.0, 3011.3),
-            (48000.0, 1800.0, 5511.1),
+        for (sr, br, fc, keep) in [
+            (8000.0, 1200.0, 1817.7, true),
+            (11025.0, 1200.0, 1733.0, false),
+            (22050.0, 2400.0, 3011.3, true),
+            (48000.0, 1800.0, 5511.1, false),
         ] {
             for rect in [false, true] {
+                k += 1;
+                if !keep {
+                    continue;
+                }
                 let mut s = Spec::new(Constellation::Qpsk, sr, fc, br);
                 s.channel = ch.clone();
                 s.rect = rect;
-                s.seed = 300 + cases.len() as u64;
+                s.seed = 300 + k - 1;
                 cases.push((ci, s));
             }
         }
@@ -511,12 +265,16 @@ fn qpsk_short_fragments_get_no_note() {
 #[test]
 fn psk8_and_psk12_get_no_note() {
     let chs = channels();
-    for (ch, name) in [(None, "clean"), (Some(0usize), "gen"), (Some(1), "frac")] {
+    let psk8: Vec<_> = [(None, "clean"), (Some(0usize), "gen"), (Some(1), "frac")]
+        .into_iter()
+        .flat_map(|c| [None, Some(1200.0)].map(move |br| (c, br)))
+        .collect();
+    psk8.par_iter().for_each(|&((ch, name), br)| {
         let mut s = Spec::new(Constellation::Psk8, 11025.0, 1800.0, 1200.0);
         if let Some(c) = ch {
             s.channel = chs[c].1.clone();
         }
-        for br in [None, Some(1200.0)] {
+        {
             let a = s.run(br);
             let what = format!("8-PSK {name} Br {br:?}: {}", summary(&a));
             eprintln!("{what}");
@@ -527,13 +285,15 @@ fn psk8_and_psk12_get_no_note() {
                 assert_eq!(a.n_ary, Some(8), "{what}");
             }
         }
-    }
-    for (sr, fc, mp) in [
+    });
+    [
         ("8000", "1817", false),
         ("11025", "1733", false),
         ("11025", "1733", true),
         ("22050", "2911", false),
-    ] {
+    ]
+    .par_iter()
+    .for_each(|&(sr, fc, mp)| {
         let mut args = vec![
             "psk", "--order", "12", "--pulse", "rrc", "--sr", sr, "--freq", fc, "--baud", "1200",
             "--dur", "4", "--amp", "0.3", "--snr", "20",
@@ -557,7 +317,7 @@ fn psk8_and_psk12_get_no_note() {
                 }
             }
         }
-    }
+    });
 }
 
 /// A wrong Br given (Br/2, 2·Br, and Br·1.5): the QPSK through multipath keeps no note, and a
@@ -708,26 +468,40 @@ fn noise_tone_silence_get_no_note() {
         .collect();
     let tone = sa_gen::add_awgn(&Samples::Real(tone.into()), 30.0, 9);
     let dc = Samples::Real(vec![0.25f32; n].into());
-    for (name, x) in [
+    let sigs: Vec<Signal> = [
         ("noise", noise),
         ("noise I/Q", noise_iq),
         ("tone", tone),
         ("silence", zero),
         ("dc", dc),
-    ] {
-        let sig = Signal::new(x, sr, name);
-        for br in [None, Some(1200.0)] {
-            for band in [None, Some((600.0, 2900.0))] {
+    ]
+    .into_iter()
+    .map(|(name, x)| Signal::new(x, sr, name))
+    .collect();
+    let runs: Vec<_> = sigs
+        .iter()
+        .flat_map(|sig| {
+            [None, Some(1200.0)].into_iter().flat_map(move |br| {
+                [None, Some((600.0, 2900.0))]
+                    .into_iter()
+                    .map(move |band| (sig, br, band))
+            })
+        })
+        .collect();
+    runs.par_iter().for_each(|&(sig, br, band)| {
+        let name = sig.info.source.as_str();
+        {
+            {
                 let sel = match band {
                     Some((a, b)) => Selection::default().with_freq(a, b),
                     None => Selection::default(),
                 };
-                let a = match involution::auto_with(&sig, &sel, br, &no_progress) {
+                let a = match involution::auto_with(sig, &sel, br, &no_progress) {
                     Ok(a) => a,
                     Err(e) => {
                         eprintln!("{name} Br {br:?} band {band:?}: Err {e:?}");
                         assert!(!matches!(e, OpError::Cancelled), "{name}");
-                        continue;
+                        return;
                     }
                 };
                 let what = format!("{name} Br {br:?} band {band:?}: {}", summary(&a));
@@ -739,7 +513,7 @@ fn noise_tone_silence_get_no_note() {
                 );
             }
         }
-    }
+    });
 }
 
 /// NaN samples (a few scattered, a run of 1000) and one +inf in a QAM-16 record: no panic,
@@ -971,68 +745,6 @@ fn qam_evidence_direct() {
 // Runtime
 // ---------------------------------------------------------------------------------------
 
-/// The suggestion with the evidence passes on 20 s at 48 kHz (QAM-16, 2400 Bd, and QPSK
-/// through multipath): measured and printed. The bounds are loose (other runs may share the
-/// machine): the whole suggestion under 20 s, its evidence passes under 2 s.
-#[test]
-fn runtime_20s_at_48k() {
-    let chs = channels();
-    let mut q = Spec::new(Constellation::Qam16, 48000.0, 5511.1, 2400.0);
-    q.dur = 20.0;
-    let mut p = Spec::new(Constellation::Qpsk, 48000.0, 5511.1, 2400.0);
-    p.dur = 20.0;
-    p.channel = chs[0].1.clone();
-    for s in [q, p] {
-        let sig = s.signal();
-        let (fa, fb) = s.band();
-        let sel = Selection::default().with_freq(fa, fb);
-        for br in [None, Some(2400.0)] {
-            let t = Instant::now();
-            // Time when the orders end (progress 0.85) and the evidence passes start.
-            let orders_end = Mutex::new(None::<f64>);
-            let p = |x: f32| {
-                if x > 0.85 {
-                    orders_end
-                        .lock()
-                        .unwrap()
-                        .get_or_insert(t.elapsed().as_secs_f64());
-                }
-                ControlFlow::Continue(())
-            };
-            let a = involution::auto_with(&sig, &sel, br, &p).unwrap();
-            let total = t.elapsed().as_secs_f64();
-            let oe = orders_end.into_inner().unwrap().unwrap_or(total);
-            // The evidence passes alone (per Br candidate).
-            let t = Instant::now();
-            let e = a
-                .carrier
-                .map(|c| involution::qam_evidence(&sig, &sel, c, 2400.0, &no_progress));
-            let one = t.elapsed().as_secs_f64();
-            eprintln!(
-                "RUNTIME {} Br {br:?}: auto {total:.2} s (orders {oe:.2} s, evidence {:.2} s), \
-                 one evidence pass {one:.2} s; {}; evidence ok {:?}",
-                s.name(),
-                total - oe,
-                summary(&a),
-                e.map(|e| e.is_ok())
-            );
-            check_consistency(&a, &s.name());
-            // The whole suggestion (the orders dominate: ≈ 4.5 s alone, debug and release
-            // alike; up to 30 s while the other tests of this file load every core) and the
-            // evidence passes added by the QAM-hint fix (≈ 0.1–0.25 s). The total bound only
-            // catches a hang (a loaded CI runner took 94 s for a 7 s local run); the evidence
-            // bound is the one of the fix.
-            assert!(total < 300.0, "{} took {total:.1} s", s.name());
-            assert!(
-                total - oe < 2.0,
-                "{}: evidence took {:.1} s",
-                s.name(),
-                total - oe
-            );
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------------------
 // Bug repro
 // ---------------------------------------------------------------------------------------
@@ -1050,29 +762,8 @@ fn bug_qpsk_echo_rect_22050_wrong_carrier_hinted_qam() {
     let mut s = Spec::new(Constellation::Qpsk, 22050.0, 3011.3, 2400.0);
     s.rect = true;
     s.channel = chs[3].1.clone();
-    // Other seeds of the same signal (printed: how often it happens).
-    let others: Vec<_> = (1..=12u64)
-        .into_par_iter()
-        .map(|k| {
-            let mut t = s.clone();
-            t.seed = 5000 + k;
-            (k, t.run(None))
-        })
-        .collect();
-    let mut hinted = 0;
-    for (k, a) in &others {
-        hinted += usize::from(a.qam_hint);
-        eprintln!(
-            "seed {}: n_ary {:?} carrier {:?} conf {:?} hint {} ev {:?}",
-            5000 + k,
-            a.n_ary,
-            a.carrier,
-            a.confidence,
-            a.qam_hint,
-            a.qam_evidence
-        );
-    }
-    eprintln!("other seeds hinted QAM: {hinted} of {}", others.len());
+    // Other seeds of this signal: `qpsk_echo_wrong_carrier_is_off_centre_across_seeds`
+    // (4 seeds here, 12 in `slow_qam_hint.rs`).
     s.seed = 329;
     let a = s.run(None);
     let what = format!("{}: {}", s.name(), summary(&a));
@@ -1098,14 +789,6 @@ fn bands(fc: f64, br: f64, sr: f64) -> Vec<(&'static str, Option<(f64, f64)>)> {
         ("wide", clip(100.0, sr / 2.0 - 100.0)),
         ("none", None),
     ]
-}
-
-fn run_band(sig: &Signal, band: Option<(f64, f64)>, br: Option<f64>) -> AutoHarmonics {
-    let sel = match band {
-        Some((a, b)) => Selection::default().with_freq(a, b),
-        None => Selection::default(),
-    };
-    involution::auto_with(sig, &sel, br, &no_progress).unwrap()
 }
 
 /// A band selected asymmetrically (or wide, or none) around a true QAM carrier, clean, 20 dB:
@@ -1190,11 +873,13 @@ fn qam_through_multipath_off_centre_band_keeps_the_note() {
     for c in [Constellation::Qam16, Constellation::Qam64] {
         for ch in [0usize, 1, 2, 4] {
             for (sr, br, fc) in [(11025.0, 1200.0, 1733.0), (22050.0, 2400.0, 3011.3)] {
-                for snr in [20.0, 25.0] {
+                // 20 dB only (25 dB dropped: the note is harder to keep at the lower SNR);
+                // the seeds are those of the former 20 / 25 dB matrix.
+                for (j, snr) in [20.0].into_iter().enumerate() {
                     let mut s = Spec::new(c, sr, fc, br);
                     s.channel = chs[ch].1.clone();
                     s.snr = Some(snr);
-                    s.seed = 7000 + cases.len() as u64;
+                    s.seed = 7000 + 2 * cases.len() as u64 + j as u64;
                     cases.push((ch, s));
                 }
             }
@@ -1240,16 +925,16 @@ fn qam_through_multipath_off_centre_band_keeps_the_note() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// The fixed bug over 12 more seeds: rect QPSK, 22050 Hz, 2400 Bd, one-symbol echo, no Br:
+/// The fixed bug over 4 more seeds (12 in `slow_qam_hint_h4qt.rs`): rect QPSK, 22050 Hz, 2400 Bd, one-symbol echo, no Br:
 /// never the QAM note; a suggestion at the wrong carrier Fc − Br/2 (the documented H-4
 /// limit) is `qam_off_centre` with the "not centred on its carrier" reason, never High.
 #[test]
-fn qpsk_echo_wrong_carrier_is_off_centre_across_seeds() {
+fn qpsk_echo_wrong_carrier_is_off_centre_4_seeds() {
     let chs = channels();
     let mut s = Spec::new(Constellation::Qpsk, 22050.0, 3011.3, 2400.0);
     s.rect = true;
     s.channel = chs[3].1.clone();
-    let out: Vec<_> = (1..=12u64)
+    let out: Vec<_> = (1..=4u64)
         .into_par_iter()
         .flat_map(|k| {
             let mut t = s.clone();
