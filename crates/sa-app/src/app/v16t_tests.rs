@@ -721,19 +721,13 @@ fn v16t_full_reset_at_extreme_zoom() {
     r.settle_vmw(id);
     check_reset(&mut r, "More menu");
     assert_eq!(keep(&mut r), k0);
-    let (more, _) = r.find("More ▾").expect("More ▾");
-    r.click(more);
+    // V-17: the More panel stays open after its entry was used (More ▴ closes it).
     let (_, on) = r
         .find("Zoom: X 0…TS, Y scale preset")
-        .expect("the More menu entry");
+        .expect("the More panel entry");
     assert!(!on, "disabled at the full view");
-    r.frame(vec![Event::Key {
-        key: egui::Key::Escape,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: Modifiers::NONE,
-    }]);
+    let (more, _) = r.find("More ▴").expect("More ▴");
+    r.click(more);
     r.frames(3);
     // Hidden: a double-click on the X scale resets X only, the Y scale Y only; no show.
     r.vmw(id).set_x_view(0.4, 0.1);

@@ -160,6 +160,8 @@ mod v15_tester_tests;
 mod v16_tests;
 #[cfg(test)]
 mod v16t_tests;
+#[cfg(test)]
+mod v17_v18_tester_tests;
 
 /// A window to open on the target document in screenshot mode (`--open`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

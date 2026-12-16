@@ -3663,6 +3663,9 @@ mod v16_tests;
 mod v17_v18_tests;
 
 #[cfg(test)]
+mod v17_v18_tester_tests;
+
+#[cfg(test)]
 mod s9t_tester_tests;
 #[cfg(test)]
 mod u34o_tester_tests;
