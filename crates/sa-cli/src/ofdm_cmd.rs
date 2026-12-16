@@ -343,6 +343,22 @@ pub struct ChannelsArgs {
     /// at least 5 % of the spacing) is refused as an alias and reported.
     #[arg(long)]
     auto: bool,
+    /// Correct the frequency and LS blind, from the data channels' M-th power (O-42: for
+    /// signals without pilots or service symbols; works on the data channels whatever pilots
+    /// there are), starting from the offset in use, with the same bound as --auto. Covers a
+    /// residual offset of about ±Br/(18·M) for QPSK / 16-QAM and ±Br/(28·M) for 64-QAM, less
+    /// with a timing drift (66.7 Bd 16-QAM ≈ ±0.9 Hz; ADP's is far better); at an exact alias
+    /// (Δ = Br/M, or Br/8 for QPSK) it locks off without refusing, so run Find CT / ADP first; LS is not corrected for a model-B signal
+    /// (its known 2π·K·b turn absorbs a timing drift). With two-path propagation and a
+    /// differential Doppler f_d it can lock f_d/M off (--auto with pilots does not). Reports
+    /// the EVM of the absolute constellations before and after.
+    #[arg(long, conflicts_with = "auto")]
+    blind_auto: bool,
+    /// Equalised absolute constellation (O-42): --bin prints the values divided by a running
+    /// per-channel gain (pilot / blind track, then decision-directed), the QAM grid
+    /// axis-aligned; reports the EVM of the data channels, static and equalised.
+    #[arg(long)]
+    equalised: bool,
     /// Assume K = LG/LU exactly (N/D) for ADP's fine frequency stage (see `ofdm adp`).
     #[arg(long, value_name = "N/D", value_parser = parse_fraction)]
     assume_k: Option<(u64, u64)>,
@@ -1002,6 +1018,84 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
             }
         }
     }
+    // O-42 --blind-auto: as --auto, from the data channels' M-th power.
+    let mut blind_report = serde_json::Value::Null;
+    if a.blind_auto {
+        let evm_before = ch.evm_report(None);
+        match ch.blind_correct() {
+            Some(bs) => {
+                let s = &bs.sync;
+                let before = cp.offset_hz;
+                let unc = match (a.offset, &adp) {
+                    (None, Some(r)) if r.offset_unc_hz.is_finite() => r.offset_unc_hz,
+                    _ => 0.0,
+                };
+                let bound = auto_bound(unc, ch.shift);
+                let moved = s.offset_hz - before;
+                let accept = moved.abs() <= bound;
+                if accept {
+                    cp.offset_hz = s.offset_hz;
+                    cp.ls = s.ls;
+                    cp.rotation = s.rotation;
+                    ch = ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &cp, &sa_dsp::no_progress)
+                        .map_err(|e| op_error("channels", e))?;
+                }
+                let evm_after = ch.evm_report(None);
+                if !a.input.json {
+                    if let Some(w) = &s.warning {
+                        writeln!(out, "warning: blind auto: {w}")?;
+                    }
+                    if accept {
+                        writeln!(
+                            out,
+                            "blind auto (M = {}, {} channels, blocks of {} symbols, coherence \
+                             {:.2}): frequency correction {moved:+.4} Hz ({before:+.4} → {:+.4} \
+                             Hz), LS {:.4}",
+                            bs.m, bs.channels, bs.block, bs.coherence, s.offset_hz, s.ls
+                        )?;
+                        if let (Some(e0), Some(e1)) = (&evm_before, &evm_after) {
+                            writeln!(
+                                out,
+                                "EVM of the absolute constellations (whole record, {}): {:.1} dB \
+                                 → {:.1} dB",
+                                e1.reference.label(),
+                                e0.static_db,
+                                e1.static_db
+                            )?;
+                        }
+                    } else {
+                        writeln!(
+                            out,
+                            "warning: blind auto: correction {moved:+.4} Hz refused — beyond \
+                             ±{bound:.4} Hz (the M-th power's rotation is ambiguous beyond \
+                             Br/(4M), so this is likely an alias); kept {before:+.4} Hz"
+                        )?;
+                    }
+                }
+                blind_report = serde_json::json!({
+                    "applied": accept, "m": bs.m, "channels": bs.channels, "block": bs.block,
+                    "coherence": bs.coherence, "offset_before_hz": before,
+                    "offset_suggested_hz": s.offset_hz, "bound_hz": bound, "ls": s.ls,
+                    "rotation": s.rotation, "warning": s.warning,
+                    "evm_before_db": evm_before.as_ref().map(|e| e.static_db),
+                    "evm_after_db": evm_after.as_ref().map(|e| e.static_db),
+                });
+            }
+            None => {
+                if !a.input.json {
+                    writeln!(
+                        out,
+                        "blind auto: the data channels' M-th power is not coherent: no \
+                         identified PSK / QAM, too noisy, or the residual offset too large \
+                         (about ±Br/(18·M) for QPSK / 16-QAM, ±Br/(28·M) for 64-QAM: run \
+                         Find CT / ADP or correct the offset coarsely first); offset unchanged"
+                    )?;
+                }
+                blind_report = serde_json::json!({"applied": false});
+            }
+        }
+    }
+    let evm = a.equalised.then(|| ch.evm_report(None)).flatten();
     if let Some(path) = &a.matrix {
         let m = ch.matrix(MatrixKind::Amplitude);
         let mut s = String::new();
@@ -1014,9 +1108,13 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
         }
         std::fs::write(path, s)?;
     }
-    let pts = a
-        .bin
-        .map(|b| ch.constellation(b, a.relative, a.each, a.start_plus, None));
+    let pts = a.bin.map(|b| {
+        if a.equalised && !a.relative {
+            ch.equalised_constellation(b, a.each, a.start_plus, None)
+        } else {
+            ch.constellation(b, a.relative, a.each, a.start_plus, None)
+        }
+    });
     let spec = a.symbol.map(|k| {
         let k = k.min(ch.nsym - 1);
         (k, ofdm::channels::symbol_spectrum_shown(&pr.z, &ch, k))
@@ -1030,6 +1128,7 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
             v["constellation"] = serde_json::json!({
                 "bin": a.bin,
                 "relative": a.relative,
+                "equalised": a.equalised && !a.relative,
                 "clusters": angle_clusters(p),
                 "points": p.iter().take(2000).map(|z| [z.re, z.im]).collect::<Vec<_>>(),
             });
@@ -1048,6 +1147,12 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
         v["pilot_track"] = serde_json::to_value(pilot_track_report(&ch, cp.offset_hz))?;
         if a.auto {
             v["auto"] = auto_report;
+        }
+        if a.blind_auto {
+            v["blind_auto"] = blind_report;
+        }
+        if a.equalised {
+            v["evm"] = serde_json::to_value(&evm)?;
         }
         if let Some(h) = ch.dominant_modulation().and_then(|m| m.hint()) {
             v["hint"] = serde_json::json!(h);
@@ -1161,11 +1266,30 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
             m.rel_coh[2]
         )?;
     }
+    if a.equalised {
+        match &evm {
+            Some(e) => writeln!(
+                out,
+                "EVM (whole record, {} data channels, {}): static {:.1} dB, equalised {:.1} dB",
+                e.channels,
+                e.reference.label(),
+                e.static_db,
+                e.equalised_db
+            )?,
+            None => writeln!(out, "EVM: no data channel with an identified constellation")?,
+        }
+    }
     if let (Some(b), Some(p)) = (a.bin, pts) {
         writeln!(
             out,
             "Constellation bin {b} ({}): {} points, {} clusters",
-            if a.relative { "relative" } else { "absolute" },
+            if a.relative {
+                "relative"
+            } else if a.equalised {
+                "absolute, equalised"
+            } else {
+                "absolute"
+            },
             p.len(),
             angle_clusters(&p)
         )?;
@@ -1468,6 +1592,75 @@ mod tests {
         assert!((super::auto_bound(1.3275, 86.1328) - 4.3066).abs() < 1e-3);
         assert!((super::auto_bound(2.0, 86.1328) - 6.0).abs() < 1e-12);
         assert!((super::auto_bound(0.0, -50.0) - 2.5).abs() < 1e-12);
+    }
+
+    /// O-42: `channels --blind-auto --equalised` on a 16-QAM OFDM without pilots (test2
+    /// geometry, SR ≠ Fd, a residual offset beyond ADP's given as --offset): the correction is
+    /// applied and the EVM reported, before / after and equalised; `--auto` on the same file
+    /// still has nothing to correct from.
+    #[test]
+    fn channels_blind_auto_and_equalised() {
+        let dir = std::env::temp_dir().join(format!("sa_o42_cli_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let g = dir.join("q.wav");
+        let gs = g.to_str().unwrap();
+        #[rustfmt::skip]
+        run(&[
+            "gen", "ofdm", "--preset", "test2", "--modulation", "qam16", "--sr", "8000",
+            "--dur", "10", "--amp", "0.3", "--offset", "3.3", "--snr", "35", "--format", "f32",
+            "-o", gs,
+        ])
+        .unwrap();
+        let o = run(&["ofdm", "adp", gs, "--lu", "100", "--lg", "20", "--json"]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&o).unwrap();
+        let off = v["offset_hz"].as_f64().unwrap() + 0.03;
+        let off = format!("{off}");
+        #[rustfmt::skip]
+        let base = ["ofdm", "channels", gs, "--lu", "100", "--lg", "20", "--offset", &off];
+        let mut args = base.to_vec();
+        args.extend(["--blind-auto", "--equalised", "--bin", "20"]);
+        let o = run(&args).unwrap();
+        assert!(o.contains("blind auto (M = 4"), "{o}");
+        assert!(o.contains("EVM of the absolute constellations"), "{o}");
+        assert!(o.contains("equalised"), "{o}");
+        assert!(o.contains("absolute, equalised"), "{o}");
+        args.push("--json");
+        let o = run(&args).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&o).unwrap();
+        let b = &v["blind_auto"];
+        assert_eq!(b["applied"], true, "{o}");
+        let (e0, e1) = (
+            b["evm_before_db"].as_f64().unwrap(),
+            b["evm_after_db"].as_f64().unwrap(),
+        );
+        assert!(e1 <= -28.0 && e1 < e0 - 3.0, "{e0} → {e1}");
+        assert!(v["evm"]["equalised_db"].as_f64().unwrap() <= -28.0, "{o}");
+        assert_eq!(v["evm"]["reference"], "Qam16");
+        assert_eq!(v["constellation"]["equalised"], true);
+        let mut args = base.to_vec();
+        args.push("--auto");
+        let o = run(&args).unwrap();
+        assert!(o.contains("auto: no pilots or service symbols"), "{o}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// O-42 manual check on a real data-only HF OFDM record (GitHub #35), env-gated, the
+    /// record stays outside the repository: `SA_TEST_HFDVL=<path> cargo test -p sa-cli --bins
+    /// real_record_blind_auto -- --ignored --nocapture` (the data part, 14.5…25.2 s). Prints
+    /// the blind Auto and the EVM; only checks that it runs.
+    #[test]
+    #[ignore]
+    fn real_record_blind_auto_and_equalised() {
+        let Ok(path) = std::env::var("SA_TEST_HFDVL") else {
+            eprintln!("SA_TEST_HFDVL not set");
+            return;
+        };
+        #[rustfmt::skip]
+        let o = run(&[
+            "ofdm", "channels", &path, "--t", "14.5:25.2", "--blind-auto", "--equalised",
+        ])
+        .unwrap();
+        eprintln!("{o}");
     }
 
     /// O-10: `ofdm adp` / `channels` on a plain WAV (no OFDM parameters) without --lu/--lg

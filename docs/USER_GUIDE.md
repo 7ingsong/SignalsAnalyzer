@@ -1520,8 +1520,9 @@ tabs:
 * **Channels**: the FFT spectrum of the current symbol (click: the bin under the pointer;
   double-click: the first line of the channel range) with the channel strip (click: the
   nearest channel; Home: the lowest channel); the constellations of the selected bin (absolute and relative side by side, Each / Start+, First /
-  Last, Show / Break); virtual shift; Sync to pilot; Auto (pilot and service-symbol
-  detection); the modulation per channel and model A / B / C; the channels × symbols matrix.
+  Last, Show / Break, Equalised); virtual shift; Sync to pilot; Auto (pilot and
+  service-symbol detection; blind from the data without them); the modulation per channel and
+  model A / B / C; the channels × symbols matrix.
   * **Selecting a bin**: as in SA, a click in the spectrum selects exactly the bin under the
     pointer, whether or not it is a detected channel, so that a preamble tone or a pilot
     outside the channel block can be picked and its constellation seen. The red label at the
@@ -1622,6 +1623,45 @@ tabs:
     rotation found by Sync to pilot / Auto) are the same on the symbols both analyses share. Kept in sessions; screenshot mode:
     `--demod from_selection=1`. `sa ofdm channels` always works from the start of the
     selection.
+  * **Auto without pilots: Auto (blind)** (GitHub #35; not in SA). A QAM constellation needs
+    the residual offset far better than ADP's (a few thousandths of a Hz over a long First…Last
+    range): otherwise it turns slowly over the record (10…45° over 666 symbols, more on the
+    upper bins) and the points smear into rings. With pilots or service symbols **Auto**
+    corrects from them as before. Without them the button reads **Auto (blind)** and works
+    from the data channels themselves: the values raised to the power M of their
+    constellation (M = 4 for QAM / QPSK, 2 for BPSK, 8 for 8-PSK and π/4-DQPSK) have a steady
+    mean whose common phase and slope over the channels, measured per block of symbols and
+    fitted over the record, give the offset and the LS (timing drift), and the rotation sets
+    the QAM grid axis-aligned. On a synthetic 16-QAM OFDM at 35 dB SNR the whole-record EVM
+    of the absolute constellations goes from −12…−25 dB to about −35 dB (pilot Auto on the same
+    signal with pilots: −37 dB). The status line reads `Auto (blind, M = 4): …`. Without
+    pilots **Sync to pilot** on a data channel does the same from that channel alone (offset
+    only; `Synced (blind, M = 4)`). Nothing is corrected when the data's M-th power is not
+    coherent: no identified PSK / QAM, too noisy, or a residual offset beyond what blind Auto
+    covers — in practice about ±Br/(18·M) for QPSK / 16-QAM and ±Br/(28·M) for 64-QAM,
+    less with a timing drift (66.7 Bd 16-QAM ≈ ±0.9 Hz; ADP's offset is far better): run
+    Find CT / ADP again or correct the offset coarsely first. At an exact alias the result is
+    wrong without a refusal: at Δ = Br/M QPSK and 16-QAM are accepted with a residual of
+    about 0 (a lock Br/M off), and at Δ = Br/8 a QPSK signal is classed π/4-DQPSK with
+    M = 8. These ambiguities are fundamental; ADP's offset normally rules them out, so run
+    Find CT / ADP first. For
+    a model-B signal LS is not corrected blind (the known 2π·K·b turn per symbol absorbs a
+    timing drift). With frequency-selective two-path propagation and a differential Doppler f_d between the paths (echo ≥ about 0.35 of the main path), blind Auto can lock on a line f_d/M off and leave an offset error of f_d/M; the pilot Auto does not have this problem.
+  * **Equalised** (check box next to Each / Start+; not in SA): the absolute box shows every
+    value divided by a running gain of its channel — the phase from the pilot track, or
+    without pilots from the data channels' M-th power per block (the blind track), then
+    decision-directed on the identified constellation (16- or 64-QAM, whichever fits; QPSK,
+    BPSK, 8-PSK; a pilot on one point) over ±10 symbols — and rotated so that a QAM grid is
+    axis-aligned. Fading and a slow wander of the phase no longer smear the constellation (a
+    synthetic 16-QAM with 0.35…1.65 amplitude fading and ±1 rad of phase wander: EVM −10 dB
+    plain, −30 dB equalised). The box title reads `Absolute (equalised)`; both boxes show the
+    EVM of the selected channel over First…Last in the shown mode (against the nearest
+    points; the plain box with one best rotation and scale over the range). The relative box
+    is unchanged (it is meant for differential PSK; a QAM has no clean relative lattice, in SA
+    neither). Kept in sessions; screenshot mode `--demod equalised=1`. `sa ofdm channels
+    --equalised` prints the EVM of the data channels (static and equalised) and, with
+    `--bin`, the equalised points; `--blind-auto` applies the blind correction (with the same
+    alias bound as `--auto`) and prints the EVM before and after.
 
 **Frequency offset sign.** The offset of ADP and of the channel analysis is where the channels
 are: `+2.50 Hz` means every channel sits 2.50 Hz above its nominal place on the grid (the

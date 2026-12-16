@@ -110,6 +110,12 @@ use serde::Serialize;
 use super::c64;
 use crate::OpError;
 
+mod blind;
+mod equalise;
+
+pub use blind::{BlindSync, blind_power};
+pub use equalise::{EQ_BLIND_HALF, EQ_HALF, EqCache, EqReference, EqualisedChannel, EvmReport};
+
 /// An occupied bin is at most this far below the signal level (dB).
 pub const OCC_BELOW_LEVEL_DB: f32 = 18.0;
 /// Smallest gap (dB) between the means of the channel and empty-bin clusters of the in-band
@@ -1231,6 +1237,13 @@ pub struct PilotSync {
 }
 
 /// Result of [`analyze_channels`].
+///
+/// The O-42 blind and equalisation queries ([`ChannelAnalysis::blind_m`],
+/// [`ChannelAnalysis::blind_correct`], [`ChannelAnalysis::equalised_channel`],
+/// [`ChannelAnalysis::channel_evm`], [`ChannelAnalysis::prepare_equalisation`]…) keep what
+/// they compute in the analysis. Do not change its fields after such a query (the kept
+/// results would no longer match): clone it and change the clone, which starts with nothing
+/// kept.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ChannelAnalysis {
     /// Parameters used.
@@ -1283,6 +1296,10 @@ pub struct ChannelAnalysis {
     /// Index of analysed symbol 0 counted from the symbol at [`ChannelParams::phase_origin`]
     /// (negative when the analysis starts before it; 0 by default).
     pub first_symbol: i64,
+    /// O-42 results computed when first needed and kept with the analysis (blind track,
+    /// references, running gains); empty in a clone.
+    #[serde(skip)]
+    pub(crate) eq_cache: EqCache,
 }
 
 /// O-30…O-36: per-symbol FFT of the channels (see the module docs). `real`: the prepared
@@ -1457,6 +1474,7 @@ pub fn analyze_channels(
         formation: FormationModel::Undetermined,
         first_symbol,
         symbol_starts: starts,
+        eq_cache: EqCache::default(),
     };
     if progress(0.7).is_break() {
         return Err(OpError::Cancelled);

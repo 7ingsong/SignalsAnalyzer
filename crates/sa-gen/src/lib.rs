@@ -30,7 +30,7 @@ use sa_core::{Complex32, Samples};
 
 pub use ofdm::{
     MultitoneGridParams, OfdmModulation, OfdmParams, PseudoOfdmParams, SMOOTH_RAMP, ToneKeying,
-    multitone_grid, multitone_grid_pattern, ofdm, ofdm_data, pseudo_ofdm,
+    multitone_grid, multitone_grid_pattern, ofdm, ofdm_data, ofdm_with_data, pseudo_ofdm,
 };
 pub use progress::{Cancelled, Progress, no_progress};
 pub use rng::Rng;

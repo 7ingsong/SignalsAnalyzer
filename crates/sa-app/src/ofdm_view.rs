@@ -121,12 +121,16 @@ pub enum Auto {
 type Job<T> = Option<JobHandle<Result<T, String>>>;
 
 /// Key of the accumulated constellation points (O-39): channel generation, bin, Each, Start+,
-/// First.
-type AccKey = (u64, i64, usize, usize, usize);
+/// First, Equalised (O-42).
+type AccKey = (u64, i64, usize, usize, usize, bool);
 /// Key of a playback / shown-up-to state: [`AccKey`] and Last (another key restarts it).
 type PlayKey = (AccKey, usize);
-/// Absolute points of every symbol of a channel, keyed by (channel generation, bin).
-type ChanPts = ((u64, i64), Arc<[Complex32]>);
+/// Points of every symbol of a channel, keyed by (channel generation, bin, Equalised): the
+/// absolute box's (equalised or not, O-42) and the plain values of the relative box.
+type ChanPts = ((u64, i64, bool), Arc<[Complex32]>, Arc<[Complex32]>);
+/// Key of the EVM read-out of the selected channel: (channel generation, bin, First, Last,
+/// Equalised).
+type EvmKey = (u64, i64, usize, usize, bool);
 /// Largest Each of the constellation field (O-32).
 const MAX_EACH: usize = 64;
 /// Default playback speed, symbols shown per second: SA's pace (its Show runs at about
@@ -244,6 +248,9 @@ pub struct OfdmState {
     /// of the search).
     #[serde(default)]
     ch_from_sel: bool,
+    /// Equalised absolute constellation (O-42; off in older sessions).
+    #[serde(default)]
+    equalised: bool,
 }
 
 /// Manual channel range of the symbol spectrum (O-38), as SA's CH_Up / CH_Down: the first
@@ -365,8 +372,13 @@ pub struct OfdmWin {
     shown: Option<(PlayKey, usize)>,
     /// `play_to` screenshot key: show the state after playing up to this symbol.
     play_to: Option<usize>,
-    /// Absolute points of every symbol of the selected channel (generation, bin).
+    /// Points of every symbol of the selected channel (generation, bin, Equalised).
     chan_pts: Option<ChanPts>,
+    /// Equalised absolute constellation (O-42): the values divided by a running per-channel
+    /// gain (pilot track / blind track and decisions), the QAM grid axis-aligned.
+    pub equalised: bool,
+    /// EVM of the selected channel over First…Last in the shown mode (O-42).
+    evm_cache: Option<(EvmKey, Option<f64>)>,
     /// Points of the two boxes accumulated so far.
     acc_pts: AccPoints,
     review_start: usize,
@@ -390,7 +402,8 @@ pub struct OfdmWin {
     k_selected: Option<usize>,
     /// Run List of K when ADP finishes.
     k_auto: bool,
-    /// Apply Auto (pilots / service symbols) once to the next channel result (screenshot mode).
+    /// Apply Auto (pilots / service symbols; blind without them, O-42) once to the next channel
+    /// result (screenshot mode).
     auto_correct_once: bool,
     /// Start the channel analysis from the triangle (LU marker) once the map of the current
     /// key is ready (screenshot mode, as a double-click on the candidate).
@@ -501,6 +514,50 @@ fn sync_status(what: &str, s: &sa_analysis::ofdm::channels::PilotSync) -> String
         t.push_str(&format!(" — {w}"));
     }
     t
+}
+
+/// Auto works blind (O-42): no pilots and no service symbols to correct from.
+fn auto_is_blind(a: &ChannelAnalysis) -> bool {
+    a.pilots.is_empty() && a.service.is_none()
+}
+
+/// The Auto correction (O-36 from the pilots / service symbols; O-42 blind from the data
+/// channels without them) and its status name.
+fn auto_fix(a: &ChannelAnalysis) -> Option<(sa_analysis::ofdm::channels::PilotSync, String)> {
+    if auto_is_blind(a) {
+        a.blind_correct()
+            .map(|b| (b.sync, format!("Auto (blind, M = {})", b.m)))
+    } else {
+        a.auto_correct().map(|s| (s, "Auto".to_string()))
+    }
+}
+
+/// Sync of the selected bin works blind (O-42): no pilots, and the bin is a data channel
+/// (not one identified as a pilot or a carrier, nor the DC carrier: those sync to
+/// themselves, O-33).
+fn sync_is_blind(a: &ChannelAnalysis, sel: Option<i64>) -> bool {
+    a.pilots.is_empty()
+        && sel.is_some_and(|b| {
+            a.channel_bins.binary_search(&b).is_ok()
+                && a.dc_carrier != Some(b)
+                && !a.modulation.iter().any(|c| {
+                    c.bin == b && matches!(c.modulation, ChannelMod::Pilot | ChannelMod::Carrier)
+                })
+        })
+}
+
+/// Sync to pilot of bin `b` (O-33), or the blind sync of a data channel without pilots
+/// (O-42), and its status name.
+fn sync_fix(
+    a: &ChannelAnalysis,
+    b: i64,
+) -> Option<(sa_analysis::ofdm::channels::PilotSync, String)> {
+    if sync_is_blind(a, Some(b)) {
+        a.blind_sync_channel(b)
+            .map(|s| (s.sync, format!("Synced (blind, M = {})", s.m)))
+    } else {
+        a.sync_to_pilot(b).map(|s| (s, "Synced".to_string()))
+    }
 }
 
 /// [`ofdm::analyze_channels`] on the symbols from sample `from` on (O-8): the analysis runs on
@@ -625,6 +682,8 @@ impl OfdmWin {
             shown: None,
             play_to: None,
             chan_pts: None,
+            equalised: false,
+            evm_cache: None,
             acc_pts: AccPoints::default(),
             review_start: 0,
             adp_block: 25,
@@ -741,6 +800,7 @@ impl OfdmWin {
             play_loop: self.play_loop,
             spec_scale: self.spec_scale,
             ch_from_sel: self.ch_from_sel,
+            equalised: self.equalised,
         }
     }
 
@@ -770,6 +830,7 @@ impl OfdmWin {
         }
         self.spec_scale = st.spec_scale;
         self.ch_from_sel = st.ch_from_sel;
+        self.equalised = st.equalised;
         self.playing = None;
         self.shown = None;
         self.review_start = st.review_start;
@@ -912,6 +973,7 @@ impl OfdmWin {
             },
             "autocorrect" => self.auto_correct_once = v != "0",
             "from_selection" => self.ch_from_sel = v != "0",
+            "equalised" | "equalized" => self.equalised = v != "0",
             "survey" => self.survey = v != "0",
             "ct_start" => {
                 self.ct.start = num.map_or(0, |n| n.max(0.0) as usize);
@@ -1017,7 +1079,15 @@ impl OfdmWin {
         let from = self.channels_from_sample(pr.z.len());
         self.ch_job = Some(sa_jobs::spawn("OFDM channels", move |ctx| {
             let prog = crate::loader::job_progress(ctx, 1.0);
-            job_value(channels_from(&pr.z, pr.sr, pr.real, &p, from, &prog).map(Arc::new))
+            let r = channels_from(&pr.z, pr.sr, pr.real, &p, from, &prog);
+            // What the Equalised display and the EVM read-out share (O-42: the blind track,
+            // the reference constellations), here rather than on the UI thread; kept in the
+            // result, so stepping First / Last only sums kept points.
+            if let Ok(a) = &r {
+                ctx.check()?;
+                a.prepare_equalisation();
+            }
+            job_value(r.map(Arc::new))
         }));
     }
 
@@ -1243,17 +1313,17 @@ impl OfdmWin {
         self.mx_drag = None;
         let fix = if self.auto_correct_once {
             self.auto_correct_once = false;
-            a.auto_correct()
+            auto_fix(&a)
         } else {
             None
         };
-        if let Some(s) = &fix {
+        if let Some((s, what)) = &fix {
             let mut q = a.params;
             q.offset_hz = s.offset_hz;
             q.ls = s.ls;
             q.rotation = s.rotation;
             self.chp = Some(q);
-            self.status = Some(sync_status("Auto", s));
+            self.status = Some(sync_status(what, s));
         }
         // The channel view (U-11) survives a new result over the same bins (the selection is
         // kept visible); another bin range (Find CT, another LU) shows all channels.
@@ -2884,45 +2954,82 @@ impl OfdmWin {
             let sel = self.sel_bin;
             // A margin bin of the spectrum has no analysed values to sync to (O-38).
             let stored = sel.is_some_and(|b| bin_is_stored(&a, b));
+            // Without pilots a data channel is synced blind, from its M-th power (O-42).
+            let blind_sync = sync_is_blind(&a, sel);
             if ui
                 .add_enabled(stored, egui::Button::new("Sync to pilot"))
-                .on_hover_text(
+                .on_hover_text(if blind_sync {
+                    "No pilots: stop the rotation of the selected data channel blind, from the \
+                     M-th power of its values (M = 4 for QAM / QPSK, 2 for BPSK, 8 for 8-PSK); \
+                     its rotation becomes a virtual frequency correction (O-42)"
+                } else {
                     "Stop the rotation of the selected (pilot) channel: its rotation becomes a \
-                     virtual frequency correction (O-33)",
-                )
+                     virtual frequency correction (O-33)"
+                })
                 .on_disabled_hover_text(
                     "The selected bin is not analysed (a margin bin of the spectrum): select a \
                      channel or a bin inside the analysed bins",
                 )
                 .clicked()
-                && let Some(s) = sel.and_then(|b| a.sync_to_pilot(b))
             {
-                let mut q = a.params;
-                q.offset_hz = s.offset_hz;
-                q.rotation = s.rotation;
-                self.chp = Some(q);
-                self.status = Some(sync_status("Synced", &s));
-                self.start_channels();
+                match sel.and_then(|b| sync_fix(&a, b)) {
+                    Some((s, what)) => {
+                        let mut q = a.params;
+                        q.offset_hz = s.offset_hz;
+                        q.rotation = s.rotation;
+                        self.chp = Some(q);
+                        self.status = Some(sync_status(&what, &s));
+                        self.start_channels();
+                    }
+                    None if blind_sync => {
+                        self.status = Some(
+                            "Synced (blind): the channel's M-th power is not coherent: no \
+                             identified PSK / QAM, too noisy, or the residual offset too large \
+                             (about ±Br/(18·M) for QPSK / 16-QAM, ±Br/(28·M) for 64-QAM) — run \
+                             Find CT / ADP or correct the offset coarsely first"
+                                .into(),
+                        );
+                    }
+                    None => {}
+                }
             }
+            let blind = auto_is_blind(&a);
             if ui
-                .add_enabled(
-                    !a.pilots.is_empty() || a.service.is_some(),
-                    egui::Button::new("Auto"),
-                )
-                .on_hover_text(
+                .button(if blind { "Auto (blind)" } else { "Auto" })
+                .on_hover_text(if blind {
+                    "No pilots or service symbols: frequency and LS from the data channels \
+                     themselves — the M-th power of their values (M = 4 for QAM / QPSK, 2 for \
+                     BPSK, 8 for 8-PSK) per block of symbols, its common phase and slope over \
+                     the channels fitted over the record: stops the absolute constellations \
+                     (O-42)"
+                } else {
                     "Frequency and LS from all pilots, or from the service symbols of every \
-                     channel: stops the absolute constellations (O-36)",
-                )
+                     channel: stops the absolute constellations (O-36)"
+                })
                 .clicked()
-                && let Some(s) = a.auto_correct()
             {
-                let mut q = a.params;
-                q.offset_hz = s.offset_hz;
-                q.ls = s.ls;
-                q.rotation = s.rotation;
-                self.chp = Some(q);
-                self.status = Some(sync_status("Auto", &s));
-                self.start_channels();
+                match auto_fix(&a) {
+                    Some((s, what)) => {
+                        let mut q = a.params;
+                        q.offset_hz = s.offset_hz;
+                        q.ls = s.ls;
+                        q.rotation = s.rotation;
+                        self.chp = Some(q);
+                        self.status = Some(sync_status(&what, &s));
+                        self.start_channels();
+                    }
+                    None => {
+                        self.status = Some(if blind {
+                            "Auto (blind): the data channels' M-th power is not coherent: no \
+                             identified PSK / QAM, too noisy, or the residual offset too large \
+                             (about ±Br/(18·M) for QPSK / 16-QAM, ±Br/(28·M) for 64-QAM) — run \
+                             Find CT / ADP or correct the offset coarsely first"
+                                .into()
+                        } else {
+                            "Auto: no usable pilots".into()
+                        });
+                    }
+                }
             }
             ui.separator();
             ui.label(format!(
@@ -3442,7 +3549,17 @@ impl OfdmWin {
     /// The playback key of the current settings.
     fn play_key(&self, a: &ChannelAnalysis, b: i64) -> PlayKey {
         let (f, l) = self.const_range(a.nsym);
-        ((self.ch_gen, b, self.each.max(1), self.start_plus, f), l)
+        (
+            (
+                self.ch_gen,
+                b,
+                self.each.max(1),
+                self.start_plus,
+                f,
+                self.equalised,
+            ),
+            l,
+        )
     }
 
     /// Show (O-39): play the selected channel from First, one shown symbol per step. First is
@@ -3487,7 +3604,7 @@ impl OfdmWin {
         let Some(mut p) = self.playing else {
             return;
         };
-        let ((_, _, each, sp, f), l) = key;
+        let ((_, _, each, sp, f, _), l) = key;
         if self.shown.is_none_or(|(k, _)| k != key) {
             p = Play {
                 pos: next_visited(f, each, sp),
@@ -3584,16 +3701,21 @@ impl OfdmWin {
     /// The points of the two boxes for First..=`upto` of `key` in `acc_pts`, appended to the
     /// accumulated ones when only `upto` grew (O-39).
     fn points_upto(&mut self, a: &ChannelAnalysis, key: AccKey, upto: usize) {
-        let (generation, b, each, sp, first) = key;
+        let (generation, b, each, sp, first, eq) = key;
         if self
             .chan_pts
             .as_ref()
-            .is_none_or(|(k, _)| *k != (generation, b))
+            .is_none_or(|(k, _, _)| *k != (generation, b, eq))
         {
-            let v: Arc<[Complex32]> = a.constellation(b, false, 1, 0, None).into();
-            self.chan_pts = Some(((generation, b), v));
+            let plain: Arc<[Complex32]> = a.constellation(b, false, 1, 0, None).into();
+            let abs = if eq {
+                a.equalised_constellation(b, 1, 0, None).into()
+            } else {
+                plain.clone()
+            };
+            self.chan_pts = Some(((generation, b, eq), abs, plain));
         }
-        let Some((_, v)) = &self.chan_pts else {
+        let Some((_, va, v)) = &self.chan_pts else {
             return;
         };
         let acc = &mut self.acc_pts;
@@ -3612,7 +3734,9 @@ impl OfdmWin {
         let each = each.max(1);
         let mut k = next_visited(from, each, sp);
         while k <= upto && k < v.len() {
-            acc.abs.push(v[k]);
+            if let Some(&p) = va.get(k) {
+                acc.abs.push(p);
+            }
             if k > 0 {
                 // v(k)·v*(k−1)/|v(k−1)| (the RMS normalisation cancels).
                 let pv = v[k - 1];
@@ -3646,6 +3770,13 @@ impl OfdmWin {
             let m = self.each.max(1) - 1;
             ui.add(egui::DragValue::new(&mut self.start_plus).range(0..=m))
                 .on_hover_text("Offset of the shown symbols, 0…Each−1 (O-32)");
+            ui.checkbox(&mut self.equalised, "Equalised").on_hover_text(
+                "Absolute box: every value divided by a running gain of its channel (phase \
+                 from the pilot track, or without pilots from the data channels' M-th power; \
+                 then decision-directed on the identified constellation over ±10 symbols), \
+                 rotated so that a QAM grid is axis-aligned: fading and a slow rotation \
+                 removed (O-42). Not in SA",
+            );
         });
         self.start_plus = self.start_plus.min(self.each.max(1) - 1);
         // First / Last (O-39).
@@ -3769,13 +3900,29 @@ impl OfdmWin {
             .find(|m| m.bin == b)
             .map(|m| format!(" — {}", m.modulation.label()))
             .unwrap_or_default();
+        // EVM of the channel over First…Last in the shown mode (O-42).
+        let evm_key = (self.ch_gen, b, key.0.4, key.1, self.equalised);
+        if self.evm_cache.as_ref().is_none_or(|(k, _)| *k != evm_key) {
+            let evm = bin_is_stored(a, b)
+                .then(|| a.channel_evm(b, self.equalised, Some((key.0.4, key.1 + 1))))
+                .flatten();
+            self.evm_cache = Some((evm_key, evm));
+        }
+        let evm = self
+            .evm_cache
+            .as_ref()
+            .and_then(|(_, e)| *e)
+            .map(|e| format!(", EVM {e:.1} dB"))
+            .unwrap_or_default();
+        let abs_title = if self.equalised {
+            "Absolute (equalised)"
+        } else {
+            "Absolute"
+        };
         let mut rects = [Rect::NOTHING; 2];
         let mut over = false;
         ui.horizontal(|ui| {
-            for (i, title) in ["Absolute", "Relative v(k)·v*(k−1)"]
-                .into_iter()
-                .enumerate()
-            {
+            for (i, title) in [abs_title, "Relative v(k)·v*(k−1)"].into_iter().enumerate() {
                 let (resp, painter) = ui.allocate_painter(Vec2::splat(size), Sense::hover());
                 let rect = resp.rect;
                 rects[i] = rect;
@@ -3826,7 +3973,11 @@ impl OfdmWin {
                         } else {
                             "no clusters".into()
                         },
-                        if i == 0 { modulation.as_str() } else { "" }
+                        if i == 0 {
+                            format!("{modulation}{evm}")
+                        } else {
+                            String::new()
+                        }
                     ),
                     egui::FontId::proportional(11.0),
                     Color32::from_gray(210),
@@ -4958,6 +5109,12 @@ mod o40_tester_tests;
 /// Matrix drag → First / Last, symbol zoom, From the start of the selection (O-40, O-41).
 #[cfg(test)]
 mod o40_tests;
+/// Auto (blind), blind Sync to pilot, the Equalised constellation (O-42).
+#[cfg(test)]
+mod o42_tests;
+/// Tester's O-42 workflow: Auto (blind), Equalised, First / Last stepping, session.
+#[cfg(test)]
+mod o42t_tester_tests;
 /// Level (Y) zoom of the Channels spectrum (O-30, U-10).
 #[cfg(test)]
 mod yzoom_tests;

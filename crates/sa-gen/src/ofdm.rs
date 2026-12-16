@@ -515,7 +515,39 @@ pub fn ofdm(p: &OfdmParams) -> Samples {
     uncancelled(ofdm_impl(p, &Ticker::none()))
 }
 
+/// The OFDM signal of `p` carrying the given values `data[k][c]` instead of
+/// [`ofdm_data`]'s (symbol `k`, channel `c`; `p.symbols` and `p.channels` are taken from
+/// `data`), e.g. a constellation or a carrier model the presets do not have (64-QAM, model-B
+/// continuous carriers `X·e^{j2π·K·b·k}`) for tests. Pilots, service symbols and scattered
+/// pilots of `p` are ignored (put them into `data`); a burst's BPSK slots are still drawn.
+///
+/// # Panics
+/// As [`ofdm`], and if the rows of `data` differ in length.
+pub fn ofdm_with_data(p: &OfdmParams, data: &[Vec<Complex64>]) -> Samples {
+    let mut q = p.clone();
+    q.symbols = data.len();
+    q.channels = data.first().map_or(0, Vec::len);
+    assert!(
+        data.iter().all(|r| r.len() == q.channels),
+        "ragged OFDM data"
+    );
+    q.pilots.clear();
+    q.pilot_boost = 1.0;
+    q.scattered.clear();
+    q.sync_every = 0;
+    uncancelled(ofdm_synth(&q, data, &Ticker::none()))
+}
+
 pub(crate) fn ofdm_impl(p: &OfdmParams, t: &Ticker<'_>) -> Result<Samples, Cancelled> {
+    let data = ofdm_data(p);
+    ofdm_synth(p, &data, t)
+}
+
+fn ofdm_synth(
+    p: &OfdmParams,
+    data: &[Vec<Complex64>],
+    t: &Ticker<'_>,
+) -> Result<Samples, Cancelled> {
     assert!(
         p.lu > 0 && p.fd.is_finite() && p.fd > 0.0,
         "bad OFDM parameters"
@@ -524,7 +556,6 @@ pub(crate) fn ofdm_impl(p: &OfdmParams, t: &Ticker<'_>) -> Result<Samples, Cance
         p.sample_rate.is_finite() && p.sample_rate > 0.0,
         "bad sample rate"
     );
-    let data = ofdm_data(p);
     let n = p.len();
     let ls = p.ls() as f64;
     let lu = p.lu as f64;
@@ -1203,5 +1234,28 @@ mod tests {
         assert_eq!(ToneKeying::parse("smooth"), Some(ToneKeying::Smooth));
         assert_eq!(ToneKeying::parse("RECT"), Some(ToneKeying::Rect));
         assert_eq!(ToneKeying::parse("x"), None);
+    }
+
+    /// `ofdm_with_data` with `ofdm_data`'s own values is `ofdm` (no pilots; real at SR = Fd and
+    /// I/Q at SR ≠ Fd), and its values define the output (a 64-QAM point on one channel).
+    #[test]
+    fn ofdm_with_data_matches_ofdm() {
+        for (complex, sr) in [(false, 6400.0), (true, 8000.0)] {
+            let mut p = OfdmParams::test2();
+            p.symbols = 20;
+            p.complex = complex;
+            p.sample_rate = sr;
+            p.offset_hz = 1.25;
+            assert_eq!(ofdm_with_data(&p, &ofdm_data(&p)), ofdm(&p));
+        }
+        let mut p = OfdmParams::test2();
+        p.symbols = 4;
+        p.channels = 1;
+        p.complex = true;
+        let v = Complex64::new(7.0, -5.0) / 42f64.sqrt();
+        let x = as_c(&ofdm_with_data(&p, &vec![vec![v]; 4]));
+        // One channel of unit power: the useful part is `v·scale·e^{j2π·b·m/LU}`.
+        let m0 = x[p.lg] / v;
+        assert!((m0.norm() - p.amp).abs() < 1e-5, "{m0}");
     }
 }

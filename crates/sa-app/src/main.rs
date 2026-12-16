@@ -166,7 +166,8 @@ struct Args {
     /// window) period (ms), detune, step, rows, start, align=1, palette, yzoom (px per row),
     /// xview=A,W (left edge and span in lines), combine=mean|peak; bits width, pattern,
     /// errors; ofdm tab=findct|adp|calck|channels, auto=findct|adp|channels, min_br, max_br,
-    /// symbols, klist=1, autocorrect=1, bin, relative (ignored: both boxes are shown), each,
+    /// symbols, klist=1, autocorrect=1 (Auto; blind without pilots), bin, relative (ignored:
+    /// both boxes are shown), equalised=1 (the Equalised absolute constellation), each,
     /// start_plus, symbol, matrix=amp|phase|rel, survey=0|1, ct_start (Find CT start, samples
     /// of the fragment), spectrum_scale=linear|db (the Channels spectrum's level scale),
     /// from_selection=1 (Channels from the start of the selection),
