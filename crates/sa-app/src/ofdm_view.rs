@@ -350,6 +350,10 @@ pub struct OfdmWin {
     ct_gen: u64,
     /// Key of the analysis the shown [`OfdmWin::adp`] result was computed for.
     adp_key: Option<AdpKey>,
+    /// Channel parameters an ADP result put into [`OfdmWin::chp`] (`set_adp`, Use virtual
+    /// shift): while `chp` still holds them (edits, Sync / Auto change them), dropping that
+    /// result as stale resets `chp` too.
+    chp_from_adp: Option<ChannelParams>,
     /// LU / LG from the document's parameters, applied once the signal is prepared.
     prefill: Option<sa_core::OfdmInfo>,
     /// Triangle map scale, samples per pixel (`None` = auto).
@@ -676,6 +680,7 @@ impl OfdmWin {
             marker_from_tri: false,
             ct_gen: 0,
             adp_key: None,
+            chp_from_adp: None,
             prefill: None,
             tri_spp: None,
             tri_pan: 0.0,
@@ -856,6 +861,7 @@ impl OfdmWin {
         self.calc_use_k = st.calc_use_k;
         self.calc_n = st.calc_n.max(1);
         self.chp = st.chp;
+        self.chp_from_adp = None;
         self.cur_symbol = st.cur_symbol;
         self.sel_bin = st.sel_bin;
         self.relative = st.relative;
@@ -1135,6 +1141,18 @@ impl OfdmWin {
         {
             self.adp = None;
             self.adp_key = None;
+            // Channel parameters still as that ADP set them (the phase origin is set by every
+            // channel run) are stale too: rebuilt from the candidate when needed. Edited ones
+            // are the user's and stay.
+            if let (Some(c), Some(a)) = (self.chp, self.chp_from_adp)
+                && (ChannelParams {
+                    phase_origin: a.phase_origin,
+                    ..c
+                }) == a
+            {
+                self.chp = None;
+            }
+            self.chp_from_adp = None;
         }
     }
 
@@ -1274,6 +1292,7 @@ impl OfdmWin {
         self.calc_n = r.channels.max(2);
         let p = ChannelParams::from_adp(&r, self.prep.as_ref().and_then(|pr| pr.band));
         self.chp = Some(p);
+        self.chp_from_adp = Some(p);
         if self.cand.is_some_and(|c| c.lu == r.lu) {
             // LU marker on the rising side of the exact triangle.
             let m = r.timing - self.tri_start as f64 - (r.lg as f64 / 4.0).round();
@@ -1436,7 +1455,7 @@ impl OfdmWin {
                     self.adp_key = Some(key);
                     self.set_adp(r);
                 } else {
-                    self.status = Some("ADP result of another candidate ignored".into());
+                    self.status = Some("Stale ADP result ignored".into());
                 }
             }
             Taken::Done(Err(e)) => {
@@ -2535,6 +2554,7 @@ impl OfdmWin {
             {
                 let p = ChannelParams::from_adp(&r, self.prep.as_ref().and_then(|pr| pr.band));
                 self.chp = Some(p);
+                self.chp_from_adp = Some(p);
                 self.tab = Tab::Channels;
                 self.start_channels();
             }
@@ -5581,19 +5601,33 @@ mod tests {
         assert!(w.adp.is_none(), "stale ADP result applied");
         assert!(w.adp_current().is_none());
         assert_eq!(w.chp, chp, "channel parameters untouched");
-        assert_eq!(
-            w.status.as_deref(),
-            Some("ADP result of another candidate ignored")
-        );
-        // ADP on the new search is applied.
+        assert_eq!(w.status.as_deref(), Some("Stale ADP result ignored"));
+        // ADP on the new search is applied (its channel parameters too).
         w.start_adp();
         wait(&mut w);
         assert!(w.adp_current().is_some());
-        // A shown result is dropped by the next Find CT (same LU / LS).
+        let from_adp = w.chp.expect("channel parameters from ADP");
+        // A channel run (sets the phase origin) keeps them ADP's.
+        w.start_channels();
+        wait(&mut w);
+        assert!(w.chp.is_some());
+        // A shown result is dropped by the next Find CT (same LU / LS), and the channel
+        // parameters it set with it: Channels rebuilds them from the new candidate.
         w.start_find_ct();
         wait(&mut w);
         assert_eq!(w.cand.map(|c| (c.lu, c.ls)), Some((c.lu, c.ls)));
         assert!(w.adp.is_none() && w.adp_current().is_none());
+        assert_eq!(w.chp, None, "stale ADP parameters kept: {from_adp:?}");
+        // Parameters edited after the ADP are the user's: kept when the ADP is dropped.
+        w.start_adp();
+        wait(&mut w);
+        let mut edited = w.chp.expect("channel parameters from ADP");
+        edited.offset_hz += 0.5;
+        w.chp = Some(edited);
+        w.start_find_ct();
+        wait(&mut w);
+        assert!(w.adp.is_none());
+        assert_eq!(w.chp, Some(edited));
     }
 
     /// Prefill from `SignalParams.ofdm`.

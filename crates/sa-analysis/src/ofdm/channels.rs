@@ -3514,8 +3514,9 @@ pub const OWN_GRID_COHERENCE: f64 = 0.5;
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct SymbolGrid {
     /// Virtual shift that puts the symbol's tones on the FFT bins, Hz: the one nearest the
-    /// analysis shift, so the bin numbers stay (`−0.47 < delta/spacing ≤ 0.53`, see
-    /// [`OWN_GRID_WRAP`]).
+    /// analysis shift, so the bin numbers stay (a section lies in `−0.47 < delta/spacing ≤
+    /// 0.53`; a single symbol of a section near the cut keeps the section's side, so it may lie
+    /// slightly beyond, by about the 0.1-bin agreement; see [`OWN_GRID_WRAP`]).
     pub offset_hz: f64,
     /// Its distance from the analysis shift, Hz (`offset_hz − params.offset_hz`).
     pub delta_hz: f64,
@@ -3675,7 +3676,12 @@ pub fn symbol_grid(z: &[Complex32], a: &ChannelAnalysis, k: usize) -> Option<Sym
                 if j < 0 || j >= a.nsym as i64 || misses >= OWN_GRID_SECTION_GAP {
                     break;
                 }
-                let v = at_m(j as usize);
+                // Symbol k's neighbours: their moving sums at shift m are already there.
+                let v = match (d, dir) {
+                    (1, -1) => neighbours[0][m],
+                    (1, _) => neighbours[neighbours.len() - 1][m],
+                    _ => at_m(j as usize),
+                };
                 if coh(&v) >= thr_n && super::wrap(offset_of(v.0) - ref_off, a.shift).abs() <= tol_f
                 {
                     misses = 0;
@@ -3703,8 +3709,9 @@ pub fn symbol_grid(z: &[Complex32], a: &ChannelAnalysis, k: usize) -> Option<Sym
     })
 }
 
-/// Where [`SymbolGrid::delta_hz`] wraps, as a fraction of the spacing: deltas in
-/// `(−0.47, 0.53]` of the spacing. A section about half a bin off is about as near to the
+/// Where [`SymbolGrid::delta_hz`] wraps, as a fraction of the spacing: a section's delta lies
+/// in `(−0.47, 0.53]` of the spacing (a single symbol of a section near the cut keeps the
+/// section's side, so it may lie slightly beyond, by about the 0.1-bin agreement). A section about half a bin off is about as near to the
 /// grid above as below; with the cut at exactly ±0.5 the estimate's jitter flipped the sign
 /// (and the bin numbering, by one bin) from symbol to symbol of such a section. Off the
 /// middle (the estimate jitters by ≈ 0.01 bin; the record of GitHub #34 sits at −0.44 bin),
