@@ -1,7 +1,7 @@
 //! End-to-end first-screen time (target < 300 ms, ARCHITECTURE §3.2): open + read a 10-min
 //! 48 kHz WAV, build the sonogram model, wait until the whole-file view on 1300 px is complete.
-//! Timing is only meaningful in release: `cargo test -p sa-app --release --test
-//! first_screen_timing -- --ignored --nocapture`.
+//! Timing is only meaningful in release: `scripts/test.sh slow` (moved from
+//! `first_screen_timing.rs`, where it was `#[ignore]` and so never ran).
 
 use std::time::{Duration, Instant};
 
@@ -34,8 +34,11 @@ fn first_screen(m: &SonogramModel, dur: f64) -> Duration {
 }
 
 #[test]
-#[ignore = "timing; run in release with --ignored"]
 fn first_screen_10min_48k_end_to_end() {
+    if cfg!(debug_assertions) {
+        println!("first_screen_10min_48k_end_to_end: run with --release for the timing");
+        return;
+    }
     let sr = 48_000.0;
     let n = 48_000 * 600;
     let d = std::env::temp_dir().join(format!("sa-fs-{}", std::process::id()));

@@ -419,8 +419,13 @@ pub struct VmwPanel {
     tex_key: Option<(RasterView, u32, u32, Palette)>,
     /// X view (V-11): left edge and span, in lines (TS = 1).
     xv: (f64, f64),
-    /// Y zoom (V-11): pixels per data row; below 1 several rows merge ([`VmwPanel::merge`]).
+    /// Y zoom (V-11) the user chose: pixels per data row; below 1 several rows merge
+    /// ([`VmwPanel::merge`]). Never clamped by the raster's height: what is drawn and mapped is
+    /// [`VmwPanel::y_zoom`].
     yzoom: f64,
+    /// Smallest Y zoom at the raster's current height (the whole record, [`VmwPanel::y_min`]),
+    /// set each frame; 0 before the first frame.
+    y_floor: f64,
     combine: Combine,
     /// Vertical wheel pan not yet a whole row (points).
     pan_acc: f32,
@@ -680,6 +685,7 @@ impl VmwPanel {
             tex_key: None,
             xv: (0.0, 1.0),
             yzoom: 2.0,
+            y_floor: 0.0,
             combine: Combine::Mean,
             pan_acc: 0.0,
             rmarks: None,
@@ -903,17 +909,26 @@ impl VmwPanel {
     /// Data rows merged into one pixel row (V-11): 1 from 1 px per row up, else the nearest
     /// whole number of rows per pixel.
     pub fn merge(&self) -> u32 {
-        if self.yzoom >= 1.0 || !self.yzoom.is_finite() {
+        let z = self.y_zoom();
+        if z >= 1.0 || !z.is_finite() {
             1
         } else {
-            ((1.0 / self.yzoom).round().min(1e9) as u32).max(1)
+            ((1.0 / z).round().min(1e9) as u32).max(1)
         }
+    }
+
+    /// The Y zoom drawn and mapped: the user's zoom, never zoomed out past the whole record at
+    /// the raster's current height (a session, a longer TS or strobe step, a shorter raster).
+    /// The clamp is not stored, so the user's zoom comes back when the raster grows again
+    /// (the More panel closed, the window enlarged).
+    pub fn y_zoom(&self) -> f64 {
+        self.yzoom.max(self.y_floor)
     }
 
     /// Points per data row (V-11): the Y zoom, `1 / merge` when rows merge.
     pub fn row_h(&self) -> f32 {
         match self.merge() {
-            1 => self.yzoom.clamp(1.0, Y_MAX_PX) as f32,
+            1 => self.y_zoom().clamp(1.0, Y_MAX_PX) as f32,
             m => 1.0 / m as f32,
         }
     }
@@ -998,7 +1013,8 @@ impl VmwPanel {
             // The row under the pointer stays put (whole rows: the phase of row 0 stays).
             let py = f64::from((p.y - rect.top()).clamp(0.0, rect.height()));
             let before = py / f64::from(self.row_h());
-            self.yzoom = (self.yzoom * w.zoom_y).clamp(self.y_min(dur, rect.height()), Y_MAX_PX);
+            self.y_floor = self.y_min(dur, rect.height());
+            self.yzoom = (self.y_zoom() * w.zoom_y).clamp(self.y_floor, Y_MAX_PX);
             let after = py / f64::from(self.row_h());
             self.pan_rows((before - after).round(), dur);
             self.pan_acc = 0.0;
@@ -1533,6 +1549,10 @@ impl VmwPanel {
             ),
         );
         self.last_rect = rect;
+        // Never zoomed out past the whole record (a session, a longer TS or strobe step, a
+        // shorter raster): the clamp is applied when drawing / mapping ([`Self::y_zoom`]),
+        // the user's zoom stays.
+        self.y_floor = self.y_min(dur, rect.height());
         let resp = ui.interact(
             rect,
             egui::Id::unique(("vmw_canvas", self.salt)),
@@ -1576,8 +1596,8 @@ impl VmwPanel {
             });
             self.apply_wheel(w, p, rect, dur);
         }
-        // Never zoomed out past the whole record (a session, a longer TS or strobe step).
-        self.yzoom = self.yzoom.max(self.y_min(dur, rect.height()));
+        // The floor again: TS / strobe step may have changed in this frame's widgets.
+        self.y_floor = self.y_min(dur, rect.height());
         // Right scroll bar: shift relative to zero = both colour levels move (V-6).
         self.level_bar(
             ui,
@@ -3664,6 +3684,9 @@ mod v17_v18_tests;
 
 #[cfg(test)]
 mod v17_v18_tester_tests;
+
+#[cfg(test)]
+mod v17_yzoom_tests;
 
 #[cfg(test)]
 mod s9t_tester_tests;

@@ -1370,6 +1370,12 @@ pub fn run_isd_output(
         Some(sr / sa_analysis::isd::OUTPUT_SPS),
         sa_core::ParamSource::Derived,
     );
+    // The n-Ary (PSK / QAM order) the corrector worked with, as the other derived documents
+    // keep theirs (an n-Ary 1 "carrier only" keeps the parent's).
+    let order = p.kind.symbol_order(p.n_ary);
+    if order >= 2 {
+        params.n_ary = Some(order);
+    }
     let op = OpRecord::new(
         OpKind::IsdCorrect.name(),
         json!({
@@ -2266,5 +2272,75 @@ mod tests {
         };
         assert!(e.contains("past the end"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The ISD corrector's output document keeps the n-Ary (PSK / QAM order) of the analysis
+    /// the corrector ran with, as the other derived documents keep their parameters; Br and
+    /// the residual carrier are its own (`Derived`), the rest is the parent's. An n-Ary 1
+    /// ("carrier only") keeps the parent's n-Ary.
+    #[test]
+    fn isd_output_keeps_the_n_ary() {
+        use sa_analysis::isd::{IsdParams, IsdSession};
+        use sa_analysis::phaseplane::ConstellationKind;
+        let g = sa_gen::ShapedParams {
+            constellation: sa_gen::Constellation::Qpsk,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: 8000.0,
+            carrier: 1800.0,
+            baud: 1200.0,
+            len: 16_000,
+            amp: 0.3,
+            complex: false,
+            seed: 5,
+        };
+        let sig = Signal::new(
+            sa_gen::add_awgn(&sa_gen::shaped(&g), 25.0, 7),
+            8000.0,
+            "psk4",
+        );
+        let mut parent = SignalParams::default();
+        parent.set_baud_rate(Some(1200.0), sa_core::ParamSource::Adp);
+        parent.set_carrier(Some(1800.0), sa_core::ParamSource::Adp);
+        parent.n_ary = Some(2);
+        parent.rf_centre = Some(7.0e6);
+        for (kind, n, want) in [
+            (ConstellationKind::Psk, 4, Some(4)),
+            (ConstellationKind::Psk, 8, Some(8)),
+            (ConstellationKind::Qam16, 16, Some(16)),
+            (ConstellationKind::Psk, 1, Some(2)),
+        ] {
+            let ip = IsdParams {
+                carrier: 1800.0,
+                br: 1200.0,
+                kind,
+                n_ary: n,
+                rrc: Some(0.35),
+                ..IsdParams::default()
+            };
+            let mut ses =
+                IsdSession::new(&sig, &Selection::default(), &ip, &sa_dsp::no_progress).unwrap();
+            ses.step();
+            let ses = Box::new(ses);
+            let h = sa_jobs::spawn("isd out", move |ctx| {
+                run_isd_output(DocId(1), "psk4".into(), None, parent, false, ses, ctx)
+            });
+            let Some(sa_jobs::JobOutcome::Done(Ok(JobResult::Loaded(l)))) = h.join() else {
+                panic!("{kind:?} {n}: no ISD output document");
+            };
+            assert_eq!(l.params.n_ary, want, "{kind:?} n-Ary {n}");
+            assert_eq!(l.parent, Some(DocId(1)));
+            assert_eq!(
+                l.params.rf_centre,
+                Some(7.0e6),
+                "the parent's other parameters"
+            );
+            let br = l.params.baud_rate.unwrap();
+            assert_eq!(br.source, sa_core::ParamSource::Derived);
+            assert_eq!(
+                l.params.carrier.unwrap().source,
+                sa_core::ParamSource::Derived
+            );
+            assert!((br.value - 1200.0).abs() < 1.0, "Br {}", br.value);
+        }
     }
 }
