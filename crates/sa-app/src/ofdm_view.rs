@@ -5108,6 +5108,9 @@ mod o40_tests;
 /// Auto (blind), blind Sync to pilot, the Equalised constellation (O-42).
 #[cfg(test)]
 mod o42_tests;
+/// Tester's O-42 workflow: Auto (blind), Equalised, First / Last stepping, session.
+#[cfg(test)]
+mod o42t_tester_tests;
 /// Level (Y) zoom of the Channels spectrum (O-30, U-10).
 #[cfg(test)]
 mod yzoom_tests;
