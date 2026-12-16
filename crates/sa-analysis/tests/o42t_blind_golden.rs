@@ -913,9 +913,10 @@ fn qam16_25db_ls_drift_slip() {
     );
 }
 
-/// The documented practical limit of the residual offset (blind.rs module docs, REQUIREMENTS
-/// O-42, the refusal texts): about ±Br/(12·M) for 16-QAM, ±Br/(20·M) for 64-QAM (test2:
-/// 1.389 Hz and 0.833 Hz). Measured edge over 12 seeds × both signs (35 dB, no drift):
+/// The practical limit of the residual offset, measured in units of the first estimate
+/// ±Br/(12·M) for 16-QAM and ±Br/(20·M) for 64-QAM (test2: 1.389 Hz and 0.833 Hz); the docs
+/// now state about 0.65 of these, ±Br/(18·M) and ±Br/(28·M). Measured edge over 12 seeds ×
+/// both signs (35 dB, no drift):
 ///
 /// | fraction of the limit | 0.6 | 0.65 | 0.7 | 0.75 | 0.8 | 0.9 |
 /// |---|---|---|---|---|---|---|
