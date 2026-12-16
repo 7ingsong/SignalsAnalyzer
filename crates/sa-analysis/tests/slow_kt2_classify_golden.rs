@@ -320,9 +320,10 @@ fn auto_result(s: &Signal) -> Result<ClassifyResult, OpError> {
     sel_classify(s, Selection::default())
 }
 
-/// NaN / ±inf samples sprinkled into the review signals: the non-finite samples are counted
-/// and warned about, GMSK BT 0.25 stays a confident MSK, rect OQPSK / rect BPSK / FSK-2 h ¼
-/// stay without a confident wrong answer. A record that is NaN except for a few samples is
+/// NaN / ±inf samples sprinkled into two review signals: the non-finite samples are counted
+/// and warned about, GMSK BT 0.25 stays a confident MSK, FSK-2 h ¼ stays without a confident
+/// wrong answer (rect OQPSK / BPSK dropped: the NaN path does not depend on the signal; NaN
+/// is also in `slow_k_classify_golden.rs` and `slow_kt_classify_cli.rs`). A record that is NaN except for a few samples is
 /// either an error or a low-confidence answer, never a panic.
 #[test]
 fn nan_samples_on_the_review_signals() {
@@ -330,14 +331,6 @@ fn nan_samples_on_the_review_signals() {
         (
             "gmsk --bt 0.25 --sr 22050 --dur 6 --freq 4000 --baud 2400 --snr 15 --seed 9",
             Some(SignalClass::Msk),
-        ),
-        (
-            "qpsk --oqpsk --pulse rect --sr 48000 --dur 4 --freq 9000 --baud 2400 --snr 20 --seed 1",
-            None,
-        ),
-        (
-            "bpsk --pulse rect --sr 11025 --dur 4 --freq 1800 --baud 300 --snr 10 --seed 1",
-            None,
         ),
         (
             "fsk --levels 2 --sr 8000 --dur 10 --freq 1800 --baud 600 --shift 150 --snr 9 --seed 4",
@@ -390,7 +383,9 @@ fn nan_samples_on_the_review_signals() {
 
 /// I/Q at 0 Hz (complex baseband, the signal centred on DC): GMSK BT 0.25 is a confirmed
 /// MSK/GMSK with the carrier within 2 Hz of 0 and Br within 0.01 %; FSK-2 h 0.7 a confirmed
-/// FSK-2; rect OQPSK and rect BPSK are not confidently MSK / FSK.
+/// FSK-2; rect OQPSK and rect BPSK are not confidently MSK / FSK. K-2: a QPSK and a C4FM
+/// centred at 0 Hz get a band around 0 Hz (both halves; formerly
+/// `kt_classify_golden.rs::iq_signal_at_dc_gets_both_halves_of_its_band`).
 #[test]
 fn iq_at_zero_hz() {
     let r =
@@ -422,6 +417,31 @@ fn iq_at_zero_hz() {
         println!("{spec}: {}", summary(&r));
         no_confident(&r, &[Fsk2, Mfsk, Msk, Qam, Ofdm, Multitone, Cw], spec);
     }
+
+    // K-2: both halves of the band around 0 Hz.
+    let r =
+        cls("psk --order 4 --sr 48000 --dur 5 --freq 0 --baud 4800 --pulse rrc --snr 20 --complex");
+    let (lo, hi) = r.selection.band;
+    assert!(
+        lo < -2000.0 && hi > 2000.0,
+        "QPSK at DC: band {lo:.0}–{hi:.0}"
+    );
+    expect_class(&r, SignalClass::Psk, "I/Q QPSK at DC");
+    let mut bad = Vec::new();
+    for seed in [1, 2] {
+        let spec = format!("c4fm --sr 48000 --dur 5 --freq 0 --snr 25 --complex --seed {seed}");
+        let r = cls(&spec);
+        let (lo, hi) = r.selection.band;
+        // C4FM's outer tones are at ±1800 Hz.
+        if !(lo < -1800.0 && hi > 1800.0) {
+            bad.push(format!("{spec}: band {lo:.0}–{hi:.0}: {}", summary(&r)));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "the automatic band misses half the signal:\n{}",
+        bad.join("\n")
+    );
 }
 
 /// A V range past the end of the record: entirely past the end is an error (as `sa classify

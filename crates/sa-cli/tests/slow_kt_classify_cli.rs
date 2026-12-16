@@ -412,13 +412,11 @@ fn sub_second_max_segment_cuts_t() {
 #[test]
 fn noise_only_is_an_answer() {
     let d = Dir::new("noise");
-    for (i, spec) in [
-        "noise --sr 8000 --dur 6 --seed 1",
-        "noise --sr 44100 --dur 4 --seed 2",
-        "noise --sr 48000 --dur 4 --seed 3 --complex",
-    ]
-    .iter()
-    .enumerate()
+    // One file: I/Q noise at 48 kHz (real noise at 8000 / 48000 Hz is classified in
+    // `slow_k_classify_golden.rs` and `k_smoke.rs`).
+    for (i, spec) in ["noise --sr 48000 --dur 4 --seed 3 --complex"]
+        .iter()
+        .enumerate()
     {
         let f = d.file(&format!("n{i}.wav"));
         gen_wav(spec, &f);

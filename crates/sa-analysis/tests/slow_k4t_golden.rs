@@ -1,6 +1,5 @@
 //! Tester, K-4 "never confidently wrong" goldens on synthetic signals with known parameters:
-//! standard HF modem setups, integer-h MFSK-3/4, biased-data FSK-2, FSK-2 through an echo /
-//! tilt, rect OQPSK, ITA-2 keyings with 1 / 1.5 stop bits (ADP at a harmonic of the keying,
+//! FSK-2 with 85 % mark and mark-idle bursts, ITA-2 keyings with 1 / 1.5 stop bits (ADP at a harmonic of the keying,
 //! K-5 `AofSummary::run_p25_s`), MSK with framed keying and with long runs, noise inside an
 //! SSB-like passband, the flat top of a wide RRC signal, PSK with a frame comb and with a
 //! residual carrier plus a spur.
@@ -8,8 +7,9 @@
 //! Each case asserts that no answer above GUESS_CAP is a wrong class and that the parameters
 //! Apply to document writes (Br, carrier, n-Ary, shift) are absent or right under a confident
 //! top answer (`k4t_common::check`). Known, tracked issues are `#[ignore]`d with their reason;
-//! tests whose doc says "Found by the tester" fail on a new bug. The full setup matrices are
-//! in `slow_k4t_sweeps.rs`.
+//! tests whose doc says "Found by the tester" fail on a new bug. The HF modem PSK, integer-h
+//! MFSK, biased FSK-2, FSK-2 through echo / tilt and rect OQPSK matrices are in
+//! `slow_k4t_sweeps.rs` (their "quick" subsets were removed from here).
 
 mod k4t_common;
 mod k_common;
@@ -18,93 +18,6 @@ use k_common::*;
 use k4t_common::*;
 use sa_analysis::classify::{GUESS_CAP, SignalClass};
 use sa_core::Samples;
-
-/// A representative subset of the HF modem matrix (`slow_k4t_sweeps.rs` has all of it): RRC
-/// and rect PSK-2/4/8 at fc 1800 / 1500 Hz, Br 1200 / 2400, sr 8000 … 12000 Hz, 20 dB.
-#[test]
-fn hf_modem_psk_quick() {
-    let mut cases = Vec::new();
-    for (n, sr, fc, br, rrc, seed) in [
-        (2u32, 8000.0, 1800.0, 1200.0, true, 1u64),
-        (4, 9600.0, 1800.0, 2400.0, true, 2),
-        (8, 12000.0, 1800.0, 2400.0, true, 3),
-        (4, 11025.0, 1500.0, 1200.0, true, 4),
-        (4, 9600.0, 1800.0, 1200.0, false, 5),
-        (8, 12000.0, 1500.0, 1200.0, false, 6),
-    ] {
-        let a = psk_args(n, sr, fc, br, rrc, 20.0, seed);
-        cases.push((a.join(" "), Truth::psk(n, br, fc), make_args(&a)));
-    }
-    let fails = sweep(cases);
-    assert!(
-        fails.is_empty(),
-        "{} failures:\n{}",
-        fails.len(),
-        fails.join("\n")
-    );
-}
-
-/// MFSK-3 / MFSK-4 with an integer index: the outer tones are plain-spectrum lines and the
-/// inner tones comparable to them — never collapsed to FSK-2; tone spacing and count right.
-#[test]
-fn integer_h_mfsk_quick() {
-    let mut cases = Vec::new();
-    for (m, br, h, seed) in [
-        (3u32, 100.0, 1.0, 11u64),
-        (3, 50.0, 2.0, 12),
-        (4, 100.0, 2.0, 13),
-        (4, 300.0, 1.0, 14),
-    ] {
-        let shift = h * br;
-        let a: Vec<String> = format!(
-            "fsk --levels {m} --baud {br} --shift {shift} --sr 8000 --freq 1500 --dur 6 \
-             --snr 15 --seed {seed}"
-        )
-        .split_whitespace()
-        .map(String::from)
-        .collect();
-        cases.push((a.join(" "), Truth::fsk(m, br, shift), make_args(&a)));
-    }
-    let out = cases
-        .iter()
-        .map(|(n, t, s)| (n.clone(), t.clone(), auto(s)))
-        .collect::<Vec<_>>();
-    let mut fails = Vec::new();
-    for (name, t, r) in &out {
-        println!("{name}: {}", summary(r));
-        let mut v = violations(t, r);
-        // The goldens are clean enough for a confident answer with all tones.
-        if r.confidence <= GUESS_CAP || r.params.tone_count != Some(t.n_ary[0] as usize) {
-            v.push(format!("not a confident MFSK-{}", t.n_ary[0]));
-        }
-        if !v.is_empty() {
-            fails.push(format!("{name}: {v:?}: {}", summary(r)));
-        }
-    }
-    assert!(fails.is_empty(), "{}", fails.join("\n"));
-}
-
-/// FSK-2 with 60 / 75 % mark: never confidently wrong, Br and shift right.
-#[test]
-fn biased_fsk2_quick() {
-    let mut cases = Vec::new();
-    for (p, br, shift, seed) in [(0.6, 100.0, 200.0, 21u64), (0.75, 300.0, 600.0, 22)] {
-        let bits = biased_bits((6.0 * br) as usize, p, seed);
-        let v = two_tone(8000.0, 1500.0, shift, br, &bits, 0.5);
-        cases.push((
-            format!("FSK-2 {br} Bd shift {shift} P(mark) {p}"),
-            Truth::fsk(2, br, shift),
-            noisy(&real(v, 8000.0), 20.0, seed),
-        ));
-    }
-    let fails = sweep(cases);
-    assert!(
-        fails.is_empty(),
-        "{} failures:\n{}",
-        fails.len(),
-        fails.join("\n")
-    );
-}
 
 /// iid data with 85 % mark at 300 Bd, shift 600 Hz: AOF sees the rare space tone and the
 /// transitions as a 100 Hz grid (six tones 1198…1800 Hz, the space tone holding under a quarter
@@ -117,67 +30,6 @@ fn fsk2_with_85_percent_mark_is_not_mfsk() {
     let r = auto(&noisy(&real(v, 8000.0), 20.0, 6));
     println!("{}", summary(&r));
     assert_k4(&Truth::fsk(2, 300.0, 600.0), &r, "FSK-2 300 Bd 85 % mark");
-}
-
-/// FSK-2 through an echo / a tilt: the smeared transitions are no MFSK tones.
-#[test]
-fn fsk2_through_echo_or_tilt_quick() {
-    let mut cases = Vec::new();
-    for (br, shift, cname, taps, seed) in [
-        (50.0, 170.0, "echo", vec![(96usize, 0.5)], 31u64),
-        (100.0, 850.0, "tilt", vec![(1, 0.6)], 32),
-        (300.0, 600.0, "tilt+echo", vec![(1, -0.5), (21, 0.35)], 33),
-    ] {
-        let a = format!(
-            "fsk --levels 2 --baud {br} --shift {shift} --sr 8000 --freq 1700 --dur 6 --seed {seed}"
-        );
-        let v: Vec<&str> = a.split_whitespace().collect();
-        let x = fir(&samples(&make(&v)), &taps);
-        cases.push((
-            format!("{a} {cname}"),
-            Truth::fsk(2, br, shift),
-            noisy(&real(x, 8000.0), 20.0, seed),
-        ));
-    }
-    let fails = sweep(cases);
-    assert!(
-        fails.is_empty(),
-        "{} failures:\n{}",
-        fails.len(),
-        fails.join("\n")
-    );
-}
-
-/// Rect OQPSK (a carrier dwell between the offset steps): never a confident MFSK-3.
-#[test]
-fn rect_oqpsk_quick() {
-    let mut cases = Vec::new();
-    for (sr, br, seed) in [(8000.0, 600.0, 41u64), (9600.0, 1200.0, 42)] {
-        let a = format!(
-            "qpsk --oqpsk --pulse rect --baud {br} --sr {sr} --freq 1800 --dur 4 --snr 25 --seed {seed}"
-        );
-        let v: Vec<&str> = a.split_whitespace().collect();
-        let t = Truth {
-            ok: vec![
-                (SignalClass::Msk, None),
-                (SignalClass::Psk, Some("QPSK")),
-                (SignalClass::Psk, Some("MSK/OQPSK-like")),
-            ],
-            br: vec![br, 2.0 * br],
-            carrier: Some(1800.0),
-            n_ary: vec![2, 4],
-            shift: vec![br / 2.0, br],
-            baud: br,
-        };
-        cases.push((a.clone(), t, make(&v)));
-    }
-    let fails = sweep(cases);
-    assert!(
-        fails.is_empty(),
-        "{} failures:\n{}",
-        fails.len(),
-        fails.join("\n")
-    );
 }
 
 /// Tracked: rect QPSK / PSK-8 at 4–5 samples per symbol read as a confident MSK/GMSK.

@@ -1,4 +1,4 @@
-//! Tester, K-4 property sweep (slow, release: `scripts/test.sh slow`): 400 random PSK / QAM /
+//! Tester, K-4 property sweep (slow, release: `scripts/test.sh slow`): 400 (+ 16) random PSK / QAM /
 //! OQPSK / π/4-DQPSK / MSK / GMSK / FSK-2 / MFSK-4 / MFSK-8 signals at 8–48 kHz through random
 //! channels (clean, an echo about a symbol long, a tilt, a notch with gain 0.5–0.8, tilt plus
 //! echo) at 0–30 dB SNR. K-4: no answer above GUESS_CAP has a wrong class (for PSK also the
@@ -68,6 +68,15 @@ const KNOWN: [(&str, &str); 5] = [
 
 #[test]
 fn k4_never_confidently_wrong_400() {
+    // The former short sweep (16 more random cases, another seed; it was the fast suite's
+    // `k5t_k4_property.rs`): no violation at all.
+    let short = sweep(0x5eed_0005, 16, false);
+    let short_fails = report(&short);
+    assert!(
+        short_fails.is_empty(),
+        "K-4 violations in the 16-case sweep:\n{}",
+        short_fails.join("\n")
+    );
     let out = sweep(0x4b34_0400, 400, false);
     let fails = report(&out);
     let unknown: Vec<&String> = fails
