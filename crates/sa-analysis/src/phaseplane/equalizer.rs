@@ -802,6 +802,10 @@ pub(crate) struct FadeGuard {
     /// reference, and their raw power (EMA over [`EQ_FADE_LEVEL`] strobes): the lasting drop.
     low: usize,
     low_level: f64,
+    /// The reference follows a level of noise or a lasting drop (a fade of noise after
+    /// [`EQ_FADE_MAX`], a lasting drop): until the next rise the strobes are most likely a
+    /// gap's ([`FadeGuard::dropped`]).
+    quiet: bool,
 }
 
 impl FadeGuard {
@@ -813,6 +817,14 @@ impl FadeGuard {
     /// The last strobe was an impulse.
     pub fn spike(&self) -> bool {
         self.spike
+    }
+
+    /// In a fade, counting a lasting drop, or at a level of noise or a lasting drop taken as
+    /// the reference (until the next rise): the strobes are most likely of a gap or a fade,
+    /// whose carrier lines are not the signal's (P-12: the AFC's re-check takes no new
+    /// carrier from them on its strength alone).
+    pub fn dropped(&self) -> bool {
+        self.fading || self.low > 0 || self.quiet
     }
 
     /// After a re-anchor on a new level: `(its raw strobe power, its ratio to the old
@@ -833,6 +845,7 @@ impl FadeGuard {
         self.fading = false;
         self.zs.clear();
         self.low = 0;
+        self.quiet = false;
     }
 
     /// Add the raw power of an active strobe; returns `true` when the guard's state changed in
@@ -898,6 +911,7 @@ impl FadeGuard {
                     self.zs.clear();
                     self.ring.clear();
                     self.low = 0;
+                    self.quiet = true;
                     return false;
                 }
             } else if !self.fading {
@@ -922,6 +936,7 @@ impl FadeGuard {
             } else if self.held >= EQ_FADE_MAX {
                 // A new level: follow it (most likely noise: the caller keeps the taps).
                 self.anchor(self.level);
+                self.quiet = true;
                 if let Some(r) = &mut self.rescale {
                     r.2 = true;
                 }
@@ -1247,20 +1262,24 @@ mod tests {
             g.update(draw(1.0));
         }
         assert_eq!(g.take_rescale(), None);
+        assert!(!g.dropped());
         // −14 dB for a little less than EQ_FADE_MAX strobes, then back up: nothing.
         for _ in 0..EQ_FADE_MAX - 200 {
             g.update(draw(0.04));
         }
         assert!(!g.fading());
+        assert!(g.dropped(), "counting a lasting drop");
         for _ in 0..200 {
             g.update(draw(1.0));
         }
         assert_eq!(g.take_rescale(), None, "a short drop is no new level");
+        assert!(!g.dropped());
         // −14 dB for longer: the reference follows quietly …
         for _ in 0..EQ_FADE_MAX + 200 {
             g.update(draw(0.04));
         }
         assert_eq!(g.take_rescale(), None, "no rescale on the drop itself");
+        assert!(g.dropped(), "a lasting drop taken as the level is still a gap");
         // … and the burst after it is a rise of ≈ 14 dB (an equalizer restart, the AFC again).
         let mut n = 0;
         while !g.update(draw(1.0)) {
@@ -1270,6 +1289,7 @@ mod tests {
         let (_, ratio, noise) = g.take_rescale().expect("a rise");
         assert!(!noise);
         assert!(ratio >= EQ_RESTART_RISE, "{ratio}");
+        assert!(!g.dropped(), "the rise ends the gap");
     }
 
     /// A fade that still carries a usable signal (gain-normalized MER above the need) is
