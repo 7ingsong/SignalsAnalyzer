@@ -367,13 +367,25 @@ struct EqSaved {
     pin: Option<f64>,
 }
 
+/// MER (dB) at which decisions on `c` are reliable enough for decision-directed
+/// adaptation: the larger of `20·log10(3/d_min)` (an RMS error of a third of the minimum
+/// point distance, ≈ 4 % of wrong decisions with Gaussian errors, which DD-LMS tolerates)
+/// and the decision-directed MER of noise ([`super::noise_baseline`]) +
+/// [`EQ_NOISE_MARGIN_DB`]: BPSK 3.6, QPSK 6.9, PSK-8 11.9, QAM-16 13.5, QAM-32 16.5,
+/// QAM-64 19.75 dB. The CMA → LMS switch of the [`Equalizer`] ([`Equalizer::switch_db`])
+/// and the blind → decision-directed switch of the ISD corrector
+/// ([`crate::isd::IsdSession`]) share it.
+pub fn dd_switch_db(c: &Constellation) -> f64 {
+    let d = f64::from(c.min_distance()) / 3.0;
+    let (_, base_mer) = super::noise_baseline(c);
+    (10.0 * (1.0 / (d * d).max(1e-12)).log10()).max(base_mer + EQ_NOISE_MARGIN_DB)
+}
+
 impl Equalizer {
     /// New equalizer with `taps` taps (made odd and clamped) and step `mu` for decisions on
     /// `c`, starting at the centre spike in CMA.
     pub fn new(taps: u32, mu: f64, c: &Constellation) -> Equalizer {
         let n = EqParams::odd_taps(taps) as usize;
-        let d = f64::from(c.min_distance()) / 3.0;
-        let (_, base_mer) = super::noise_baseline(c);
         let mut e = Equalizer {
             w: vec![C64::new(0.0, 0.0); n],
             line: VecDeque::with_capacity(n + 1),
@@ -388,8 +400,7 @@ impl Equalizer {
             err: 0.0,
             refp: 0.0,
             mer_init: false,
-            switch_db: (10.0 * (1.0 / (d * d).max(1e-12)).log10())
-                .max(base_mer + EQ_NOISE_MARGIN_DB),
+            switch_db: dd_switch_db(c),
             resets: 0,
             pin: None,
             warm: 0,

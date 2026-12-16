@@ -189,9 +189,16 @@ const PAIR_AOF_GOOD_MIN: f64 = 0.8;
 /// are passes between two tones ([`effective_aof`] (3)); an MFSK's inner symbols hold about as
 /// many blocks as its outer ones.
 const TRANSITION_TONE_SHARE: f64 = 0.25;
+/// The classifier's AOF block with ADP's Br (confidence ≥ 0.5), in symbols:
+/// `fsk::aof::default_params` makes it ⅓ of a symbol.
+const AOF_BLOCK_SYMBOLS: f64 = 1.0 / crate::fsk::aof::DEFAULT_BLOCKS_PER_SYMBOL;
+/// The classifier's AOF step in symbols: a quarter of [`AOF_BLOCK_SYMBOLS`] (1/12).
+const AOF_STEP_SYMBOLS: f64 = AOF_BLOCK_SYMBOLS / crate::fsk::aof::DEFAULT_STEPS_PER_BLOCK as f64;
 /// K-4: a tone whose long runs (90th percentile) last under this share of a symbol is a
 /// transition, not a symbol ([`effective_aof`]); a symbol's run reads about 1.1–1.2 symbols.
-const TRANSITION_RUN_SYMBOLS: f64 = 0.5;
+/// A block and two steps, ½ (compared with `<`: at most two AOF points, see
+/// [`TRANSITION_RUN_CONFIRM_SYMBOLS`]).
+const TRANSITION_RUN_SYMBOLS: f64 = AOF_BLOCK_SYMBOLS + 2.0 * AOF_STEP_SYMBOLS;
 /// K-4: a two-tone reading that rests on dropped tones ([`effective_aof`]) may still be
 /// confirmed when every dropped tone's long runs (90th percentile) last at most this share of a
 /// symbol and it holds less than [`TRANSITION_SHARE_CONFIRM`] of all AOF blocks: plain
@@ -201,8 +208,9 @@ const TRANSITION_RUN_SYMBOLS: f64 = 0.5;
 ///
 /// Coupled to the classifier's AOF block: with ADP's Br (confidence ≥ 0.5) the block is a
 /// third of a symbol and the step a quarter of the block (`fsk::aof::default_params`), and a
-/// run of `n` points lasts `block + (n − 1)·step` — ⅓, 5/12, ½… of a symbol. 0.35 therefore
-/// means "a single AOF point" (a tone seen in one block only), and [`TRANSITION_RUN_SYMBOLS`]
+/// run of `n` points lasts `block + (n − 1)·step` — ⅓, 5/12, ½… of a symbol. One block and a
+/// fifth of a step, 0.35, therefore means "a single AOF point" (a tone seen in one block only;
+/// the fifth of a step is the margin for the block's rounding), and [`TRANSITION_RUN_SYMBOLS`]
 /// (½, compared with `<`) "at most two points". The block is rounded to whole samples, so a
 /// one-point run reads up to ⅓ + 0.5/sps of a symbol (sps: samples per symbol): just above
 /// 0.35 where the block was rounded up near 25–30 samples per symbol, and the reading then
@@ -210,7 +218,7 @@ const TRANSITION_RUN_SYMBOLS: f64 = 0.5;
 /// than ⅓ of a symbol (8000 Hz at 600 Bd: 0.6), no run is that short, and nothing is
 /// confirmed this way. Both errors refuse rather than guess. A change of the block or step in
 /// `default_params` must revisit both bounds.
-const TRANSITION_RUN_CONFIRM_SYMBOLS: f64 = 0.35;
+const TRANSITION_RUN_CONFIRM_SYMBOLS: f64 = AOF_BLOCK_SYMBOLS + 0.2 * AOF_STEP_SYMBOLS;
 /// K-4: share of all AOF blocks under which a dropped tone counts as a plain transition for
 /// [`TRANSITION_RUN_CONFIRM_SYMBOLS`].
 const TRANSITION_SHARE_CONFIRM: f64 = 0.1;
