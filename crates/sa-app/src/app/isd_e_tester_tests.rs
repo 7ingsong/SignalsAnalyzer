@@ -516,16 +516,30 @@ fn corrected_job_cancelled_then_start() {
     // Reset while the corrected demodulation runs: cancelled; Start then on the record.
     r.pp_mut().press_break(&mut Vec::new());
     r.frames(1);
-    r.pp_mut().params.pll = sa_analysis::phaseplane::PllSpeed::Fast;
+    // A PLL setting other than the current one, so that Start must demodulate again. The
+    // window opens with Fast, so setting Fast changed nothing: the new job then only came
+    // when Break took tracked Carrier / BR other than the entered ones over, i.e. when the
+    // playback had moved past symbol 0. When the "Start after Stop" result arrived in the
+    // test's own `poll_jobs` (not in a frame's), the playback was still at 0, the result
+    // stayed current and Start only replayed it: no job, "no demodulation job" (flaky).
+    let pll = match r.pp().params.pll {
+        sa_analysis::phaseplane::PllSpeed::Fast => sa_analysis::phaseplane::PllSpeed::Medium,
+        _ => sa_analysis::phaseplane::PllSpeed::Fast,
+    };
+    r.pp_mut().params.pll = pll;
+    assert!(
+        !r.pp().result_is_current(),
+        "the PLL change makes the result stale"
+    );
     r.pp_mut().press_start();
-    let t0 = Instant::now();
-    while !r.pp().computing {
-        r.frames(1);
-        assert!(
-            t0.elapsed() < Duration::from_secs(60),
-            "no demodulation job"
-        );
-    }
+    assert!(
+        r.pp().dirty,
+        "Start after a setting change demodulates again"
+    );
+    // The frame starts the job (`computing` is set in the window's `ui`, and only a later
+    // frame's `poll_jobs` can clear it), so one frame is enough.
+    r.frames(1);
+    assert!(r.pp().computing, "no demodulation job");
     assert_eq!(r.pp().demod_isd, r.pp().corr_on());
     let mut acts = Vec::new();
     let p = r.pp().isd_session_params().0;
