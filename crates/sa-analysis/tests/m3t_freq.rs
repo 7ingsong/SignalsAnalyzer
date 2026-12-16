@@ -16,7 +16,8 @@ fn crb_hz(sr: f64, n: usize, rho: f64) -> f64 {
 fn c3_accuracy_vs_crb_and_uncertainty_coverage() {
     let sr = 8000.0;
     let f0 = 1234.5678;
-    let seeds = if cfg!(debug_assertions) { 20 } else { 50 };
+    // All 50 also in debug builds (the fast suite): about 3 s.
+    let seeds = 50;
     let mut worst_cov = 1.0f64;
     let mut fails = Vec::new();
     for &n in &[4000usize, 40_000] {
