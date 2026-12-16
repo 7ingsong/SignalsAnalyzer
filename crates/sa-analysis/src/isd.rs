@@ -916,12 +916,15 @@ impl IsdSession {
         let was_warm = self.warmup > 0;
         self.warmup = self.warmup.saturating_sub(1);
         self.update_qam_omega();
-        let y = normalized(&self.outputs(&self.w));
-        let (_, mer) = self.track(&y);
-        // The blind stage has converged: this Step's MER is no new best by PROGRESS_DB over the
-        // previous Step's (or the MER before correction).
+        let mut y = normalized(&self.outputs(&self.w));
+        let (_, mut mer) = self.track(&y);
+        // The blind stage has converged: a Step of the blind criterion itself (not the last AM
+        // warm-up Step of QAM in X^N mode, which would compare the warm-up with itself) whose
+        // MER is no new best by PROGRESS_DB over the previous Step's (or the MER before
+        // correction). A Step that lowered the MER counts too (a flickering MER: Auto's stop
+        // rule would end the blind stage there as well); DD then starts from the best taps.
         let prev = self.history.last().map_or(self.mer_before, |h| h.mer_db);
-        let converged = mer < prev + PROGRESS_DB;
+        let converged = !was_warm && mer < prev + PROGRESS_DB;
         if self.p.improved
             && !self.dd
             && self.warmup == 0
@@ -929,6 +932,12 @@ impl IsdSession {
             && mer >= self.dd_switch_db()
             && (converged || mer >= self.reliable_db())
         {
+            if self.best.1 > mer && !self.best.0.is_empty() {
+                self.w = self.best.0.clone();
+                self.update_qam_omega();
+                y = normalized(&self.outputs(&self.w));
+                mer = self.track(&y).1;
+            }
             self.dd = true;
             self.mu = self.p.mu;
         }
@@ -2491,6 +2500,18 @@ mod tests {
     /// [`clean_qam`] with the signal's carrier `offset` Hz above the session's and rotated by
     /// `rot` rad.
     fn qam_session(kind: ConstellationKind, nd: u32, offset: f64, rot: f64) -> IsdSession {
+        qam_session_snr(kind, nd, offset, rot, 35.0)
+    }
+
+    /// [`qam_session`] at the full-band S/N `snr` dB (Es/N0 ≈ `snr` + 10 dB: complex, 10
+    /// samples per symbol).
+    fn qam_session_snr(
+        kind: ConstellationKind,
+        nd: u32,
+        offset: f64,
+        rot: f64,
+        snr: f64,
+    ) -> IsdSession {
         let gc = match kind {
             ConstellationKind::Qam32 => sa_gen::Constellation::Qam32,
             _ => sa_gen::Constellation::Qam16,
@@ -2506,7 +2527,7 @@ mod tests {
             complex: true,
             seed: 21,
         };
-        let Samples::Complex(x) = sa_gen::add_awgn(&sa_gen::shaped(&p), 35.0, 22) else {
+        let Samples::Complex(x) = sa_gen::add_awgn(&sa_gen::shaped(&p), snr, 22) else {
             unreachable!("complex signal")
         };
         let r = Complex32::from_polar(1.0, rot as f32);
@@ -2522,6 +2543,76 @@ mod tests {
             ..IsdParams::default()
         };
         IsdSession::new(&sig, &Selection::default(), &ip, &sa_dsp::no_progress).unwrap()
+    }
+
+    /// The last AM warm-up Step of QAM in X^N mode is no converged blind stage: below
+    /// `10·log10(order) + 6` dB the switch to DD waits for a Step of the X^N criterion itself.
+    #[test]
+    fn warm_up_end_does_not_switch_to_dd() {
+        let mut s = qam_session_snr(ConstellationKind::Qam16, 4, 0.0, 0.0, SNR_16DB);
+        assert_eq!(s.warmup, QAM_XN_WARMUP_STEPS);
+        for _ in 0..QAM_XN_WARMUP_STEPS {
+            let st = s.step_inner(&sa_dsp::no_progress).unwrap().step;
+            s.history.push(st);
+            assert!(
+                st.mer_db >= s.dd_switch_db() && st.mer_db < s.reliable_db(),
+                "{st:?}"
+            );
+            assert!(!s.dd, "{st:?}");
+        }
+        assert_eq!(s.warmup, 0);
+    }
+
+    /// Full-band S/N of [`qam_session_snr`] for a QAM-16 MER of ≈ 16 dB, between the DD
+    /// switch (13.5 dB) and `10·log10(16) + 6` = 18 dB.
+    const SNR_16DB: f64 = 6.0;
+
+    /// A Step that lowers the MER at or above the threshold ends the blind stage (as Auto's
+    /// stop rule would), and DD starts from the best taps, not from the worse current ones.
+    #[test]
+    fn dd_switch_on_a_down_step_starts_from_the_best_taps() {
+        let mut s = qam_session_snr(ConstellationKind::Qam16, 4, 0.0, 0.0, SNR_16DB);
+        s.set_mode(true, false, 4, false);
+        for _ in 0..3 {
+            s.step();
+        }
+        assert!(!s.dd);
+        let (best_w, best) = s.best.clone();
+        let thr = s.dd_switch_db();
+        assert!(
+            best >= thr + 1.0 && best < s.reliable_db(),
+            "best {best:.2}, threshold {thr:.2}"
+        );
+        // Worse taps, still above the threshold.
+        let wn = best_w.iter().map(|v| v.norm_sqr()).sum::<f64>().sqrt();
+        let (mut w, mut mer) = (best_w.clone(), best);
+        for k in 1..100 {
+            w = best_w
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    let d = C64::new((i * 7 % 5) as f64 - 2.0, (i * 3 % 4) as f64 - 1.5);
+                    v + d * (0.002 * k as f64 * wn)
+                })
+                .collect();
+            mer = s.track(&normalized(&s.outputs(&w))).1;
+            if mer < best - 0.4 {
+                break;
+            }
+        }
+        assert!(
+            mer >= thr && mer < best - 0.4,
+            "perturbed {mer:.2}, best {best:.2}"
+        );
+        s.w = w;
+        s.p.improved = true;
+        // No real blind progress within the Step: its MER stays the perturbed one.
+        s.mu = 1e-12;
+        s.mu_cap = 0.0;
+        let st = s.step_inner(&sa_dsp::no_progress).unwrap().step;
+        assert!(s.dd, "{st:?}");
+        assert_eq!(s.w, best_w);
+        assert!(st.mer_db >= best - 0.05, "{st:?}, best {best:.2}");
     }
 
     /// MER (dB) of `y` decided at the best fixed rotation (1° grid).

@@ -2318,6 +2318,6 @@ fn transition_run_bounds_follow_the_aof_block() {
     assert_eq!((p.block, p.step), (16, 4));
     assert!((AOF_BLOCK_SYMBOLS - p.block as f64 / 48.0).abs() < 1e-12);
     assert!((AOF_STEP_SYMBOLS - p.step as f64 / 48.0).abs() < 1e-12);
-    assert!((TRANSITION_RUN_CONFIRM_SYMBOLS - 0.35).abs() < 1e-12);
-    assert!((TRANSITION_RUN_SYMBOLS - 0.5).abs() < 1e-12);
+    assert_eq!(TRANSITION_RUN_CONFIRM_SYMBOLS, 0.35);
+    assert_eq!(TRANSITION_RUN_SYMBOLS, 0.5);
 }
