@@ -3643,10 +3643,57 @@ pub fn symbol_grid(z: &[Complex32], a: &ChannelAnalysis, k: usize) -> Option<Sym
         return None;
     }
     let r = (offset_of(c) - p.offset_hz).rem_euclid(a.shift);
-    let delta_hz = if r > OWN_GRID_WRAP * a.shift {
-        r - a.shift
+    let wrap_at = |r: f64| {
+        if r > OWN_GRID_WRAP * a.shift {
+            r - a.shift
+        } else {
+            r
+        }
+    };
+    let delta_hz = if (r / a.shift - OWN_GRID_WRAP).abs() < OWN_GRID_SECTION_MARGIN {
+        // Near the cut: the section's wrap, not the symbol's (whose estimate may fall on
+        // either side). The CP sums of the symbols around k at the same shift that agree with
+        // it (coherent at least `thr_n`, offset within 0.1 bin of symbol k and its agreeing
+        // neighbours), outwards up to OWN_GRID_SECTION symbols, ending at the first
+        // OWN_GRID_SECTION_GAP misses in a row: about the same set for every symbol of the
+        // section, its noise √N times smaller.
+        let mut sc = at.0;
+        let ref_off = offset_of(c);
+        let at_m = |j: usize| -> Acc {
+            let t0 = a.symbol_starts[j] - lg as f64 * step - half + m as f64 * step;
+            (0..lg).fold((C64::new(0.0, 0.0), 0.0, 0.0), |s, i| {
+                let t = t0 + i as f64 * step;
+                let x = super::interp(z, t);
+                let y = super::interp(z, t + lu_frac);
+                (s.0 + x * y.conj(), s.1 + x.norm_sqr(), s.2 + y.norm_sqr())
+            })
+        };
+        for dir in [-1i64, 1] {
+            let mut misses = 0;
+            for d in 1..=OWN_GRID_SECTION as i64 {
+                let j = k as i64 + dir * d;
+                if j < 0 || j >= a.nsym as i64 || misses >= OWN_GRID_SECTION_GAP {
+                    break;
+                }
+                let v = at_m(j as usize);
+                if coh(&v) >= thr_n && super::wrap(offset_of(v.0) - ref_off, a.shift).abs() <= tol_f
+                {
+                    misses = 0;
+                    sc += v.0;
+                } else {
+                    misses += 1;
+                }
+            }
+        }
+        let sec = wrap_at((offset_of(sc) - p.offset_hz).rem_euclid(a.shift));
+        // The symbol's own delta on the section's side of the cut.
+        if (r - a.shift - sec).abs() < (r - sec).abs() {
+            r - a.shift
+        } else {
+            r
+        }
     } else {
-        r
+        wrap_at(r)
     };
     Some(SymbolGrid {
         offset_hz: p.offset_hz + delta_hz,
@@ -3662,7 +3709,24 @@ pub fn symbol_grid(z: &[Complex32], a: &ChannelAnalysis, k: usize) -> Option<Sym
 /// (and the bin numbering, by one bin) from symbol to symbol of such a section. Off the
 /// middle (the estimate jitters by ≈ 0.01 bin; the record of GitHub #34 sits at −0.44 bin),
 /// one choice holds for the whole section.
+///
+/// Near the cut (within [`OWN_GRID_SECTION_MARGIN`] of it) the side is the section's: taken
+/// from the CP sum of up to [`OWN_GRID_SECTION`] agreeing symbols on each side of the symbol
+/// at its shift, so the noisy estimate of one symbol of a section sitting near the cut (e.g.
+/// −0.45 bin) does not wrap it to +0.55 and move its bars by one bin column. The rule depends
+/// only on the record and the symbol, not on the stepping history.
 pub const OWN_GRID_WRAP: f64 = 0.53;
+
+/// Distance from [`OWN_GRID_WRAP`] (fraction of the spacing) within which [`symbol_grid`] takes
+/// the wrap from the section; farther off it is the symbol's own (as before).
+pub const OWN_GRID_SECTION_MARGIN: f64 = 0.2;
+
+/// Most symbols on each side of a symbol that decide the section's wrap in [`symbol_grid`].
+pub const OWN_GRID_SECTION: usize = 32;
+
+/// Misses in a row (symbols not agreeing with the section) that end the section on one side
+/// in [`symbol_grid`]'s wrap decision.
+pub const OWN_GRID_SECTION_GAP: usize = 2;
 
 /// Share of the FFT band ([`ChannelAnalysis::channel_bins`]' extent over LU) from which a CP
 /// window of LG samples counts as LG independent samples in [`symbol_grid`].
@@ -4668,5 +4732,46 @@ mod tests {
         // One wrap for a section half a bin off: (−0.47, 0.53] of the spacing.
         let g = symbol_grid(&z, &a, 75).unwrap();
         assert!(g.delta_hz > -0.47 * a.shift && g.delta_hz <= 0.53 * a.shift);
+    }
+
+    /// #34 follow-up: an end section sitting near the wrap cut (−0.47 bin) at a few dB SNR.
+    /// Single symbols' estimates fall on both sides of the cut (the old per-symbol rule
+    /// wrapped some of them to the other side, moving their bars by one bin column); the wrap
+    /// is the section's, so every symbol of it gets the same side, the one of the section's
+    /// true delta, while its own delta keeps its estimate.
+    #[test]
+    fn noisy_section_near_the_cut_wraps_as_one() {
+        let shift = 9600.0 / 256.0;
+        for (bins, snr) in [(-0.455, 6.0), (-0.465, 10.0), (-0.475, 10.0), (-0.48, 6.0)] {
+            let (z, c) = two_grid_burst(9600.0, 17.25, 17.25 + bins * shift, 51, snr);
+            let a = analyze_channels(&z, 9600.0, true, &c, &sa_dsp::no_progress).unwrap();
+            let g: Vec<(usize, SymbolGrid)> = (62..a.nsym)
+                .filter_map(|k| symbol_grid(&z, &a, k).map(|g| (k, g)))
+                .collect();
+            assert!(g.len() >= 20, "{bins} {snr}: {}", g.len());
+            // The symbol's own side of the cut (the rule before): mixed in this section.
+            let old_neg = g
+                .iter()
+                .filter(|(_, g)| g.delta_hz.rem_euclid(shift) > OWN_GRID_WRAP * shift)
+                .count();
+            assert!(old_neg > 0 && old_neg < g.len(), "{bins} {snr}: {old_neg}");
+            // The section's side: one for all, the true delta's.
+            let want = if bins > -(1.0 - OWN_GRID_WRAP) {
+                bins
+            } else {
+                bins + 1.0
+            };
+            for (k, x) in &g {
+                let d = x.delta_hz / shift;
+                assert!(
+                    (d - want).abs() < 0.05,
+                    "{bins} {snr} {k}: {d:.3} vs {want}"
+                );
+                assert!(
+                    (x.offset_hz - a.params.offset_hz - x.delta_hz).abs() < 1e-9,
+                    "{x:?}"
+                );
+            }
+        }
     }
 }

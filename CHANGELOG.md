@@ -15,6 +15,9 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 ### Fixed
 - **Undo / Redo no longer bury the WF / VMW window** (GitHub issue #36). Undo or Redo of a marker step brought the document's sonogram window to the front, over the WF window the step was made in, so the next press in the WF / VMW window went to the sonogram (e.g. a new pair at the press instead of moving the pair again). The window in front stays in front when it belongs to the document (its WF window or a module window); otherwise, as before, the document's sonogram comes to the front.
 
+- **OFDM: a stale ADP result is no longer applied after a new Find CT** (O-10, O-11). An ADP result was matched to the current candidate by its (LU, LS) only, so a result computed before a new Find CT (or on another fragment) with the same LU / LS could still be applied, or shown, as current. Each ADP result now carries the analysis it was computed for (fragment, Find CT run, candidate); a new fragment or a new Find CT drops the shown result, and an older ADP job's result is ignored when it arrives.
+- **OFDM Channels: one wrap for an own-grid section near the cut** (O-30, GitHub #34 follow-up). A section shown on its own grid about half a bin off the channel grid (e.g. −0.455 bin, cut at −0.47) could, on a noisy record, see single symbols wrap to +0.53 bin, and their bars jump one bin column. Near the cut the side is now taken from the CP sum of the section's agreeing neighbouring symbols, the same for every symbol of the section whatever the stepping; elsewhere nothing changes. The labelled frequencies were already right.
+
 ## [0.11.0] - 2026-12-16
 
 ### Added
