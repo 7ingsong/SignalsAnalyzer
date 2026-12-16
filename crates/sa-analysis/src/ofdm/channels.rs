@@ -110,6 +110,12 @@ use serde::Serialize;
 use super::c64;
 use crate::OpError;
 
+mod blind;
+mod equalise;
+
+pub use blind::{BlindSync, blind_power};
+pub use equalise::{EQ_BLIND_HALF, EQ_HALF, EqReference, EqualisedChannel, EvmReport};
+
 /// An occupied bin is at most this far below the signal level (dB).
 pub const OCC_BELOW_LEVEL_DB: f32 = 18.0;
 /// Smallest gap (dB) between the means of the channel and empty-bin clusters of the in-band
