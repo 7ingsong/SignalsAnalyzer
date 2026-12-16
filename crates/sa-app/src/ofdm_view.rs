@@ -119,6 +119,10 @@ pub enum Auto {
 }
 
 type Job<T> = Option<JobHandle<Result<T, String>>>;
+/// Identity of the analysis an ADP result was computed for: prepared-signal generation (a
+/// new fragment), Find CT generation (a new search), and the candidate's (LU, LS). A result
+/// whose key is not the current one is stale.
+type AdpKey = (u64, u64, usize, usize);
 
 /// Key of the accumulated constellation points (O-39): channel generation, bin, Each, Start+,
 /// First, Equalised (O-42).
@@ -341,9 +345,15 @@ pub struct OfdmWin {
     ct_start: usize,
     /// Set the LU marker from the next triangle map (candidate without a known apex).
     marker_from_tri: bool,
-    /// Candidate `(LU, LS)` the running / last ADP was started for (a result for another
-    /// candidate is stale).
-    adp_for: Option<(usize, usize)>,
+    /// Generation of the Find CT result (bumped by every finished search): an ADP result of
+    /// an earlier search is stale even for a candidate with the same (LU, LS).
+    ct_gen: u64,
+    /// Key of the analysis the shown [`OfdmWin::adp`] result was computed for.
+    adp_key: Option<AdpKey>,
+    /// Channel parameters an ADP result put into [`OfdmWin::chp`] (`set_adp`, Use virtual
+    /// shift): while `chp` still holds them (edits, Sync / Auto change them), dropping that
+    /// result as stale resets `chp` too.
+    chp_from_adp: Option<ChannelParams>,
     /// LU / LG from the document's parameters, applied once the signal is prepared.
     prefill: Option<sa_core::OfdmInfo>,
     /// Triangle map scale, samples per pixel (`None` = auto).
@@ -385,7 +395,8 @@ pub struct OfdmWin {
     // ADP.
     adp_block: usize,
     adp_iterations: usize,
-    adp_job: Job<OfdmAdpResult>,
+    /// The running ADP; the result carries the key of the analysis it was started for.
+    adp_job: Job<(AdpKey, OfdmAdpResult)>,
     pub adp: Option<OfdmAdpResult>,
     /// Br of the parent document's analysis (follow-up windows after Resample / Shift).
     pub br_before: Option<f64>,
@@ -667,7 +678,9 @@ impl OfdmWin {
             tri_job: None,
             ct_start: 0,
             marker_from_tri: false,
-            adp_for: None,
+            ct_gen: 0,
+            adp_key: None,
+            chp_from_adp: None,
             prefill: None,
             tri_spp: None,
             tri_pan: 0.0,
@@ -848,6 +861,7 @@ impl OfdmWin {
         self.calc_use_k = st.calc_use_k;
         self.calc_n = st.calc_n.max(1);
         self.chp = st.chp;
+        self.chp_from_adp = None;
         self.cur_symbol = st.cur_symbol;
         self.sel_bin = st.sel_bin;
         self.relative = st.relative;
@@ -1053,10 +1067,10 @@ impl OfdmWin {
         p.start = self.tri_start;
         p.band = pr.band;
         p.assumed_k = self.assume_k;
-        self.adp_for = Some((c.lu, c.ls));
+        let key = self.adp_key_of(c);
         self.adp_job = Some(sa_jobs::spawn("OFDM ADP", move |ctx| {
             let prog = crate::loader::job_progress(ctx, 1.0);
-            job_value(ofdm::ofdm_adp(&pr.z, pr.sr, pr.real, &p, &prog))
+            job_value(ofdm::ofdm_adp(&pr.z, pr.sr, pr.real, &p, &prog).map(|r| (key, r)))
         }));
     }
 
@@ -1103,13 +1117,43 @@ impl OfdmWin {
         }
     }
 
-    /// The ADP result belongs to the current candidate (ADP ran on it; its LU may be the
-    /// refined one, which can differ from the candidate's).
+    /// Key of an ADP run on candidate `c` of the current prepared signal and Find CT result.
+    fn adp_key_of(&self, c: CtCandidate) -> AdpKey {
+        (self.prep_gen, self.ct_gen, c.lu, c.ls)
+    }
+
+    /// The ADP result belongs to the current candidate (ADP ran on it, on this fragment and
+    /// this Find CT result; its LU may be the refined one, which can differ from the
+    /// candidate's).
     fn adp_current(&self) -> Option<&OfdmAdpResult> {
         let c = self.cand?;
         self.adp
             .as_ref()
-            .filter(|_| self.adp_for == Some((c.lu, c.ls)))
+            .filter(|_| self.adp_key == Some(self.adp_key_of(c)))
+    }
+
+    /// Drop the ADP result of an earlier analysis (new fragment or new Find CT): it is not
+    /// shown or applied any more; a running ADP's result is ignored when it arrives.
+    fn drop_stale_adp(&mut self) {
+        if self
+            .adp_key
+            .is_some_and(|k| (k.0, k.1) != (self.prep_gen, self.ct_gen))
+        {
+            self.adp = None;
+            self.adp_key = None;
+            // Channel parameters still as that ADP set them (the phase origin is set by every
+            // channel run) are stale too: rebuilt from the candidate when needed. Edited ones
+            // are the user's and stay.
+            if let (Some(c), Some(a)) = (self.chp, self.chp_from_adp)
+                && (ChannelParams {
+                    phase_origin: a.phase_origin,
+                    ..c
+                }) == a
+            {
+                self.chp = None;
+            }
+            self.chp_from_adp = None;
+        }
     }
 
     /// Channel parameters of the current candidate: ADP timing/offset/fractional LU if ADP
@@ -1220,6 +1264,9 @@ impl OfdmWin {
         // The triangle map, its stepping and ADP start where the search did (the Survey
         // slider, O-8), not in a preamble before it.
         self.tri_start = self.ct_start;
+        // A new search: ADP results of the earlier one are stale (also for the same LU / LS).
+        self.ct_gen += 1;
+        self.drop_stale_adp();
         if let Some(c) = r.candidates.first() {
             // A manual channel range of another LU no longer applies (O-38).
             if self.ch_range.is_some_and(|g| g.lu != c.lu) {
@@ -1245,6 +1292,7 @@ impl OfdmWin {
         self.calc_n = r.channels.max(2);
         let p = ChannelParams::from_adp(&r, self.prep.as_ref().and_then(|pr| pr.band));
         self.chp = Some(p);
+        self.chp_from_adp = Some(p);
         if self.cand.is_some_and(|c| c.lu == r.lu) {
             // LU marker on the rising side of the exact triangle.
             let m = r.timing - self.tri_start as f64 - (r.lg as f64 / 4.0).round();
@@ -1370,6 +1418,7 @@ impl OfdmWin {
                 self.review_start = 0;
                 self.prep = Some(p);
                 self.prep_gen += 1;
+                self.drop_stale_adp();
                 self.tri_cache = None;
                 self.apply_prefill();
                 if self.auto >= Auto::FindCt {
@@ -1396,23 +1445,23 @@ impl OfdmWin {
             Taken::Pending => {}
         }
         match take(&mut self.adp_job) {
-            Taken::Done(Ok(r)) => {
-                // A result for a candidate that is no longer selected is stale (`adp_for` is
-                // the candidate the job ran on). ADP may refine the LU: a result with another
-                // LU than the candidate's is still its result (it used to be dropped, and the
-                // automatic chain then never ended).
-                if self
-                    .cand
-                    .is_some_and(|c| self.adp_for == Some((c.lu, c.ls)))
-                {
+            Taken::Done(Ok((key, r))) => {
+                // A result for a candidate that is no longer selected, or computed on another
+                // fragment / Find CT result, is stale (`key` is the analysis the job ran on).
+                // ADP may refine the LU: a result with another LU than the candidate's is
+                // still its result (it used to be dropped, and the automatic chain then never
+                // ended).
+                if self.cand.is_some_and(|c| key == self.adp_key_of(c)) {
+                    self.adp_key = Some(key);
                     self.set_adp(r);
                 } else {
-                    self.status = Some("ADP result of another candidate ignored".into());
+                    self.status = Some("Stale ADP result ignored".into());
                 }
             }
             Taken::Done(Err(e)) => {
                 self.error = Some(e);
                 self.adp = None;
+                self.adp_key = None;
                 self.auto = Auto::None;
             }
             Taken::Cancelled => self.auto = Auto::None,
@@ -2505,6 +2554,7 @@ impl OfdmWin {
             {
                 let p = ChannelParams::from_adp(&r, self.prep.as_ref().and_then(|pr| pr.band));
                 self.chp = Some(p);
+                self.chp_from_adp = Some(p);
                 self.tab = Tab::Channels;
                 self.start_channels();
             }
@@ -5516,6 +5566,68 @@ mod tests {
         w.start_adp();
         wait(&mut w);
         assert!(w.adp_current().is_some());
+    }
+
+    /// An ADP result computed before a new Find CT on another fragment is stale, although the
+    /// new search finds the same (LU, LS): it is neither applied nor shown.
+    #[test]
+    fn adp_of_an_earlier_find_ct_is_ignored() {
+        let p = sa_gen::OfdmParams::test2().with_duration(4.0);
+        let s = Signal::new(sa_gen::ofdm(&p), 6400.0, "t2");
+        let mut w = OfdmWin::new(1, DocId(1), "t2", s, Selection::default());
+        w.set_auto(Auto::FindCt);
+        wait(&mut w);
+        let c = w.cand.expect("candidate");
+        w.start_adp();
+        // Hold the job back until the new search is done (as a slow ADP would).
+        let held = w.adp_job.take().expect("ADP job");
+        while !held.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // New fragment (the second half), Find CT again.
+        let mut st = w.session_state();
+        st.sel.time = Some((12_800, 25_600));
+        w.restore_session(&st);
+        wait(&mut w);
+        w.start_find_ct();
+        wait(&mut w);
+        let c2 = w.cand.expect("candidate of the second search");
+        assert_eq!((c2.lu, c2.ls), (c.lu, c.ls), "same LU / LS");
+        let chp = w.chp;
+        // The old result arrives now.
+        w.adp_job = Some(held);
+        w.poll();
+        assert!(w.adp_job.is_none(), "delivered");
+        assert!(w.adp.is_none(), "stale ADP result applied");
+        assert!(w.adp_current().is_none());
+        assert_eq!(w.chp, chp, "channel parameters untouched");
+        assert_eq!(w.status.as_deref(), Some("Stale ADP result ignored"));
+        // ADP on the new search is applied (its channel parameters too).
+        w.start_adp();
+        wait(&mut w);
+        assert!(w.adp_current().is_some());
+        let from_adp = w.chp.expect("channel parameters from ADP");
+        // A channel run (sets the phase origin) keeps them ADP's.
+        w.start_channels();
+        wait(&mut w);
+        assert!(w.chp.is_some());
+        // A shown result is dropped by the next Find CT (same LU / LS), and the channel
+        // parameters it set with it: Channels rebuilds them from the new candidate.
+        w.start_find_ct();
+        wait(&mut w);
+        assert_eq!(w.cand.map(|c| (c.lu, c.ls)), Some((c.lu, c.ls)));
+        assert!(w.adp.is_none() && w.adp_current().is_none());
+        assert_eq!(w.chp, None, "stale ADP parameters kept: {from_adp:?}");
+        // Parameters edited after the ADP are the user's: kept when the ADP is dropped.
+        w.start_adp();
+        wait(&mut w);
+        let mut edited = w.chp.expect("channel parameters from ADP");
+        edited.offset_hz += 0.5;
+        w.chp = Some(edited);
+        w.start_find_ct();
+        wait(&mut w);
+        assert!(w.adp.is_none());
+        assert_eq!(w.chp, Some(edited));
     }
 
     /// Prefill from `SignalParams.ofdm`.
