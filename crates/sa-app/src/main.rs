@@ -156,7 +156,8 @@ struct Args {
     measure: Vec<String>,
     /// PhasePlane setting KEY=VALUE for --open phaseplane (fc, br, n, kind, display=points|
     /// transitions|trajectory|angles|eye, relative=1, pll=slow|medium|fast|hard,
-    /// carrier_range=HZ (0 = auto), rrc, clock=off, offset, eq=1 (the adaptive equalizer) with eq_taps=N (odd, 3…63) and eq_mu=X, mode=
+    /// carrier_range=HZ (0 = auto), rrc, clock=off, offset, eq=1 (the adaptive equalizer) with eq_taps=N (odd, 3…63), eq_mu=X and
+    /// eq_training=none|s4285, mode=
     /// spectrum, bits=1, isd=am|xn|both (Run to convergence), isd_steps=N (press Auto N times),
     /// isd_blocks, start_after_isd=1 (press Start after the ISD job), isd_degree, isd_before=1, then_n=N: re-demodulate with
     /// n-Ary N after the first result, life=0|1, nonstop=0|1, run=1: press Start, the Carrier /

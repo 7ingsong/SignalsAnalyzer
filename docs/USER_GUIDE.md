@@ -1147,6 +1147,36 @@ paused and restricted to a good part of the record:
   (centred on the click), as dragging the time bar would, and the frame follows the time bar
   and the Blocks setting.
 
+**Equalizer** (not in SA; under RRC filter). An adaptive symbol-spaced equalizer inside the
+demodulator: `Taps` (odd, 3…63; 11–21 suit most records) and `μ`. It starts blind (CMA) and
+goes decision-directed (LMS) once the decisions are reliable; under the progress bar the mode,
+the MER before → after it and a plot of the taps. **Training** trains it on a known probe
+instead of waiting for the blind start:
+
+* **None**: blind, as described.
+* **STANAG 4285**: the standard's 80-symbol sync and three 16-symbol probes per 256-symbol
+  frame are built in (8-PSK, n-Ary 8).
+* **From selection…**: put the V markers around one clean occurrence of a modem's probe (zoom
+  in the waveform or sonogram; 32…256 symbols, e.g. the 112-symbol BPSK probe of a QAM
+  modem) after a run that covered it, and choose From selection…: the decided symbols of the
+  shown result there become the probe (`Learned (N)`; the note under the row gives the count,
+  the MER of the selection, yellow when it is noisy, and how often it was found again in the
+  result). Symbols that do not repeat in those other occurrences (data caught in the
+  selection, even a whole frame) are dropped; a yellow `not repeated in the record` means
+  the selection was found nowhere else and trains only where it occurs. The window demodulates again with it.
+
+Wherever the probe is found the taps are trained on its known symbols, decision-directed
+between the probes; the rotation of the decisions (45° for 8-PSK, 90° for QAM) is taken from
+the correlation, so the probe is found at any lock state (if the carrier slips inside a
+probe, only the part at one rotation is trained on). The read-out adds `Probe: N hits,
+MER x dB` (the MER of the probe symbols before training on them, last pass); `Probe not found: blind`
+(and a warning in the output window) means the run is exactly the blind one. On a
+STANAG-4285-like signal through a three-path channel the equalizer settles within 4…8 blocks
+of 256 symbols instead of 16…27, and starts decision-directed after about 600 symbols instead
+of 2000–3000. Sessions keep the training, learned symbols included.
+`sa demod --eq --probe s4285|FILE`, `--learn-probe A:B`, `--save-probe FILE` (a probe file on
+another scale is brought to unit power with a warning).
+
 With the ISD corrector on (Corr-ON) the run demodulates the corrected signal (of the segment
 after Run segment). It lasts as long as that part, so the position, Mark segment and Run
 segment work as usual, and Quality computes the curve of the corrected signal (the strip's

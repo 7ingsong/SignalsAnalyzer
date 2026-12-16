@@ -159,6 +159,7 @@ pub mod bits;
 pub mod constellation;
 pub mod cyclic;
 pub mod equalizer;
+pub mod probe;
 
 use std::f64::consts::TAU;
 
@@ -172,6 +173,7 @@ use serde::{Deserialize, Serialize};
 pub use bits::BitFormat;
 pub use constellation::{Constellation, ConstellationKind, MAX_N_ARY};
 pub use equalizer::{EqMode, EqParams, EqReport, EqSnapshot, Equalizer};
+pub use probe::{EqTraining, ProbeHit, ProbeId, ProbeReport, ProbeSymbols};
 
 use crate::measure::selection_range;
 use crate::ops::OpError;
@@ -476,6 +478,10 @@ impl DemodParams {
         }
         if let Some(why) = self.eq_unavailable() {
             w.push(format!("Equalizer off: {why}"));
+        } else if self.eq.enabled
+            && let Some(why) = self.eq.training.unavailable(&self.constellation())
+        {
+            w.push(format!("Training off: {why}; the equalizer runs blind"));
         }
         w
     }
@@ -1555,6 +1561,8 @@ pub struct SymbolSync {
     /// Outputs still settling after an equalizer restart / restore (limited like those of
     /// held strobes, [`equalizer::EQ_OUT_CLAMP`]).
     eq_settle: usize,
+    /// Probe search and training of the equalizer (P-57…P-60), with a training probe.
+    eq_probe: Option<probe::ProbeTrainer>,
 }
 
 impl SymbolSync {
@@ -1566,6 +1574,10 @@ impl SymbolSync {
         let near_r2 = (c.min_distance() / 4.0).powi(2);
         let eq = (p.eq.enabled && p.eq_unavailable().is_none())
             .then(|| Equalizer::new(p.eq.taps, p.eq.mu, &c));
+        let eq_probe = eq
+            .as_ref()
+            .and_then(|_| p.eq.training.probe(&c))
+            .map(|pr| probe::ProbeTrainer::new(pr, &c, p.eq.mu));
         let (lock_base, base_mer) = noise_baseline(&c);
         let level = |c: &Constellation, base_mer: f64| {
             (20.0 * (3.0 / f64::from(c.min_distance())).log10()).max(base_mer + 3.0)
@@ -1650,6 +1662,7 @@ impl SymbolSync {
             eq_last_reset: None,
             eq_fade: equalizer::FadeGuard::default(),
             eq_settle: 0,
+            eq_probe,
         };
         s.reset_loops();
         s
@@ -1728,6 +1741,9 @@ impl SymbolSync {
         if let Some(e) = &mut self.eq {
             e.reset();
         }
+        if let Some(t) = &mut self.eq_probe {
+            t.clear();
+        }
         self.eq_fade = equalizer::FadeGuard::default();
         self.eq_settle = 0;
     }
@@ -1745,6 +1761,11 @@ impl SymbolSync {
         if let Some(e) = &mut self.eq {
             e.clear();
         }
+        // The probe figures are those of the last pass (the one shown).
+        if let Some(t) = &mut self.eq_probe {
+            t.clear();
+            t.new_pass();
+        }
         if self.p.non_stop && self.count > 0 && self.count <= self.p.max_symbols {
             // AutoReset: the tracked values step back to the entered ones (the value before
             // the reset at the same symbol, so the record shows a step, not a ramp).
@@ -1759,6 +1780,9 @@ impl SymbolSync {
     /// Statistics are accumulated from symbol `n` on.
     pub fn set_stats_from(&mut self, n: usize) {
         self.stats_from = n;
+        if let Some(t) = &mut self.eq_probe {
+            t.set_stats_from(n);
+        }
     }
 
     /// Gear shift (P-44): run the carrier, clock and AGC loops at [`PllSpeed::Fast`] for the
@@ -3090,6 +3114,10 @@ impl SymbolSync {
             };
             if old > 0.0 && old.is_finite() {
                 eq.scale_line(self.gain / old);
+                // The delay lines kept for the probe training follow the new gain too.
+                if let Some(t) = self.eq_probe.as_mut() {
+                    t.scale_lines(self.gain / old);
+                }
             }
             if noise {
                 // A long fade of noise taken as the level: keep the last burst's taps.
@@ -3182,6 +3210,17 @@ impl SymbolSync {
         {
             let was = eq.mode();
             if eq.adapt(y, rot, a) {
+                self.eq_last_reset = Some(stored);
+            } else if was == EqMode::Cma && eq.mode() == EqMode::Lms && self.eq_lms_from.is_none() {
+                self.eq_lms_from = Some(stored);
+            }
+        }
+        // Probe training (P-57…P-60): search this output, train on a probe found.
+        if let (Some(eq), Some(tr)) = (self.eq.as_mut(), self.eq_probe.as_mut()) {
+            let ok = adapt && c.real && !c.silent && eq.can_adapt();
+            let (was, resets) = (eq.mode(), eq.resets());
+            tr.push(eq, y * rot, rot, ok, n);
+            if eq.resets() > resets {
                 self.eq_last_reset = Some(stored);
             } else if was == EqMode::Cma && eq.mode() == EqMode::Lms && self.eq_lms_from.is_none() {
                 self.eq_lms_from = Some(stored);
@@ -3293,6 +3332,7 @@ impl SymbolSync {
             mer_before_db,
             mer_after_db,
             snapshots,
+            probe: self.eq_probe.as_ref().map(|t| t.report()),
         })
     }
 
@@ -3605,6 +3645,12 @@ pub fn demodulate_tracked(
     {
         r.warnings
             .push(format!("Equalizer off: {why} (OQPSK detected)"));
+    }
+    // P-60: a training probe that was never found: the equalizer ran blind.
+    if let Some(pr) = r.eq.as_ref().and_then(|e| e.probe.as_ref())
+        && !pr.found()
+    {
+        r.warnings.push(pr.summary());
     }
     Ok(r)
 }
@@ -4946,3 +4992,5 @@ mod tests {
 mod eq_tests;
 #[cfg(test)]
 mod pp27c_tester_tests;
+#[cfg(test)]
+mod probe_tests;

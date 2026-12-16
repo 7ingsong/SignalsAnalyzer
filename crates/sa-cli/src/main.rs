@@ -8,7 +8,7 @@ mod pp_quality_cmd;
 mod session_cmd;
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -58,7 +58,7 @@ enum Command {
     /// Demodulators: PhasePlane (P-10…P-24) PSK or QAM with carrier PLL, clock recovery and
     /// RRC; FSK-2 (D-1…D-4) and universal MFSK (D-10…D-14) on a discriminator output (phase
     /// detector) with auto phase sync. Writes the bit stream (E-3).
-    Demod(DemodArgs),
+    Demod(Box<DemodArgs>),
     /// The live upper graph of PhasePlane (P-36…P-39): AM (spectrum of the envelope, line at
     /// Br) or X^N (spectrum of x^N mixed down by --carrier, line at N·Fc) over one window of
     /// Blocks × 512 samples from --start. Prints the strongest line (or the line snapped near
@@ -297,6 +297,21 @@ struct DemodArgs {
     /// slowly, 11–21 taps suit most records.
     #[arg(long = "eq-mu", value_name = "X", requires = "eq", allow_negative_numbers = true, default_value_t = sa_analysis::phaseplane::equalizer::EQ_MU_DEFAULT)]
     eq_mu: f64,
+    /// Train the equalizer on a known probe (P-57, not in SA): `s4285` (the built-in
+    /// STANAG 4285 sync and probes, PSK-8) or a JSON file `{"symbols": [[re, im], null, …]}`
+    /// (points of the unit-power constellation, `null` unknown; as written by
+    /// --save-probe). Where the probe is found the equalizer trains on it, decision-directed
+    /// between the probes; not found: blind, with a warning.
+    #[arg(long, value_name = "s4285|FILE", requires = "eq")]
+    probe: Option<String>,
+    /// Learn the probe from the symbols of A:B seconds (one clean probe, 32…256 symbols) of a
+    /// first demodulation, then demodulate again trained on it (P-59, the PhasePlane's
+    /// Training ▸ From selection…).
+    #[arg(long = "learn-probe", value_name = "A:B", value_parser = parse_pair, requires = "eq", conflicts_with = "probe", allow_hyphen_values = true)]
+    learn_probe: Option<(f64, f64)>,
+    /// Write the learned probe (--learn-probe) as JSON, for --probe FILE.
+    #[arg(long = "save-probe", value_name = "FILE", requires = "learn_probe")]
+    save_probe: Option<PathBuf>,
     /// Print the result as JSON.
     #[arg(long)]
     json: bool,
@@ -1926,8 +1941,74 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
                 )
             })?,
             mu: a.eq_mu,
+            training: match a.probe.as_deref() {
+                None => phaseplane::EqTraining::None,
+                Some(p) if p.eq_ignore_ascii_case("s4285") => phaseplane::EqTraining::S4285,
+                Some(f) => phaseplane::EqTraining::Probe(load_probe(Path::new(f))?),
+            },
         },
         ..DemodParams::default()
+    };
+    // P-59: learn the probe from a first demodulation, then train on it.
+    let mut learned = None;
+    let dp = match a.learn_probe {
+        Some((t0, t1)) => {
+            if !a.isd.is_empty() {
+                bail!("--learn-probe does not combine with --isd");
+            }
+            let r = phaseplane::demodulate(&sig, &sel, &dp, &sa_dsp::no_progress)
+                .map_err(|e| op_error("Demodulation", e))?;
+            // With --f the signal is the filtered fragment, which starts at --t's A.
+            let off = if a.freq.is_some() {
+                a.time.map_or(0.0, |t| t.0.min(t.1))
+            } else {
+                0.0
+            };
+            let sr = sig.info.sample_rate;
+            let span = (
+                ((t0.min(t1) - off) * sr).max(0.0).round() as usize,
+                ((t0.max(t1) - off) * sr).max(0.0).round() as usize,
+            );
+            let l = phaseplane::ProbeSymbols::learn(&r, span, sr)
+                .map_err(|e| anyhow::anyhow!("--learn-probe: {e}"))?;
+            eprintln!(
+                "Learned a probe of {} symbols from symbol {} (MER {:.2} dB; found {} more \
+                 times in the result, {} symbols that do not repeat dropped){}",
+                l.probe.known(),
+                l.first,
+                l.mer_db,
+                l.repeats,
+                l.dropped,
+                if l.noisy {
+                    ": below the equalizer's LMS threshold, some decisions may be wrong"
+                } else {
+                    ""
+                }
+            );
+            if l.repeats == 0 {
+                eprintln!(
+                    "warning: --learn-probe: the selection is not repeated in the record: \
+                     training only where it occurs"
+                );
+            }
+            if let Some(path) = &a.save_probe {
+                if sa_io::same_file(path, &a.file) {
+                    bail!("refusing to overwrite the source file {}", a.file.display());
+                }
+                std::fs::write(path, serde_json::to_string_pretty(&l.probe)?)
+                    .with_context(|| format!("writing {}", path.display()))?;
+                eprintln!("Wrote the probe to {}", path.display());
+            }
+            learned = Some(l);
+            DemodParams {
+                eq: phaseplane::EqParams {
+                    training: phaseplane::EqTraining::Probe(l.probe),
+                    ..dp.eq
+                },
+                ..dp
+            }
+        }
+        None => dp,
     };
     for w in dp.warnings(&sig) {
         eprintln!("warning: {w}");
@@ -1976,6 +2057,14 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
                 .map_err(|e| op_error("Demodulation", e))?
         }
     };
+    // P-60: a training probe never found (the run was blind).
+    let mut warnings = dp.warnings(&sig);
+    if let Some(p) = r.eq.as_ref().and_then(|e| e.probe.as_ref())
+        && !p.found()
+    {
+        eprintln!("warning: {}", p.summary());
+        warnings.push(p.summary());
+    }
     let mut idx = r.indices();
     if a.swap_iq {
         idx = phaseplane::bits::swap_iq(&idx, &r.constellation);
@@ -2007,10 +2096,19 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
             "range": r.range,
             "bits": bits.len(),
             "truncated": r.truncated,
-            "warnings": dp.warnings(&sig),
+            "warnings": warnings,
             "hint": if a.isd.is_empty() { phaseplane::isd_hint(&r, true) } else { None },
             // SA's tracked Carrier / BR fields: entered → final values of the loops.
             "equalizer": r.eq.as_ref().map(eq_json),
+            "learned_probe": learned.map(|l| serde_json::json!({
+                "symbols": l.probe.known(),
+                "first_symbol": l.first,
+                "mer_db": l.mer_db,
+                "noisy": l.noisy,
+                "repeats": l.repeats,
+                "dropped": l.dropped,
+                "probe": l.probe,
+            })),
             "tracked": {
                 "entered_carrier_hz": dp.carrier,
                 "entered_br": dp.br,
@@ -2131,6 +2229,29 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
+/// A probe file of `--probe` (P-57): `{"symbols": [[re, im], null, …]}`.
+fn load_probe(path: &Path) -> Result<sa_analysis::phaseplane::probe::ProbeId> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let p: sa_analysis::phaseplane::ProbeSymbols =
+        serde_json::from_str(&text).with_context(|| {
+            format!(
+                "--probe {}: expected s4285 or a JSON probe {{\"symbols\": [[re, im], null, …]}}",
+                path.display()
+            )
+        })?;
+    // A probe on another scale would train the output to that level.
+    let (p, scaled) = p.normalized();
+    if let Some(db) = scaled {
+        eprintln!(
+            "warning: --probe {}: the symbols' mean power is {db:+.1} dB: scaled to the \
+             unit-power constellation",
+            path.display()
+        );
+    }
+    Ok(p.intern())
+}
+
 /// The equalizer's figures (`sa demod --eq --json`): mode, MER before / after, the taps.
 fn eq_json(e: &sa_analysis::phaseplane::EqReport) -> serde_json::Value {
     let d = e.taps.len() / 2;
@@ -2144,6 +2265,17 @@ fn eq_json(e: &sa_analysis::phaseplane::EqReport) -> serde_json::Value {
         "mer_before_db": e.mer_before_db,
         "mer_after_db": e.mer_after_db,
         "mer_gain_db": e.gain_db(),
+        "probe": e.probe.as_ref().map(|p| serde_json::json!({
+            "name": p.name,
+            "known": p.known,
+            "threshold": p.threshold,
+            "found": p.found(),
+            "hits": p.hits,
+            "trained": p.trained,
+            "mer_db": p.mer_db,
+            "first_hits": p.hit_list.iter().take(8).collect::<Vec<_>>(),
+            "last_hit": p.hit_list.last(),
+        })),
         "taps": e.taps.iter().enumerate().map(|(i, w)| serde_json::json!({
             "k": i as i64 - d as i64,
             "re": w.re,
@@ -2178,6 +2310,9 @@ fn write_eq(e: &sa_analysis::phaseplane::EqReport, out: &mut impl Write) -> Resu
             String::new()
         }
     )?;
+    if let Some(p) = &e.probe {
+        writeln!(out, "  {}", p.summary())?;
+    }
     let d = e.taps.len() / 2;
     writeln!(out, "  taps (k: re im |w| deg):")?;
     for (i, w) in e.taps.iter().enumerate() {

@@ -394,6 +394,8 @@ pub struct PhasePlaneWin {
     q_rect: Rect,
     /// Screen rectangle of the `Equalizer` box (last frame).
     eq_rect: Rect,
+    /// Note under the Training row (P-59: what `From selection…` learned, or why not).
+    pub eq_note: Option<(String, bool)>,
 }
 
 impl std::fmt::Debug for PhasePlaneWin {
@@ -721,6 +723,7 @@ impl PhasePlaneWin {
             q_drag: None,
             q_rect: Rect::NOTHING,
             eq_rect: Rect::NOTHING,
+            eq_note: None,
         }
     }
 
@@ -3383,6 +3386,8 @@ mod pp46_tests;
 mod pp46t_tester_tests;
 #[cfg(test)]
 mod pp50_tests;
+#[cfg(test)]
+mod pp57_tests;
 
 #[cfg(test)]
 mod tests {

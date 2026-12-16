@@ -939,6 +939,7 @@ mod tests {
             enabled: true,
             taps: 21,
             mu: 0.1,
+            ..phaseplane::EqParams::default()
         };
         let a = compute(&s, &Selection::default(), &p, &sa_dsp::no_progress).unwrap();
         let b = compute(&s, &Selection::default(), &q, &sa_dsp::no_progress).unwrap();

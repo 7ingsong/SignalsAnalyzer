@@ -116,7 +116,8 @@ fn screenshot_keys_set_the_equalizer() {
         EqParams {
             enabled: true,
             taps: 21,
-            mu: 0.05
+            mu: 0.05,
+            ..EqParams::default()
         }
     );
     for (pairs, want) in [
@@ -211,6 +212,7 @@ fn restore_with(d: &Path, wav: &Path, tag: &str, eq: serde_json::Value) -> SaApp
             enabled: true,
             taps: 21,
             mu: 0.05,
+            ..EqParams::default()
         };
     }
     let file = d.join(format!("{tag}.sasession"));
