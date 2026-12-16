@@ -472,7 +472,8 @@ impl SonogramView {
                 range_db: 60.0,
                 alc: false,
             },
-            palette: Palette::default(),
+            // Options ▸ Default palette (U-35); U-19 / a session replace it afterwards.
+            palette: crate::palette_defaults::sonogram(),
             view,
             show_waveform: false,
             wave,

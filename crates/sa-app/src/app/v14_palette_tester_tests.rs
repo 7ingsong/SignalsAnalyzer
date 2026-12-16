@@ -5,7 +5,7 @@
 //!   opens the source's VMW with the source's default (ACF of the PD output → SA violet, ACF
 //!   of the recording → SA red);
 //! * the sonogram: default palette unchanged (SA); its colour-strip menu (right click) lists
-//!   the 7 palettes; SA red / SA violet chosen there are the sonogram's only — the VMW defaults
+//!   every palette; SA red / SA violet chosen there are the sonogram's only — the VMW defaults
 //!   stay, and are still marked as defaults;
 //! * Save Session → Open Session: a palette picked in the VMW strip menu (a real click) and a
 //!   default, with the sonogram's palette; the same session with `palette_default` removed
@@ -280,7 +280,7 @@ fn default_when_opened_from_the_acf() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// The sonogram keeps SA as its default; its strip menu lists the 7 palettes; SA red / SA
+/// The sonogram keeps SA as its default; its strip menu lists every palette; SA red / SA
 /// violet picked there change the sonogram only — the VMW of the same document and of the PD
 /// output keep their defaults (and stay marked as defaults).
 #[test]

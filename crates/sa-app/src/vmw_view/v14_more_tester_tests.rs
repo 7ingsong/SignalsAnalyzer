@@ -358,7 +358,7 @@ fn wf_sessions_every_palette_and_flag() {
             }
         }
     }
-    assert_eq!(cases, 7 * 3 * 2 + 2);
+    assert_eq!(cases, Palette::ALL.len() * 3 * 2 + 2);
 }
 
 /// A hand-edited session with `palette_default` but no palette: no panic, a palette from the

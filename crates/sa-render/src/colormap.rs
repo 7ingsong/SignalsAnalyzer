@@ -1,5 +1,5 @@
 //! dB → colour mapping shared by the GPU shader and the CPU renderer (S-3 Image, S-6 ALC,
-//! S-8 palettes).
+//! S-8 palettes, S-9 Bipolar).
 //!
 //! The mapping is: `top = ALC ? column_peak : top_db`, `t = (dB − (top − range)) / range`
 //! clamped to `[0, 1]`, LUT index `⌊t·255 + 0.5⌋`. The WGSL shader (`sonogram.wgsl`)
@@ -45,11 +45,23 @@ pub enum Palette {
     /// SA's VMW raster map of a phase-detector (Hz) source (V-14): near black → blue → violet
     /// → magenta → orange → yellow, estimated from SA 6.2.6.7 screenshots.
     SaVmwPhase,
+    /// S-9 (GitHub issue #33): diverging blue – near black – red map for signed values (a
+    /// phase-detector output, an FSK discriminator, a signed waveform in the VMW): blue
+    /// below the middle of the colour range, red above, a neutral dark grey (L* = 10, not the
+    /// black "no data" [`BACKGROUND`]) at the middle. Built in CIELAB: L* rises linearly with
+    /// the distance from the middle on both sides (10 → 64, so equal steps either side have
+    /// the same lightness) at a blue (h = 285°) and a red (h = 35°) hue, chroma growing with
+    /// the distance and clipped to the sRGB gamut. Dark middle rather than white: on our
+    /// dark rasters "no change / zero" then reads as background and the deviations stand out,
+    /// as the noise floor does in every other palette. Only meaningful with the colour range
+    /// centred on zero ([`bipolar_levels`]); on an unsigned source (amplitude, sonogram dB)
+    /// it maps Bottom → light blue, the middle → dark, Top → light red.
+    Bipolar,
 }
 
 impl Palette {
     /// All palettes, in LUT-row order.
-    pub const ALL: [Palette; 7] = [
+    pub const ALL: [Palette; 8] = [
         Palette::Sa,
         Palette::Grayscale,
         Palette::Viridis,
@@ -57,6 +69,7 @@ impl Palette {
         Palette::Green,
         Palette::SaVmwRed,
         Palette::SaVmwPhase,
+        Palette::Bipolar,
     ];
 
     /// Row of this palette in [`all_luts`].
@@ -69,6 +82,7 @@ impl Palette {
             Palette::Green => 4,
             Palette::SaVmwRed => 5,
             Palette::SaVmwPhase => 6,
+            Palette::Bipolar => 7,
         }
     }
 
@@ -82,11 +96,12 @@ impl Palette {
             Palette::Green => "Green",
             Palette::SaVmwRed => "SA red",
             Palette::SaVmwPhase => "SA violet",
+            Palette::Bipolar => "Bipolar (blue–red)",
         }
     }
 
     /// Parse a CLI name (`sa`, `gray`/`grayscale`, `viridis`, `inferno`, `green`, `sa-red`,
-    /// `sa-violet`; the UI names `SA red` / `SA violet` too).
+    /// `sa-violet`, `bipolar`; the UI names `SA red` / `SA violet` / `Bipolar (blue–red)` too).
     pub fn parse(s: &str) -> Option<Palette> {
         Some(match s.to_ascii_lowercase().as_str() {
             "sa-red" | "sa_red" | "sa red" | "sared" => Palette::SaVmwRed,
@@ -96,6 +111,9 @@ impl Palette {
             "viridis" => Palette::Viridis,
             "inferno" => Palette::Inferno,
             "green" => Palette::Green,
+            "bipolar" | "bipolar (blue–red)" | "bipolar (blue-red)" | "blue-red" | "blue–red" => {
+                Palette::Bipolar
+            }
             _ => return None,
         })
     }
@@ -151,6 +169,7 @@ impl Palette {
                 t,
             )
             .map(|c| c / 255.0),
+            Palette::Bipolar => bipolar(t),
             // Polynomial fits of the matplotlib colormaps (sRGB), by Matt Zucconi (CC0).
             Palette::Viridis => poly(
                 &[
@@ -257,6 +276,145 @@ fn piecewise(stops: &[(f64, [f64; 3])], t: f64) -> [f64; 3] {
         }
     }
     stops.last().map(|s| s.1).unwrap_or([0.0; 3])
+}
+
+/// L* of the middle of [`Palette::Bipolar`] (a dark grey, not the black background).
+pub const BIPOLAR_L_MID: f64 = 10.0;
+/// L* of both ends of [`Palette::Bipolar`].
+pub const BIPOLAR_L_END: f64 = 64.0;
+/// CIELAB hue (degrees) of the negative (blue) half of [`Palette::Bipolar`].
+const BIPOLAR_HUE_BLUE: f64 = 285.0;
+/// CIELAB hue (degrees) of the positive (red) half of [`Palette::Bipolar`].
+const BIPOLAR_HUE_RED: f64 = 35.0;
+/// Chroma per unit of distance from the middle, before the gamut clip.
+const BIPOLAR_CHROMA: f64 = 130.0;
+
+/// [`Palette::Bipolar`] at `t ∈ [0, 1]` (linear sRGB channels gamma-encoded, `[0, 1]`).
+fn bipolar(t: f64) -> [f64; 3] {
+    let u = (2.0 * t - 1.0).abs();
+    let l = BIPOLAR_L_MID + (BIPOLAR_L_END - BIPOLAR_L_MID) * u;
+    let h = if t < 0.5 {
+        BIPOLAR_HUE_BLUE
+    } else {
+        BIPOLAR_HUE_RED
+    }
+    .to_radians();
+    let at = |c: f64| lab_to_linear_srgb(l, c * h.cos(), c * h.sin());
+    let inside = |c: [f64; 3]| c.iter().all(|v| (-1e-9..=1.0 + 1e-9).contains(v));
+    // The largest chroma up to the target that stays in the sRGB gamut (same L*, same hue).
+    let target = BIPOLAR_CHROMA * u;
+    let chroma = if inside(at(target)) {
+        target
+    } else {
+        let (mut lo, mut hi) = (0.0, target);
+        for _ in 0..40 {
+            let m = 0.5 * (lo + hi);
+            if inside(at(m)) {
+                lo = m;
+            } else {
+                hi = m;
+            }
+        }
+        lo
+    };
+    at(chroma).map(|v| srgb_gamma(v.clamp(0.0, 1.0)))
+}
+
+/// CIELAB (D65) → linear sRGB.
+fn lab_to_linear_srgb(l: f64, a: f64, b: f64) -> [f64; 3] {
+    let finv = |t: f64| {
+        const D: f64 = 6.0 / 29.0;
+        if t > D {
+            t * t * t
+        } else {
+            3.0 * D * D * (t - 4.0 / 29.0)
+        }
+    };
+    let fy = (l + 16.0) / 116.0;
+    let x = 0.950_47 * finv(fy + a / 500.0);
+    let y = finv(fy);
+    let z = 1.088_83 * finv(fy - b / 200.0);
+    [
+        3.240_454_2 * x - 1.537_138_5 * y - 0.498_531_4 * z,
+        -0.969_266 * x + 1.876_010_8 * y + 0.041_556 * z,
+        0.055_643_4 * x - 0.204_025_9 * y + 1.057_225_2 * z,
+    ]
+}
+
+/// sRGB transfer function (linear `[0, 1]` → encoded `[0, 1]`).
+fn srgb_gamma(v: f64) -> f64 {
+    if v <= 0.003_130_8 {
+        12.92 * v
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// CIE L* of an sRGB8 colour (tests and the colour checks of S-9).
+pub fn srgb8_lightness(c: [u8; 4]) -> f64 {
+    let lin = |v: u8| {
+        let v = f64::from(v) / 255.0;
+        if v <= 0.040_45 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let y = 0.212_672_9 * lin(c[0]) + 0.715_152_2 * lin(c[1]) + 0.072_175 * lin(c[2]);
+    if y > 216.0 / 24389.0 {
+        116.0 * y.cbrt() - 16.0
+    } else {
+        y * 24389.0 / 27.0
+    }
+}
+
+/// The colour range `(bottom, top)` of [`Palette::Bipolar`] on a source whose typical values
+/// (the 1 % / 99 % quantiles `q`) are `signed`, i.e. straddle zero: `±max(|bottom|, |top|)`, so
+/// zero is the neutral middle and equal deviations either way get equally bright colours (S-9).
+/// An unsigned source (an amplitude, absolute frequencies of a real record's phase detector,
+/// sonogram dB) keeps `levels`: Bottom → blue, Top → red, their midpoint neutral. A degenerate
+/// range (both zero) stays as it is.
+pub fn bipolar_levels(levels: (f32, f32), signed: bool) -> (f32, f32) {
+    let m = levels.0.abs().max(levels.1.abs());
+    if signed && m > 0.0 && m.is_finite() {
+        (-m, m)
+    } else {
+        levels
+    }
+}
+
+/// Whether values with the 1 % / 99 % quantiles `q` are signed (S-9: straddle zero).
+pub fn is_signed(q: (f32, f32)) -> bool {
+    q.0.min(q.1) < 0.0 && q.0.max(q.1) > 0.0
+}
+
+/// A drag of the colour levels with [`Palette::Bipolar`] (S-9): the levels stay symmetric
+/// about their centre — the handle moved further (`new` vs `old`) sets the half-range and the
+/// other mirrors it about the old centre (zero after [`bipolar_levels`]). Both moved by the
+/// same amount (a shift of the centre) goes through unchanged.
+pub fn bipolar_drag(old: (f32, f32), new: (f32, f32)) -> (f32, f32) {
+    let (ob, ot) = (f64::from(old.0), f64::from(old.1));
+    let (nb, nt) = (f64::from(new.0), f64::from(new.1));
+    let (db, dt) = (nb - ob, nt - ot);
+    if dt != 0.0 && (dt - db).abs() <= 1e-6 * (ot - ob).abs().max(dt.abs()) {
+        // Both moved together: a shift of the centre.
+        return new;
+    }
+    let c = 0.5 * (ob + ot);
+    let half = if (nt - ot).abs() >= (nb - ob).abs() {
+        nt - c
+    } else {
+        c - nb
+    };
+    // At least a millionth of the old half-range (a handle dragged past the centre).
+    let half = half
+        .max(0.5 * (ot - ob).abs() * 1e-6)
+        .max(f64::MIN_POSITIVE);
+    let lim = f64::from(f32::MAX);
+    (
+        (c - half).clamp(-lim, lim) as f32,
+        (c + half).clamp(-lim, lim) as f32,
+    )
 }
 
 fn poly(c: &[[f64; 3]; 7], t: f64) -> [f64; 3] {
@@ -518,6 +676,90 @@ mod tests {
         for (k, p) in Palette::ALL.iter().enumerate() {
             assert_eq!(p.index(), k);
         }
+    }
+
+    /// S-9: Bipolar is blue below the middle, red above, a dark neutral (not the background)
+    /// at the middle; lightness is symmetric about the middle and rises monotonically away
+    /// from it on each side, by equal steps (CIELAB L* linear in the distance).
+    #[test]
+    fn bipolar_lut() {
+        let lut = Palette::Bipolar.lut();
+        let l = |i: usize| srgb8_lightness(lut[i]);
+        // Endpoints: light blue / light red at the end lightness.
+        let (b, r) = (lut[0], lut[255]);
+        assert!(b[2] > 240 && b[2] > b[0] + 100 && b[2] > b[1] + 60, "{b:?}");
+        assert!(
+            r[0] > 240 && r[0] > r[2] + 100 && r[0] > r[1] + 100,
+            "{r:?}"
+        );
+        assert!((l(0) - BIPOLAR_L_END).abs() < 1.0, "{}", l(0));
+        assert!((l(255) - BIPOLAR_L_END).abs() < 1.0, "{}", l(255));
+        // Middle: near-neutral dark grey, not the black of "no data".
+        for i in [127, 128] {
+            let c = lut[i];
+            assert!(l(i) < BIPOLAR_L_MID + 1.0, "{i}: {}", l(i));
+            assert!(c.iter().take(3).all(|&v| (15..=40).contains(&v)), "{c:?}");
+            assert_ne!(c, BACKGROUND);
+        }
+        // Blue half blue, red half red.
+        for (i, c) in lut.iter().enumerate().take(120) {
+            assert!(c[2] > c[0], "{i}: {c:?}");
+        }
+        for (i, c) in lut.iter().enumerate().skip(136) {
+            assert!(c[0] > c[2], "{i}: {c:?}");
+        }
+        // Lightness: symmetric about the middle (entries i and 255 − i are equally far from
+        // it), monotonic away from it, linear in the distance (within 8-bit rounding).
+        for i in 0..128 {
+            let (lb, lr) = (l(i), l(255 - i));
+            assert!((lb - lr).abs() < 1.0, "{i}: {lb:.2} vs {lr:.2}");
+            let u = (255 - 2 * i) as f64 / 255.0;
+            let want = BIPOLAR_L_MID + (BIPOLAR_L_END - BIPOLAR_L_MID) * u;
+            assert!((lb - want).abs() < 1.0, "{i}: L* {lb:.2}, want {want:.2}");
+            if i > 0 {
+                assert!(l(i) <= l(i - 1) + 0.3, "blue side brightens towards {i}");
+                assert!(l(255 - i) <= l(256 - i) + 0.3, "red side at {}", 255 - i);
+            }
+        }
+        assert_eq!(Palette::parse("bipolar"), Some(Palette::Bipolar));
+        assert_eq!(Palette::parse("Bipolar (blue-red)"), Some(Palette::Bipolar));
+        assert_eq!(
+            Palette::parse(Palette::Bipolar.name()),
+            Some(Palette::Bipolar)
+        );
+        // CPU renderer on a signed range: 0 lands at the neutral middle, ±m at the ends.
+        let m = LevelMap {
+            top_db: 5.0,
+            range_db: 10.0,
+            alc: false,
+        };
+        let img = render_columns(&[-5.0, 0.0, 5.0], &[5.0], 3, &m, Palette::Bipolar);
+        let px = |y: usize| [0, 1, 2, 3].map(|k| img.pixels[y * 4 + k]);
+        assert_eq!((px(2), px(1), px(0)), (lut[0], lut[128], lut[255]));
+    }
+
+    /// S-9: the symmetric colour range of a signed source, the unsigned one unchanged, and the
+    /// mirrored drag of one handle.
+    #[test]
+    fn bipolar_levels_and_drag() {
+        assert!(is_signed((-3.0, 1.0)) && is_signed((2.0, -0.5)));
+        assert!(!is_signed((0.0, 4.0)) && !is_signed((1415.0, 1585.0)));
+        assert!(!is_signed((-4.0, -1.0)));
+        assert_eq!(bipolar_levels((-30.0, 85.0), true), (-85.0, 85.0));
+        assert_eq!(bipolar_levels((-90.0, 85.0), true), (-90.0, 90.0));
+        assert_eq!(bipolar_levels((1415.0, 1585.0), false), (1415.0, 1585.0));
+        assert_eq!(bipolar_levels((0.0, 0.0), true), (0.0, 0.0));
+        // Top dragged up: Bottom mirrors it about zero; Bottom dragged: Top mirrors.
+        assert_eq!(bipolar_drag((-10.0, 10.0), (-10.0, 14.0)), (-14.0, 14.0));
+        assert_eq!(bipolar_drag((-10.0, 10.0), (-6.0, 10.0)), (-6.0, 6.0));
+        // About the old centre on an unsigned range.
+        assert_eq!(bipolar_drag((100.0, 200.0), (100.0, 220.0)), (80.0, 220.0));
+        // A handle dragged past the centre keeps a tiny positive range.
+        let (b, t) = bipolar_drag((-10.0, 10.0), (-10.0, -3.0));
+        assert!(t > b && t > 0.0 && t < 1e-3, "{b} {t}");
+        // Both moved together: a shift, unchanged.
+        assert_eq!(bipolar_drag((-10.0, 10.0), (-7.0, 13.0)), (-7.0, 13.0));
+        assert_eq!(bipolar_drag((-10.0, 10.0), (-10.0, 10.0)), (-10.0, 10.0));
     }
 
     #[test]
