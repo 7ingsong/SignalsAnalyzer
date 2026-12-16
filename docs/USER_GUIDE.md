@@ -1365,6 +1365,13 @@ Not found: a waveform that is the negative of itself half a period later (a squa
 odd harmonics) correlates as strongly at half the line time, so it is not taken for a period
 of TS; neither is a tone or narrow-band noise whose period lies outside ±5 % of TS.
 
+**More ▾** (at the right of the top row) opens a panel under the top row with our extras:
+**Fine ±0.1 %**, **Straighten by angle** with ◀ ▶, **Zoomed out** Mean / Peak, **Zoom: X 0…TS,
+Y scale preset**, **Clear row markers**, **Auto align** and **Multitone grid…**. The panel
+is not a menu: it stays open while you use its controls and the raster (try Fine or ◀ ▶
+several times and watch the rows straighten), until you press **More ▴** or the **×** at its
+left. It takes its own row, so it never covers the raster.
+
 **From the ACF.** The ACF window has its own **- VMW -** button: it opens the VMW of the
 signal the ACF was made from, with TS = the Δlag of the ACF's V markers (after **Peak** the
 refined lag, e.g. `106.6669 ms`), or the strongest ACF peak's lag when no markers are set.
@@ -1403,9 +1410,17 @@ carrier for a two-tone FSK) dark.
 
 **V markers.** The document's V markers are drawn in the raster as in SA (green ▼ at the top,
 a line through the rows) at the place where their time lies in the rows. Drag a marker by its
-▼ at the top of the raster to move it (by the drag's share of TS); a left-drag in the raster
+▼ at the top of the raster to move it (by the drag's share of TS); press in the same band
+between the two ▼ (the cursor becomes a hand) to move both by the same amount, keeping dT, as
+on the scales of the sonogram and WaveForm; a left-drag in the raster
 (also on a marker's line) sets a new pair. A fixed (red) marker does not move: a drag in the
-raster then puts the other marker at the time under the pointer. WaveForm and the sonogram
+raster, also between the two ▼, then puts the other marker at the time under the pointer.
+Dragged together, the pair stops when the earlier ▼ reaches the left edge or the later ▼ the
+right edge — it stops exactly on the edge, the same way a single ▼ does (see the next
+paragraph) — and at the ends of the record. This works when the two ▼ are shown in order
+(the later one to the right of the earlier one) and less than one line apart: a pair that
+wraps round the edge, has a ▼ outside a zoomed view, or spans a whole line (dT = TS, the ▼
+on both edges) is not moved by its middle — drag one ▼ instead. WaveForm and the sonogram
 show the same markers. **Info** (the check box at the right of the top row, as in SA; one
 setting with the WaveForm mode's Info) shows `dT`, `S = 1/dT` and `TSs = 1/TS`.
 

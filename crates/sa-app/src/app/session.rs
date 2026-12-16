@@ -1111,6 +1111,13 @@ impl SaApp {
                 w.set_refinements(s.wave_refined.0, s.wave_refined.1.clone());
             }
             self.history.set_committed(doc, s.clone());
+            // The window in front before the step (#36): when it belongs to this document
+            // (its WF / VMW window, a module window), the step was made there and it stays
+            // in front, above the document's sonogram; otherwise the sonogram comes up.
+            let front = self
+                .mdi
+                .top(&self.ctx)
+                .filter(|w| self.mdi.owner(*w) == Some(doc_window_id(doc)));
             self.focus = Some(doc);
             // The document comes to the front; its open result windows (Classify, measurements)
             // stay over it, so a maximized document does not bury the window the step came
@@ -1121,6 +1128,7 @@ impl SaApp {
                     .filter(|r| r.open && r.doc == doc)
                     .map(|r| Id::unique(("result", r.id))),
             );
+            self.raise.extend(front);
             return true;
         }
         if let Some(c) = self.history.closed.get_mut(&doc) {

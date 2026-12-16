@@ -503,6 +503,11 @@ impl Mdi {
         }
     }
 
+    /// The document window `id` belongs to ([`Mdi::set_owner`]).
+    pub fn owner(&self, id: Id) -> Option<Id> {
+        self.z.owner.get(&id).copied()
+    }
+
     /// `true` if `id` waits to be brought to the front (tests).
     #[cfg(test)]
     pub fn raise_requested(&self, id: Id) -> bool {
