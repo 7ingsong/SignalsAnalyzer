@@ -168,3 +168,86 @@ fn cyclic_check_picks_the_carrier_member() {
     }
     assert!(fails.is_empty(), "{fails:#?}");
 }
+
+/// 4000 symbols of PSK-16 (sa-gen has none: RRC `alpha` shaped here), carrier 1.5·Br + `df`
+/// (complex), through an optional echo one symbol late, Es/N0 `snr` dB.
+fn psk16(alpha: f64, df: f64, echo: Option<(f64, f64)>, snr: f64, seed: u64) -> Signal {
+    let sr = BR * SPS as f64;
+    let n = 4000 * SPS;
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x >> 60
+    };
+    let syms: Vec<Complex32> = (0..4000)
+        .map(|_| Complex32::from_polar(0.3, (std::f64::consts::TAU * next() as f64 / 16.0) as f32))
+        .collect();
+    let span = 8 * SPS as isize;
+    let taps: Vec<f32> = (-span..=span)
+        .map(|i| sa_gen::rrc(i as f64 / SPS as f64, alpha) as f32)
+        .collect();
+    let mut y = vec![Complex32::new(0.0, 0.0); n];
+    for (k, a) in syms.iter().enumerate() {
+        let c = (k * SPS + SPS / 2) as isize;
+        for (j, t) in taps.iter().enumerate() {
+            let i = c + j as isize - span;
+            if (0..n as isize).contains(&i) {
+                y[i as usize] += a * *t;
+            }
+        }
+    }
+    if let Some((g, ph)) = echo {
+        let gn = Complex32::from_polar(g as f32, ph as f32);
+        for i in (SPS..n).rev() {
+            let d = y[i - SPS];
+            y[i] += gn * d;
+        }
+    }
+    let fc = 1.5 * BR + df;
+    for (i, v) in y.iter_mut().enumerate() {
+        *v *= Complex32::from_polar(1.0, (std::f64::consts::TAU * fc * i as f64 / sr) as f32);
+    }
+    let s = sa_gen::add_awgn(
+        &Samples::Complex(y.into()),
+        snr - 10.0 * (SPS as f64).log10(),
+        seed ^ 0x5eed,
+    );
+    Signal::new(s, sr, "psk16")
+}
+
+/// P-12 review: PSK-16's half comb step (Br/32) is under the cyclic estimate's multipath
+/// bias, so the check is not used there (`CYCLIC_MAX_ORDER`): the AFC is right or abstains,
+/// never a comb member Br/16 off, clean and through a 2-path tilt.
+#[test]
+fn psk16_keeps_the_coarse_comb_pick() {
+    let mut fails = Vec::new();
+    for (df, echo, seed) in [
+        (60.0, None, 21u64),
+        (-96.0, None, 22),
+        (60.0, Some((0.7, 2.0)), 23),
+        (-96.0, Some((0.7, -1.0)), 24),
+    ] {
+        let s = psk16(0.35, df, echo, 25.0, seed);
+        let dp = DemodParams {
+            carrier: 1.5 * BR,
+            br: BR,
+            n_ary: 16,
+            kind: ConstellationKind::Psk,
+            rrc: Some(0.35),
+            pll: PllSpeed::Medium,
+            max_symbols: 1,
+            ..DemodParams::default()
+        };
+        let a = phaseplane::demodulate(&s, &Selection::default(), &dp, &sa_dsp::no_progress)
+            .unwrap()
+            .stats
+            .afc_offset_hz;
+        println!("PSK-16 {df} Hz echo {echo:?}: AFC {a:?}");
+        if a.is_some_and(|x| (x - df).abs() > 0.005 * BR + 1.0) {
+            fails.push(format!("{df} Hz echo {echo:?}: AFC {a:?}"));
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}

@@ -33,10 +33,12 @@
 //! **Accuracy** (2048 symbols, unit tests on sa-gen BPSK / QPSK / 8-PSK / QAM-16, RRC 0.2…0.5,
 //! Es/N0 6…20 dB): flat channel within 0.02·Br (rms ≈ 0.004·Br); through symbol-spaced
 //! multipath (3-path 1, 0.2…0.6, 0.1…0.4; 2-path 1, 0.6…0.85) the bias grows with the roll-off
-//! to ≈ 0.1·Br (α_r 0.5) — under half the X^M comb spacing of QPSK / QAM (Br/8), which is all
-//! the AFC asks of it; a deep notch at the band edge can remove the feature (low significance:
+//! to ≈ 0.1·Br (α_r 0.5) — what the AFC asks of it is to stay under half the X^M comb step,
+//! Br/(2M) in carrier units (QPSK / QAM 0.125·Br, 8-PSK 0.0625·Br; PSK-16's 0.031·Br is too
+//! small: the AFC does not use it there, `CYCLIC_MAX_ORDER`); a deep notch at the band edge can remove the feature (low significance:
 //! the AFC then falls back to its coarse estimate). Pure noise: significance under 6 in 2000
-//! blocks.
+//! blocks. The floor is measured on the block's noise: a noiseless synthetic block (leakage
+//! instead of noise outside the band) reads as not significant.
 
 use rustfft::FftPlanner;
 use rustfft::num_complex::Complex;
@@ -86,13 +88,26 @@ pub fn cyclic_carrier(
     let (mut cross, mut pu, mut pd) = (vec![zero; l], vec![0.0; l], vec![0.0; l]);
     let (mut up, mut dn) = (vec![zero; l], vec![zero; l]);
     let dph = std::f64::consts::PI * br / sr;
+    // e^{−jπ·Br·n/sr} for every sample once (each lies in two segments): a recursive
+    // rotation, re-anchored every 1024 samples with the phase reduced first.
+    let step = Complex::from_polar(1.0, -dph);
+    let mut rot = Complex::new(1.0, 0.0);
+    let rots: Vec<Complex<f64>> = (0..w.len())
+        .map(|n| {
+            if n % 1024 == 0 {
+                rot = Complex::from_polar(1.0, -(dph * n as f64).rem_euclid(std::f64::consts::TAU));
+            }
+            let r = rot;
+            rot *= step;
+            r
+        })
+        .collect();
     let mut start = 0usize;
     while start + l <= w.len() {
         for i in 0..l {
             let n = start + i;
             let v = Complex::new(f64::from(w[n].re), f64::from(w[n].im)) * win[i];
-            // e^{−jπ·Br·n/sr} with the phase reduced first (n up to millions).
-            let r = Complex::from_polar(1.0, -(dph * n as f64).rem_euclid(std::f64::consts::TAU));
+            let r = rots[n];
             // up(f) = X(f + Br/2), dn(f) = X(f − Br/2).
             up[i] = v * r;
             dn[i] = v * r.conj();
@@ -255,7 +270,7 @@ mod tests {
     #[test]
     fn multipath_tilt_stays_within_half_the_qpsk_comb_step() {
         // A deep 2-path tilt (0.8 echo one symbol late) and a 3-path channel: the bias stays
-        // under Br/8 (half the X^4 comb step in carrier units).
+        // under Br/(2M) = Br/8 for QPSK (half the X^4 comb step in carrier units).
         let chans: [&[(usize, f64, f64)]; 3] = [
             &[(0, 1.0, 0.0), (1, 0.8, 1.0)],
             &[(0, 1.0, 0.0), (1, 0.8, -2.2)],
