@@ -4,9 +4,6 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
-### Fixed
-- **ISD corrector: Auto stops on a flickering MER** (P-32, P-33). Auto counted a Step as progress when its MER beat the previous Step's by 0.05 dB; on a poor eye (QAM-16 at ≈ 11 dB through a 3-symbol echo of −3 dB) the MER flickered by ±0.5 dB from Step to Step while the cost had converged, so Auto ran all 40 Steps. A Step is now progress only with a new best of the run (MER over the highest so far, or cost under the lowest of its stage); the best taps are kept as before (that case: 11.92 dB in 12 Steps).
-
 ## [0.11.0] - 2026-12-16
 
 ### Added
@@ -19,6 +16,7 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 ### Fixed
 - **ISD corrector on QAM-32: MER, PLL and X^N phase reference** (P-31…P-33, P-55). On QAM-32 the corrector's MER read about 15 dB whatever the signal (a clean 38.7 dB record too, the recording of the report 15.3 against 18.9 dB demodulated), its decision-directed stage never started and the red line of its X^N graph (N × the corrector's residual carrier) stood beside the line: the residual carrier came from the lag-1 rotation of `y⁴`, which is noise on QAM-32's weak X⁴ line (1.2 % of the power). For QAM it is now the periodogram peak of `y⁴` (clean QAM-32: before 42.6 dB, synthetic multipath QAM-32 13 → 33 dB instead of 15 dB); the X^N criterion's local mean of `y^N` uses N times that rotation (at N = 32 the lag-1 estimate was 1.17 rad/symbol off). The QAM phase reference `(arg m − arg E[aᴺ])/N` was wrapped to ±π/N and jumped by 2π/N between symbols — a rotation the N/4 candidates, chosen once for the span, cannot undo — wherever `E[aᴺ]` is negative (QAM-16 at N = 12, the article's degree: spread 14.6° instead of 0.06°; QAM-32 at N = 4, 8, 16, 20, 28), with a residual carrier (1 Hz at 4800 Bd crosses the cut every ≈ 400 symbols at N = 12) and with a static phase near π/N; it is now `ω·k + unwrap(arg(v̄·E[aᴺ]*))/N` from the residual carrier ω and the local mean v̄ of `y^N` with that rotation removed. The AM mode on QAM changes too (its PLL and MER start from the new residual carrier); only PSK is unchanged.
 - **OFDM: the automatic chain no longer stalls when ADP refines the LU** (O-10). When ADP's result had another LU than the Find CT candidate it ran on (a WinDRM-like record at 8000 Hz: candidate LU 170), the window dropped it as "ADP result of another candidate ignored", the channels never ran and the chain (and screenshot mode) never ended. A result now belongs to the candidate the ADP job ran on, whatever LU it refined.
+- **ISD corrector: Auto stops on a flickering MER** (P-32, P-33). Auto counted a Step as progress when its MER beat the previous Step's by 0.05 dB; on a poor eye (QAM-16 at ≈ 11 dB through a 3-symbol echo of −3 dB) the MER flickered by ±0.5 dB from Step to Step while the cost had converged, so Auto ran all 40 Steps. A Step is now progress only with a new best of the run (MER over the highest so far, or cost under the lowest of its stage); the best taps are kept as before (that case: 11.92 dB in 12 Steps).
 
 ## [0.10.0] - 2026-12-15
 
