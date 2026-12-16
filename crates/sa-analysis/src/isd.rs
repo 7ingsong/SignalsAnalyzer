@@ -41,9 +41,18 @@
 //!   but only 0.012…0.027 at N = 4, 8, 20 and 0.0002 at N = 32, where the 32nd powers of the
 //!   eight outer points (±5±3j, ±3±5j) almost cancel: X^32 of QAM-32 has no usable line and
 //!   its reference is noise (a legitimately poor choice, not an error).
-//! * **Improved algorithm**: once the decisions are reliable (MER ≥ `10·log10(order) + 6`
-//!   dB), switch to decision-directed LMS `J = E|y·e^{−jφ_k} − â_k|²` with the phase `φ_k` of
-//!   a 2nd-order PLL over the equalizer output (initialized from the X^M line, M the
+//! * **Improved algorithm**: once the decisions are reliable enough, switch to
+//!   decision-directed LMS. The threshold is the PhasePlane equalizer's CMA → LMS threshold
+//!   [`phaseplane::equalizer::dd_switch_db`] (the larger of `20·log10(3/d_min)` and the noise
+//!   baseline + 3 dB: BPSK 3.6, QPSK 6.9, PSK-8 11.9, QAM-16 13.5, QAM-32 16.5 dB), reached
+//!   after a Step in which the blind criterion has converged (its MER no more than
+//!   [`PROGRESS_DB`] over the previous Step's), or at once from `10·log10(order) + 6` dB
+//!   (PSK-8 15, QAM-16 18, QAM-32 21 dB: the only threshold up to 0.11.0, which an HF
+//!   QAM-32 record at ≈ 19 dB never reached). Below that level a switch before the blind
+//!   stage has converged can stop short: DD-LMS through a 2-symbol echo of −6 dB took PSK-8
+//!   at Es/N0 17 dB from 13.95 to 14.04 dB and stalled there, the blind criterion reaches
+//!   14.58 dB. DD-LMS minimizes `J = E|y·e^{−jφ_k} − â_k|²` with the phase `φ_k` of a
+//!   2nd-order PLL over the equalizer output (initialized from the X^M line, M the
 //!   constellation symmetry). This removes the residual dispersion of the blind criteria.
 //!
 //! # Metrics and output
@@ -143,6 +152,20 @@ impl IsdParams {
         Constellation::new(self.kind, self.n_ary)
     }
 
+    /// n-Ary the corrector's output document records ([`sa_core::SignalParams::n_ary`]), the
+    /// same in the app and in `sa op isd-correct`: the PSK n-Ary (2 and up), 4 for π/4-DQPSK.
+    /// `None` (the parent's n-Ary stays) for QAM — `n_ary` is PhasePlane's PSK n-Ary and is
+    /// copied into every derived document, so a QAM order there would open PhasePlane as
+    /// PSK-16 / PSK-32; the family lives in the operation's `isd.kind` demodulation hint —
+    /// and for n-Ary 1 (carrier only).
+    pub fn output_n_ary(&self) -> Option<u32> {
+        match self.kind {
+            ConstellationKind::Psk => (self.n_ary >= 2).then_some(self.n_ary),
+            ConstellationKind::Pi4Dqpsk => Some(4),
+            ConstellationKind::Qam16 | ConstellationKind::Qam32 | ConstellationKind::Qam64 => None,
+        }
+    }
+
     /// Mode label, e.g. `"AM + X^8"`.
     pub fn mode_label(&self) -> String {
         match (self.am, self.xn) {
@@ -227,6 +250,11 @@ const XN_HALF_WINDOW: usize = 32;
 /// X^N criterion of QAM needs a roughly open eye for its phase reference (without it 5 of 12
 /// records of the §13.2 channel stalled at ≈ 10 dB).
 pub const QAM_XN_WARMUP_STEPS: usize = 2;
+
+/// A Step improves on the MER (or the cost) only by more than this, dB: Auto's stop rule
+/// ([`IsdSession::auto`]) and the blind stage's convergence before the switch to
+/// decision-directed LMS.
+const PROGRESS_DB: f64 = 0.05;
 
 /// A user Step that ends this many dB below the best MER so far is rolled back.
 pub const ROLLBACK_DB: f64 = 0.1;
@@ -902,14 +930,28 @@ impl IsdSession {
         let was_warm = self.warmup > 0;
         self.warmup = self.warmup.saturating_sub(1);
         self.update_qam_omega();
-        let y = normalized(&self.outputs(&self.w));
-        let (_, mer) = self.track(&y);
+        let mut y = normalized(&self.outputs(&self.w));
+        let (_, mut mer) = self.track(&y);
+        // The blind stage has converged: a Step of the blind criterion itself (not the last AM
+        // warm-up Step of QAM in X^N mode, which would compare the warm-up with itself) whose
+        // MER is no new best by PROGRESS_DB over the previous Step's (or the MER before
+        // correction). A Step that lowered the MER counts too (a flickering MER: Auto's stop
+        // rule would end the blind stage there as well); DD then starts from the best taps.
+        let prev = self.history.last().map_or(self.mer_before, |h| h.mer_db);
+        let converged = !was_warm && mer < prev + PROGRESS_DB;
         if self.p.improved
             && !self.dd
             && self.warmup == 0
             && !self.c.is_unmodulated()
-            && mer >= 10.0 * f64::from(self.c.order()).log10() + 6.0
+            && mer >= self.dd_switch_db()
+            && (converged || mer >= self.reliable_db())
         {
+            if self.best.1 > mer && !self.best.0.is_empty() {
+                self.w = self.best.0.clone();
+                self.update_qam_omega();
+                y = normalized(&self.outputs(&self.w));
+                mer = self.track(&y).1;
+            }
             self.dd = true;
             self.mu = self.p.mu;
         }
@@ -1017,7 +1059,7 @@ impl IsdSession {
             let st = self.step_inner(&p)?.step;
             self.history.push(st);
             let better = top.is_none_or(|(mer, cost, dd)| {
-                st.dd != dd || st.mer_db > mer + 0.05 || st.cost_db < cost - 0.05
+                st.dd != dd || st.mer_db > mer + PROGRESS_DB || st.cost_db < cost - PROGRESS_DB
             });
             top = Some(match top {
                 // A new stage: its cost is on another scale.
@@ -1272,11 +1314,27 @@ impl IsdSession {
         Ok((sig, df))
     }
 
+    /// MER (dB) at which the improved algorithm switches to decision-directed LMS: the
+    /// PhasePlane equalizer's CMA → LMS threshold
+    /// ([`phaseplane::equalizer::dd_switch_db`]; PSK-8 11.9, QAM-16 13.5, QAM-32 16.5 dB).
+    pub fn dd_switch_db(&self) -> f64 {
+        phaseplane::equalizer::dd_switch_db(&self.c)
+    }
+
+    /// `10·log10(order) + 6` dB (PSK-8 15 dB, QAM-16 18 dB, QAM-32 21 dB): decisions almost
+    /// free of errors ([`Self::decisions_reliable`]); from here the improved algorithm switches
+    /// to decision-directed LMS without waiting for the blind stage to converge.
+    fn reliable_db(&self) -> f64 {
+        10.0 * f64::from(self.c.order()).log10() + 6.0
+    }
+
     /// The corrector's decisions are reliable: its best MER reaches `10·log10(order) + 6` dB
-    /// (the level at which the improved algorithm switches to decision-directed LMS; PSK-8
-    /// 15 dB, QAM-16 18 dB).
+    /// (PSK-8 15 dB, QAM-16 18 dB), enough to trust its PLL's residual carrier for the
+    /// demodulation of the corrected signal. Stricter than [`Self::dd_switch_db`], from which
+    /// the improved algorithm switches to decision-directed LMS once the blind stage has
+    /// converged.
     pub fn decisions_reliable(&self) -> bool {
-        !self.c.is_unmodulated() && self.best.1 >= 10.0 * f64::from(self.c.order()).log10() + 6.0
+        !self.c.is_unmodulated() && self.best.1 >= self.reliable_db()
     }
 
     /// PhasePlane `Start` with the corrector on (`Corr-ON`, SA help item29: after the Auto
@@ -1969,6 +2027,29 @@ fn residual_freq(y: &[C64], m: u32) -> f64 {
 mod tests {
     use super::*;
 
+    /// The n-Ary an output document records: PSK n-Ary ≥ 2, 4 for π/4-DQPSK, none for QAM
+    /// (PhasePlane would take a QAM order as a PSK n-Ary) and n-Ary 1.
+    #[test]
+    fn output_n_ary_per_kind() {
+        let p = |kind, n_ary| IsdParams {
+            kind,
+            n_ary,
+            ..IsdParams::default()
+        };
+        for n in [2, 4, 8, 16] {
+            assert_eq!(p(ConstellationKind::Psk, n).output_n_ary(), Some(n));
+        }
+        assert_eq!(p(ConstellationKind::Psk, 1).output_n_ary(), None);
+        assert_eq!(p(ConstellationKind::Pi4Dqpsk, 2).output_n_ary(), Some(4));
+        for k in [
+            ConstellationKind::Qam16,
+            ConstellationKind::Qam32,
+            ConstellationKind::Qam64,
+        ] {
+            assert_eq!(p(k, 16).output_n_ary(), None, "{k:?}");
+        }
+    }
+
     #[test]
     fn residual_frequency_of_rotating_qpsk() {
         let om = 0.01;
@@ -2456,6 +2537,18 @@ mod tests {
     /// [`clean_qam`] with the signal's carrier `offset` Hz above the session's and rotated by
     /// `rot` rad.
     fn qam_session(kind: ConstellationKind, nd: u32, offset: f64, rot: f64) -> IsdSession {
+        qam_session_snr(kind, nd, offset, rot, 35.0)
+    }
+
+    /// [`qam_session`] at the full-band S/N `snr` dB (Es/N0 ≈ `snr` + 10 dB: complex, 10
+    /// samples per symbol).
+    fn qam_session_snr(
+        kind: ConstellationKind,
+        nd: u32,
+        offset: f64,
+        rot: f64,
+        snr: f64,
+    ) -> IsdSession {
         let gc = match kind {
             ConstellationKind::Qam32 => sa_gen::Constellation::Qam32,
             _ => sa_gen::Constellation::Qam16,
@@ -2471,7 +2564,7 @@ mod tests {
             complex: true,
             seed: 21,
         };
-        let Samples::Complex(x) = sa_gen::add_awgn(&sa_gen::shaped(&p), 35.0, 22) else {
+        let Samples::Complex(x) = sa_gen::add_awgn(&sa_gen::shaped(&p), snr, 22) else {
             unreachable!("complex signal")
         };
         let r = Complex32::from_polar(1.0, rot as f32);
@@ -2487,6 +2580,76 @@ mod tests {
             ..IsdParams::default()
         };
         IsdSession::new(&sig, &Selection::default(), &ip, &sa_dsp::no_progress).unwrap()
+    }
+
+    /// The last AM warm-up Step of QAM in X^N mode is no converged blind stage: below
+    /// `10·log10(order) + 6` dB the switch to DD waits for a Step of the X^N criterion itself.
+    #[test]
+    fn warm_up_end_does_not_switch_to_dd() {
+        let mut s = qam_session_snr(ConstellationKind::Qam16, 4, 0.0, 0.0, SNR_16DB);
+        assert_eq!(s.warmup, QAM_XN_WARMUP_STEPS);
+        for _ in 0..QAM_XN_WARMUP_STEPS {
+            let st = s.step_inner(&sa_dsp::no_progress).unwrap().step;
+            s.history.push(st);
+            assert!(
+                st.mer_db >= s.dd_switch_db() && st.mer_db < s.reliable_db(),
+                "{st:?}"
+            );
+            assert!(!s.dd, "{st:?}");
+        }
+        assert_eq!(s.warmup, 0);
+    }
+
+    /// Full-band S/N of [`qam_session_snr`] for a QAM-16 MER of ≈ 16 dB, between the DD
+    /// switch (13.5 dB) and `10·log10(16) + 6` = 18 dB.
+    const SNR_16DB: f64 = 6.0;
+
+    /// A Step that lowers the MER at or above the threshold ends the blind stage (as Auto's
+    /// stop rule would), and DD starts from the best taps, not from the worse current ones.
+    #[test]
+    fn dd_switch_on_a_down_step_starts_from_the_best_taps() {
+        let mut s = qam_session_snr(ConstellationKind::Qam16, 4, 0.0, 0.0, SNR_16DB);
+        s.set_mode(true, false, 4, false);
+        for _ in 0..3 {
+            s.step();
+        }
+        assert!(!s.dd);
+        let (best_w, best) = s.best.clone();
+        let thr = s.dd_switch_db();
+        assert!(
+            best >= thr + 1.0 && best < s.reliable_db(),
+            "best {best:.2}, threshold {thr:.2}"
+        );
+        // Worse taps, still above the threshold.
+        let wn = best_w.iter().map(|v| v.norm_sqr()).sum::<f64>().sqrt();
+        let (mut w, mut mer) = (best_w.clone(), best);
+        for k in 1..100 {
+            w = best_w
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    let d = C64::new((i * 7 % 5) as f64 - 2.0, (i * 3 % 4) as f64 - 1.5);
+                    v + d * (0.002 * k as f64 * wn)
+                })
+                .collect();
+            mer = s.track(&normalized(&s.outputs(&w))).1;
+            if mer < best - 0.4 {
+                break;
+            }
+        }
+        assert!(
+            mer >= thr && mer < best - 0.4,
+            "perturbed {mer:.2}, best {best:.2}"
+        );
+        s.w = w;
+        s.p.improved = true;
+        // No real blind progress within the Step: its MER stays the perturbed one.
+        s.mu = 1e-12;
+        s.mu_cap = 0.0;
+        let st = s.step_inner(&sa_dsp::no_progress).unwrap().step;
+        assert!(s.dd, "{st:?}");
+        assert_eq!(s.w, best_w);
+        assert!(st.mer_db >= best - 0.05, "{st:?}, best {best:.2}");
     }
 
     /// MER (dB) of `y` decided at the best fixed rotation (1° grid).

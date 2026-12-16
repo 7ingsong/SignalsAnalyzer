@@ -254,3 +254,38 @@ fn isd_correct_operation_creates_a_document() {
         .unwrap_err();
     assert!(e.to_string().contains("Br"), "{e}");
 }
+
+/// `sa op isd-correct` records the same n-Ary as the app's ISD output
+/// ([`IsdParams::output_n_ary`]): the PSK n-Ary it ran with; QAM keeps the parent's (the
+/// family is the `isd.kind` hint), and every derived document copies it.
+#[test]
+fn isd_correct_operation_records_the_n_ary() {
+    let s = multipath(Constellation::Psk8, 1800.0, 21);
+    let mut parent = SignalParams::default();
+    parent.set_baud_rate(Some(BR), ParamSource::Adp);
+    parent.set_carrier(Some(1800.0), ParamSource::Measured);
+    parent.n_ary = Some(2);
+    for (args, want) in [
+        (vec![("n_ary", "8")], Some(8)),
+        (vec![], Some(2)),
+        (vec![("constellation", "qam16")], Some(2)),
+        (vec![("constellation", "pi4dqpsk")], Some(4)),
+    ] {
+        let mut kv: Vec<(String, String)> = vec![("steps".into(), "1".into())];
+        kv.extend(args.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        let op = Operation::parse("isd-correct", &kv).unwrap();
+        let d = op
+            .apply(&s, &Selection::default(), &parent, &no_progress)
+            .unwrap();
+        assert_eq!(d.params.n_ary, want, "{args:?}");
+        let c = Operation::new(OpKind::Copy)
+            .apply(
+                &d.signal,
+                &Selection::default().with_time(0, d.signal.samples.len() / 2),
+                &d.params,
+                &no_progress,
+            )
+            .unwrap();
+        assert_eq!(c.params.n_ary, want, "Copy of {args:?}");
+    }
+}

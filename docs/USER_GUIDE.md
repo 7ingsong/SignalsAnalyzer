@@ -1635,7 +1635,12 @@ tabs:
     symbol 0 is the first whole symbol after the selection start, so a preamble before the
     search start can be stepped through and played. The current symbol, First / Last and the
     symbol zoom keep pointing at the same symbols, and the values and constellations (and a
-    rotation found by Sync to pilot / Auto) are the same on the symbols both analyses share. Kept in sessions; screenshot mode:
+    rotation found by Sync to pilot / Auto) are the same on the symbols both analyses share.
+    The channels themselves are still found on the symbols from the start of the search, so a
+    noise lead-in does not change them, except when fewer than 2 of the analysed symbols lie
+    from the search start on (a lead-in of 1999 symbols or more fills the 2000-symbol limit):
+    then they are found on the symbols from the selection start, lead-in included, and can
+    differ. Kept in sessions; screenshot mode:
     `--demod from_selection=1`. `sa ofdm channels` always works from the start of the
     selection.
   * **Auto without pilots: Auto (blind)** (GitHub #35; not in SA). A QAM constellation needs
