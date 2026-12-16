@@ -1416,7 +1416,11 @@ on the scales of the sonogram and WaveForm; a left-drag in the raster
 (also on a marker's line) sets a new pair. A fixed (red) marker does not move: a drag in the
 raster, also between the two ▼, then puts the other marker at the time under the pointer.
 Dragged together, the pair stops when the earlier ▼ reaches the left edge or the later ▼ the
-right edge (exactly on it, as a single ▼ below), and at the ends of the record. WaveForm and the sonogram
+right edge — it stops exactly on the edge, the same way a single ▼ does (see the next
+paragraph) — and at the ends of the record. This works when the two ▼ are shown in order
+(the later one to the right of the earlier one) and less than one line apart: a pair that
+wraps round the edge, has a ▼ outside a zoomed view, or spans a whole line (dT = TS, the ▼
+on both edges) is not moved by its middle — drag one ▼ instead. WaveForm and the sonogram
 show the same markers. **Info** (the check box at the right of the top row, as in SA; one
 setting with the WaveForm mode's Info) shows `dT`, `S = 1/dT` and `TSs = 1/TS`.
 

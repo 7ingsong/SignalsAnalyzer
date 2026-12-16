@@ -24,6 +24,8 @@ struct Rig {
     marks: VmwMarkers,
     out: VmwOut,
     cursor: CursorIcon,
+    /// Modifiers held in the next frames.
+    mods: Modifiers,
 }
 
 fn btn(pos: Pos2, pressed: bool) -> Event {
@@ -64,6 +66,7 @@ impl Rig {
             marks,
             out: VmwOut::default(),
             cursor: CursorIcon::Default,
+            mods: Modifiers::NONE,
         };
         r.settle();
         r
@@ -83,8 +86,9 @@ impl Rig {
             .filter(|d| *d > 0.0)
     }
 
-    fn frame(&mut self, events: Vec<Event>) {
+    fn frame(&mut self, mut events: Vec<Event>) {
         self.time += 0.05;
+        events.insert(0, Event::ModifiersChanged(self.mods));
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))),
             time: Some(self.time),
@@ -448,4 +452,118 @@ fn v18_no_between_when_dt_exceeds_ts() {
     let mut r = Rig::in_row0(start, 0.3, 1.6, false);
     let band = r.band();
     assert_ne!(r.hover(pos2(r.x(0.45), band)), CursorIcon::Grab);
+}
+
+/// V-18 review: a wrapped pair (the later ▼ drawn left of the earlier one, V-7) is not
+/// grabbed between, on either side of the wrap: no grab cursor, and a drag there does not
+/// translate the pair (it sets a new one, as before), so no ▼ passes an edge.
+#[test]
+fn v18_wrapped_pair_is_not_grabbed() {
+    // Earlier ▼ at column 0.8, dT = 0.5 TS: the later one drawn at 0.3.
+    let mut r = Rig::in_row0(0.5, 0.8, 1.3, false);
+    let (a, b) = r.span();
+    let band = r.band();
+    for c in [0.1, 0.9] {
+        assert_ne!(r.hover(pos2(r.x(c), band)), CursorIcon::Grab, "column {c}");
+    }
+    for (c, dx) in [(0.1, -0.09), (0.1, 0.1), (0.9, 0.09), (0.9, -0.1)] {
+        let mut r = Rig::in_row0(0.5, 0.8, 1.3, false);
+        let w = r.rect().width();
+        let p0 = pos2(r.x(c), band);
+        r.drag(p0, p0 + vec2(dx * w, 0.0));
+        let (a2, b2) = r.span();
+        assert!(
+            (b2 - a2 - (b - a)).abs() > 1.0,
+            "column {c}, dx {dx}: a new pair, not the pair moved ({a2}..{b2})"
+        );
+    }
+}
+
+/// V-18 review: with dT = TS on both edges (after an edge snap, As time N = 1) the pair is not
+/// grabbed between (it could not move): no grab cursor; a drag sets a new pair as before.
+#[test]
+fn v18_dt_equal_ts_is_not_grabbed() {
+    let start = 0.5;
+    let a = start * SR;
+    let b = (start + TS) * SR;
+    let mut r = Rig::new(start, marks_at(a, b, None));
+    let band = r.band();
+    assert_ne!(r.hover(pos2(r.x(0.5), band)), CursorIcon::Grab);
+    let p0 = pos2(r.x(0.5), band);
+    r.drag(p0, p0 + vec2(60.0, 0.0));
+    let (a2, b2) = r.span();
+    assert!(b2 - a2 < 0.5 * TS * SR, "a new short pair: {a2}..{b2}");
+}
+
+/// V-18 with V-11: in a view of two lines (several copies of each ▼) a drag between a pair of
+/// copies moves both by the drag's share of the view; dragged right, the pair stops when the
+/// rightmost copy of the later ▼ reaches the right edge (a line boundary there), dT kept.
+/// Zoomed in, the earlier ▼ stops on the left edge's column.
+#[test]
+fn v18_zoomed_views() {
+    let start = 0.5;
+    let mut r = Rig::in_row0(start, 0.3, 0.6, false);
+    r.p.set_x_view(0.0, 2.0);
+    r.settle();
+    let (a, b) = r.span();
+    let band = r.band();
+    let w = f64::from(r.rect().width());
+    // Copies: earlier at 0.15 W and 0.65 W, later at 0.3 W and 0.8 W.
+    let x = |c: f64, r: &Rig| r.rect().left() + (c * w) as f32;
+    assert_eq!(r.hover(pos2(x(0.72, &r), band)), CursorIcon::Grab);
+    assert_eq!(r.hover(pos2(x(0.22, &r), band)), CursorIcon::Grab);
+    let p0 = pos2(x(0.72, &r), band);
+    r.drag(p0, p0 + vec2((0.1 * w) as f32, 0.0));
+    let (a2, b2) = r.span();
+    assert_eq!(b2 - a2, b - a, "dT kept");
+    let want = 0.2 * TS * SR;
+    assert!((a2 - a - want).abs() <= 1.0, "moved {} vs {want}", a2 - a);
+    // Far right: the copy at 0.9 W stops on the right edge (column 0 of a line).
+    let p0 = pos2(x(0.85, &r), band);
+    r.drag(p0, p0 + vec2((0.5 * w) as f32, 0.0));
+    let (a3, b3) = r.span();
+    assert!(((b3 - a3) - (b - a)).abs() / SR < 1e-9, "dT kept");
+    let cb = marker_column(b3 / SR, start, TS);
+    assert!(cb.min(1.0 - cb) < 1e-9, "later ▼ on a line boundary: {cb}");
+    // Zoomed in: columns 0.25…0.75 shown.
+    let mut r = Rig::in_row0(start, 0.3, 0.6, false);
+    r.p.set_x_view(0.25, 0.5);
+    r.settle();
+    let (a, b) = r.span();
+    let w = f64::from(r.rect().width());
+    let p0 = pos2(r.rect().left() + (0.4 * w) as f32, band);
+    assert_eq!(r.hover(p0), CursorIcon::Grab);
+    r.drag(p0, p0 - vec2((0.6 * w) as f32, 0.0));
+    let (a2, b2) = r.span();
+    assert!(((b2 - a2) - (b - a)).abs() / SR < 1e-9, "dT kept");
+    let ca = marker_column(a2 / SR, start, TS);
+    assert!(
+        (ca - 0.25).abs() < 1e-9,
+        "earlier ▼ on the left edge's column: {ca}"
+    );
+    // The later ▼ off the zoomed view: no grab between.
+    let mut r = Rig::in_row0(start, 0.3, 0.9, false);
+    r.p.set_x_view(0.25, 0.5);
+    r.settle();
+    let w = r.rect().width();
+    assert_ne!(
+        r.hover(pos2(r.rect().left() + 0.5 * w, band)),
+        CursorIcon::Grab
+    );
+}
+
+/// V-18 / V-12: Shift + press between the ▼ still sets row markers; the V markers stay.
+#[test]
+fn v18_shift_between_sets_row_markers() {
+    let mut r = Rig::in_row0(0.5, 0.3, 0.6, false);
+    let span = r.span();
+    let band = r.band();
+    r.mods = Modifiers::SHIFT;
+    let p0 = pos2(r.x(0.45), band);
+    assert_ne!(r.hover(p0), CursorIcon::Grab);
+    r.drag(p0, p0 + vec2(40.0, 60.0));
+    r.mods = Modifiers::NONE;
+    r.frame(Vec::new());
+    assert_eq!(r.span(), span, "V markers unchanged");
+    assert!(r.p.row_markers().is_some(), "row markers set");
 }

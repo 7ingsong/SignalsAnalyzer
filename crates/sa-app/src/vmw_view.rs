@@ -319,8 +319,9 @@ enum DragKind {
     },
     /// V-18: both markers grabbed between their ▼ in the top band move by the same amount
     /// (dT kept): `orig` = their refined positions at the press (samples, in the order of
-    /// the span), `xs0` / `xe0` = the screen x of the earlier / later ▼ of the grabbed pair
-    /// at the press (the copies left and right of the press).
+    /// the span), `xs0` = the screen x of the leftmost drawn copy of the earlier ▼ and `xe0`
+    /// of the rightmost drawn copy of the later ▼ at the press (the copies that reach an
+    /// edge first).
     MoveBoth {
         orig: (f64, f64),
         xs0: f32,
@@ -2163,11 +2164,17 @@ impl VmwPanel {
 
     /// V-18 (U-5 of the sonogram and WF): whether `p` lies in the ▼ band at the top of the
     /// raster strictly between the two V markers (a ▼ itself is checked first by the caller,
-    /// [`Self::hit_marker`]): the later marker at most one line after the earlier one
-    /// (`0 < dT ≤ TS`, so the pair is drawn in one line, V-15) and no locked marker in the
-    /// pair (U-13: a locked marker never moves; as in WF a press there then sets the pair
-    /// (locked, the time under the pointer)). Returns the screen x of the earlier and the
-    /// later ▼ of the pair around `p` (either may lie outside the raster).
+    /// [`Self::hit_marker`]), offered only where the pair can move as a unit:
+    /// * the later marker less than one line after the earlier one (`0 < dT < TS`; with
+    ///   dT = TS the two ▼ sit on both edges and could not move without one passing an edge);
+    /// * the two ▼ around `p` both drawn in the view, the later right of the earlier (not
+    ///   wrapped, V-7: a wrapped pair, or one whose ▼ is off screen, is not grabbed between —
+    ///   one ▼ would have to cross an edge);
+    /// * no locked marker in the pair (U-13: a locked marker never moves; as in WF a press
+    ///   there then sets the pair (locked, the time under the pointer)).
+    ///
+    /// Returns the screen x of the leftmost drawn copy of the earlier ▼ and of the rightmost
+    /// drawn copy of the later ▼ (V-11: a view of several lines draws several copies).
     fn v_between(&self, p: egui::Pos2, rect: egui::Rect, marks: VmwMarkers) -> Option<(f32, f32)> {
         if p.y < rect.top()
             || p.y > rect.top() + tri().band()
@@ -2184,17 +2191,25 @@ impl VmwPanel {
         }
         let (s, e) = (a.min(b) / self.sr, a.max(b) / self.sr);
         let d = (e - s) / ts;
-        if !(d > EDGE_EPS && d <= 1.0 + EDGE_EPS) {
+        if !(d > EDGE_EPS && d < 1.0 - EDGE_EPS) {
             return None;
         }
         let r = (self.line_offset(p.x, rect) - marker_column(s, self.start_s, ts)).rem_euclid(1.0);
         if !(r > 0.0 && r < d) {
             return None;
         }
-        // Points per line of the view (V-11).
+        // Points per line of the view (V-11): the copies of the two ▼ around `p`.
         let wl = f64::from(rect.width()) / self.xv.1;
         let xs0 = p.x - (r * wl) as f32;
-        Some((xs0, xs0 + (d * wl) as f32))
+        let xe0 = xs0 + (d * wl) as f32;
+        if xs0 < rect.left() - 0.5 || xe0 > rect.right() + 0.5 {
+            return None;
+        }
+        let [ca, cb] = self.pair_xs((a, b), rect);
+        let (cs, ce) = if a <= b { (ca, cb) } else { (cb, ca) };
+        let xs_min = cs.into_iter().fold(xs0, f32::min);
+        let xe_max = ce.into_iter().fold(xe0, f32::max);
+        Some((xs_min, xe_max))
     }
 
     /// Where both V markers dragged between their ▼ land (V-18), in samples, in the order of
@@ -2202,8 +2217,10 @@ impl VmwPanel {
     /// samples nearest to `shift` (so dT and their sub-sample refinements, U-23, are kept);
     /// as a single ▼ (V-15) the earlier one moving left stops on the left edge and the later
     /// one moving right on the right edge (exactly on that edge's column, both moved by the
-    /// same sub-sample amount); the pair stops at the record's ends, dT kept. `xs` = the
-    /// screen x of the earlier / later ▼ at the press, `px` = the pointer's x now.
+    /// same sub-sample amount) — decided by the drawn copy that reaches the edge first, so no
+    /// ▼ of the pair passes an edge; the pair stops at the record's ends, dT kept. `xs` = the
+    /// screen x of the leftmost drawn earlier ▼ / the rightmost drawn later ▼ at the press
+    /// ([`Self::v_between`]), `px` = the pointer's x now.
     fn move_both_target(
         &self,
         d: &MarkDrag,
@@ -2218,9 +2235,9 @@ impl VmwPanel {
         let (lo, hi) = (a.min(b), a.max(b));
         let dx = px - d.press_x;
         let (xs, xe) = (xs0 + dx, xe0 + dx);
-        let delta = if dx < 0.0 && xs0 >= rect.left() - 0.5 && xs <= rect.left() + SNAP_EDGE {
+        let delta = if dx < 0.0 && xs <= rect.left() + SNAP_EDGE {
             self.edge_target(d, lo + shift, xs, None, rect) - lo
-        } else if dx > 0.0 && xe0 <= rect.right() + 0.5 && xe >= rect.right() - SNAP_EDGE {
+        } else if dx > 0.0 && xe >= rect.right() - SNAP_EDGE {
             self.edge_target(d, hi + shift, xe, None, rect) - hi
         } else {
             shift.round()
