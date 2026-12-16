@@ -795,12 +795,11 @@ fn oqpsk_afc() -> Afc {
     }
 }
 
-/// BUG (P-12 regression on offset QPSK): OQPSK has no cyclic feature at Br, so the AFC takes
-/// the fallback comb pick (coarse estimate + prior) — which no longer has the near-edge gates
-/// the check replaced. Near the edge of the ±0.225·Br search it now takes the sideline Br/4
-/// off. These records were all right before the change (fa8fb0d): over a sweep of 360
-/// near-edge OQPSK records (α 0.2 / 0.35 / 0.5, Es/N0 10 / 15 / 20 dB, ±0.17…0.223·Br) the
-/// wrong members went 0 → 31. P-12 says "otherwise the comb pick works as before".
+/// P-12 regression guard (offset QPSK): OQPSK has no cyclic feature at Br, so the AFC takes
+/// the fallback comb pick (coarse estimate + prior), which must keep the near-edge gates of
+/// the first #27 fix ("otherwise the comb pick works as before"). Without them (5762987) these
+/// records took the sideline Br/4 off — 31 of 360 near-edge OQPSK records against 0 with
+/// fa8fb0d; fixed in dca7396 (0 of 360, `slow_pp27c_tester_frontends.rs`).
 #[test]
 fn offset_qpsk_near_edge_no_wrong_member() {
     let mut fails = Vec::new();

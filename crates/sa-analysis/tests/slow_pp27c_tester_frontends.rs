@@ -15,6 +15,9 @@
 //! 8 dB after the lead-in (the burst only ≈ 1 dB over the noise per sample: no onset found,
 //! the X^4 block half noise), the same before. P-12: no wrong comb member, and right at least
 //! as often as before; the bars keep a small margin.
+//!
+//! `fallback_near_edge_no_worse_than_before_the_check`: 540 near-edge records without a
+//! cyclic feature (offset QPSK, a brick-wall band) fail no more often than before the check.
 
 use rayon::prelude::*;
 use sa_analysis::phaseplane::{self, ConstellationKind, DemodParams, PllSpeed};
@@ -208,4 +211,143 @@ fn afc_comb_member_through_every_front_end() {
         "right: {} (measured 715; before the check 692)",
         tot[0]
     );
+}
+
+/// QPSK `df` Hz from `FC` (I/Q, 9.6 kHz, RRC `alpha`, 4000 symbols), offset QPSK or cut to
+/// |f − carrier| < Br/2 by a brick wall (no excess band), `add_awgn` at Es/N0 `snr`: the AFC's
+/// offset (Offset On for OQPSK).
+fn fallback_case(oqpsk: bool, df: f64, seed: u64, alpha: f64, snr: f64) -> Option<f64> {
+    let sr = 9600.0;
+    let p = sa_gen::ShapedParams {
+        constellation: G::Qpsk,
+        pulse: Pulse::rrc(alpha),
+        sample_rate: sr,
+        carrier: FC + df,
+        baud: BR,
+        len: SYMBOLS * 8,
+        amp: 0.3,
+        complex: true,
+        seed,
+    };
+    let x = if oqpsk {
+        sa_gen::shaped_with(
+            &p,
+            &sa_gen::ShapedExtra {
+                q_offset: true,
+                ..Default::default()
+            },
+        )
+    } else {
+        let Samples::Complex(v) = sa_gen::shaped(&p) else {
+            unreachable!()
+        };
+        brick_wall(&v, sr, FC + df, 0.5 * BR).into()
+    };
+    let x = sa_gen::add_awgn(&x, snr - 10.0 * 8f64.log10(), seed ^ 0x5eed);
+    let dp = DemodParams {
+        carrier: FC,
+        br: BR,
+        n_ary: 4,
+        rrc: Some(alpha),
+        pll: PllSpeed::Medium,
+        offset: if oqpsk {
+            phaseplane::OffsetMode::On
+        } else {
+            phaseplane::OffsetMode::Off
+        },
+        max_symbols: 1,
+        ..DemodParams::default()
+    };
+    phaseplane::demodulate(
+        &Signal::new(x, sr, "fallback"),
+        &Selection::default(),
+        &dp,
+        &sa_dsp::no_progress,
+    )
+    .unwrap()
+    .stats
+    .afc_offset_hz
+}
+
+/// `x` cut to |f − centre| < half by zeroing FFT bins (over the whole record).
+fn brick_wall(x: &[Complex32], sr: f64, centre: f64, half: f64) -> Vec<Complex32> {
+    use rustfft::FftPlanner;
+    use rustfft::num_complex::Complex;
+    let n = x.len();
+    let mut v: Vec<Complex<f64>> = x
+        .iter()
+        .map(|c| Complex::new(f64::from(c.re), f64::from(c.im)))
+        .collect();
+    let mut pl = FftPlanner::<f64>::new();
+    pl.plan_fft_forward(n).process(&mut v);
+    for (k, c) in v.iter_mut().enumerate() {
+        let f = if k <= n / 2 {
+            k as f64
+        } else {
+            k as f64 - n as f64
+        } * sr
+            / n as f64;
+        if (f - centre).abs() >= half {
+            *c = Complex::new(0.0, 0.0);
+        }
+    }
+    pl.plan_fft_inverse(n).process(&mut v);
+    v.iter()
+        .map(|c| Complex32::new((c.re / n as f64) as f32, (c.im / n as f64) as f32))
+        .collect()
+}
+
+/// P-12: without a cyclic feature (offset QPSK; a band without excess band) the comb pick
+/// works as before the check. Near-edge sweeps (±0.17…0.223·Br): 360 OQPSK records (roll-off
+/// 0.2 / 0.35 / 0.5, Es/N0 10 / 15 / 20 dB, 4 seeds) and 180 brick-wall QPSK records
+/// (Es/N0 10 / 20 dB, 3 seeds). Bar: no more failures (wrong member or otherwise wrong) than
+/// fa8fb0d (before the check), record for record measured equal after dca7396: OQPSK 0
+/// (with 5762987, before the gates were restored on the fallback path: 31 wrong members),
+/// brick wall 6 wrong members (Es/N0 20 dB, roll-off 0.2 / 0.35).
+#[test]
+fn fallback_near_edge_no_worse_than_before_the_check() {
+    const DFS: [f64; 10] = [
+        -268.0, -255.0, -241.0, -226.0, -212.0, 207.0, 219.0, 233.0, 246.0, 262.0,
+    ];
+    let mut jobs = Vec::new();
+    for alpha in ALPHAS {
+        for snr in [10.0, 15.0, 20.0] {
+            for df in DFS {
+                for seed in 10..14u64 {
+                    jobs.push((true, df, seed + (snr as u64) * 100, alpha, snr));
+                }
+            }
+        }
+        for snr in [10.0, 20.0] {
+            for df in DFS {
+                for seed in 20..23u64 {
+                    jobs.push((false, df, seed + (snr as u64) * 100, alpha, snr));
+                }
+            }
+        }
+    }
+    let res: Vec<_> = jobs
+        .par_iter()
+        .map(|&(oq, df, seed, alpha, snr)| {
+            let a = fallback_case(oq, df, seed, alpha, snr);
+            let fail = !a.is_none_or(|v| (v - df).abs() <= 0.005 * BR + 1.0);
+            if fail {
+                println!("fail: OQPSK {oq} α {alpha} {snr} dB {df:+} seed {seed}: AFC {a:?}");
+            }
+            (oq, fail, a.is_none())
+        })
+        .collect();
+    let count = |oq: bool| res.iter().filter(|r| r.0 == oq && r.1).count();
+    let total = |oq: bool| res.iter().filter(|r| r.0 == oq).count();
+    let abst = res.iter().filter(|r| r.2).count();
+    let (fo, fb) = (count(true), count(false));
+    println!(
+        "OQPSK {fo} of {} failed, brick wall {fb} of {} failed, {abst} abstained",
+        total(true),
+        total(false)
+    );
+    assert_eq!(total(true), 360);
+    assert_eq!(total(false), 180);
+    assert!(fo == 0, "OQPSK failures {fo} (fa8fb0d: 0)");
+    assert!(fb <= 6, "brick-wall failures {fb} (fa8fb0d: 6)");
 }
