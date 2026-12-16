@@ -69,6 +69,7 @@ use sa_analysis::fsk::vmw::{self, Combine, RasterView};
 use sa_analysis::levels::Histogram;
 use sa_core::Signal;
 use sa_jobs::{JobHandle, JobOutcome};
+use sa_render::colormap::{LevelHandle, bipolar_drag, bipolar_levels, is_signed};
 use sa_render::{LevelMap, Palette};
 
 use crate::color_strip::{self, ColorStrip, StripAxis, StripScale};
@@ -645,8 +646,10 @@ impl VmwPanel {
             bound: false,
             bound_dt: None,
             bind_check: false,
-            palette: default_palette(false),
-            palette_chosen: false,
+            // Options ▸ Default palette ▸ VMW (U-35): a palette there is as if chosen (kept
+            // whatever the units, saved as such); Auto (SA) follows the units (V-14).
+            palette: crate::palette_defaults::vmw().unwrap_or(default_palette(false)),
+            palette_chosen: crate::palette_defaults::vmw().is_some(),
             levels: (0.0, 1.0),
             auto_levels: true,
             disp: None,
@@ -1061,6 +1064,7 @@ impl VmwPanel {
                 Some(p) => {
                     self.palette = p;
                     self.palette_chosen = true;
+                    self.palette_changed();
                 }
                 None => eprintln!("unknown VMW palette '{v}'"),
             },
@@ -1090,7 +1094,7 @@ impl VmwPanel {
                     self.update_display(r.ext, r.median);
                 }
                 if self.auto_levels && r.hist.is_some() {
-                    self.levels = auto_levels(r.q, r.ext);
+                    self.levels = self.auto_levels_of(r.q, r.ext);
                 }
                 self.raster = Some(r);
             }
@@ -1803,18 +1807,59 @@ impl VmwPanel {
             None,
             self.auto_levels,
         );
-        if r.palette {
-            self.palette_chosen = true;
-        }
         if r.manual || map != before {
-            self.levels = (from_d(map.bottom()), from_d(map.top()));
+            let new = (from_d(map.bottom()), from_d(map.top()));
+            // S-9: Bipolar keeps the levels symmetric about their centre at the press (zero on
+            // a signed source): the other line mirrors the dragged one, from the press levels
+            // and the grabbed line (never inferred from frame-to-frame deltas).
+            let handle = r.drag.and_then(|(g, m0)| {
+                let h = match g {
+                    color_strip::Grab::Top => LevelHandle::Top,
+                    color_strip::Grab::Bottom => LevelHandle::Bottom,
+                    color_strip::Grab::Both => LevelHandle::Both,
+                    color_strip::Grab::Axis => return None,
+                };
+                Some((h, (from_d(m0.bottom()), from_d(m0.top()))))
+            });
+            self.levels = match handle {
+                Some((h, start)) if self.palette == Palette::Bipolar => bipolar_drag(start, h, new),
+                _ => new,
+            };
             self.auto_levels = false;
         }
         if r.auto {
             self.auto_levels = true;
             if let Some(r) = &self.raster {
-                self.levels = auto_levels(r.q, r.ext);
+                self.levels = self.auto_levels_of(r.q, r.ext);
             }
+        }
+        if r.palette {
+            self.palette_chosen = true;
+            self.palette_changed();
+        }
+    }
+
+    /// The automatic levels (V-6) with the palette: Bipolar centres them on zero when the
+    /// raster's values cross it (S-9, [`bipolar_levels`]).
+    fn auto_levels_of(&self, q: (f32, f32), ext: (f32, f32)) -> (f32, f32) {
+        let l = auto_levels(q, ext);
+        if self.palette == Palette::Bipolar {
+            bipolar_levels(l, is_signed(q))
+        } else {
+            l
+        }
+    }
+
+    /// A new palette: automatic levels follow it (Bipolar's are centred on zero, the others'
+    /// are the plain quantiles again); manual levels switched to Bipolar on a signed raster
+    /// become `±max(|Bottom|, |Top|)` (S-9).
+    fn palette_changed(&mut self) {
+        let Some(r) = &self.raster else { return };
+        let (q, ext) = (r.q, r.ext);
+        if self.auto_levels {
+            self.levels = self.auto_levels_of(q, ext);
+        } else if self.palette == Palette::Bipolar {
+            self.levels = bipolar_levels(self.levels, is_signed(q));
         }
     }
 
@@ -2876,6 +2921,210 @@ mod tests {
         (rect, rect.top() + 18.0 + 6.0 + 4.0, rect.bottom() - 4.0)
     }
 
+    /// A keyed signal with values `lo` / `hi` (bits of 100 samples, a third at `hi`).
+    fn keyed_between(n: usize, lo: f32, hi: f32) -> Signal {
+        let x: Vec<f32> = (0..n)
+            .map(|k| if (k / 100) % 3 == 0 { hi } else { lo })
+            .collect();
+        Signal::new(x.into(), SR, "keyed")
+    }
+
+    /// Drag the Top line of the colour strip by `dy` points.
+    fn drag_top(h: &mut Harness, p: &mut VmwPanel, marks: VmwMarkers, dy: f32) {
+        let (strip, top_y, bot_y) = strip_rects(p);
+        let ax = p.strip.fallback.unwrap();
+        let (k, o) = p.disp.unwrap();
+        let t = p.levels().0.1;
+        let y = ax.y(((f64::from(t) - o) * f64::from(k)) as f32, top_y, bot_y);
+        let mut f = |ui: &mut egui::Ui| {
+            p.ui(ui, None, marks, true);
+        };
+        drag(
+            h,
+            pos2(strip.center().x, y),
+            pos2(strip.center().x, y + dy),
+            &mut f,
+        );
+    }
+
+    /// S-9: Bipolar on a signed raster centres the automatic levels on zero
+    /// (±max(|Bottom|, |Top|)); a drag of one line mirrors the other; Auto centres again; any
+    /// other palette has the plain quantiles; manual levels switched to Bipolar become
+    /// symmetric. On an unsigned raster Bipolar keeps the plain levels (Bottom blue, Top red).
+    #[test]
+    fn s9_bipolar_levels_on_the_raster() {
+        let rgb = |c: [u8; 4]| Color32::from_rgb(c[0], c[1], c[2]);
+        let lut = Palette::Bipolar.lut();
+        let marks = VmwMarkers::default();
+        let s = keyed_between(40_000, -1.0, 3.0);
+        let mut p = VmwPanel::new(1, &s, 0, Some(0.05), 0.0);
+        p.apply_kv("palette", "bipolar");
+        let mut h = Harness::new();
+        settle(&mut h, &mut p, None, marks);
+        let ((b, t), auto) = p.levels();
+        assert!(auto);
+        assert!((b + 3.0).abs() < 1e-3 && (t - 3.0).abs() < 1e-3, "{b} {t}");
+        assert_eq!(p.colour_of(0.0), rgb(lut[128]), "zero: the neutral middle");
+        assert_eq!(p.colour_of(3.0), rgb(lut[255]));
+        assert_eq!(p.colour_of(-3.0), rgb(lut[0]));
+        // Drag Top down: Bottom mirrors it about zero.
+        drag_top(&mut h, &mut p, marks, 30.0);
+        let ((b2, t2), auto) = p.levels();
+        assert!(!auto && t2 < t - 0.05, "{b2} {t2}");
+        assert!((b2 + t2).abs() < 1e-4, "symmetric: {b2} {t2}");
+        // Auto (the strip's Auto button): centred again.
+        let (strip, _, _) = strip_rects(&p);
+        let mut f = |ui: &mut egui::Ui| {
+            p.ui(ui, None, marks, true);
+        };
+        h.click(
+            pos2(strip.center().x, strip.top() + 9.0),
+            PointerButton::Primary,
+            &mut f,
+        );
+        drop(f);
+        let ((b3, t3), auto) = p.levels();
+        assert!(auto && (b3 + 3.0).abs() < 1e-3 && (t3 - 3.0).abs() < 1e-3);
+        // Another palette: the plain quantiles at once.
+        p.apply_kv("palette", "viridis");
+        let ((b4, t4), _) = p.levels();
+        assert!(
+            (b4 + 1.0).abs() < 1e-3 && (t4 - 3.0).abs() < 1e-3,
+            "{b4} {t4}"
+        );
+        settle(&mut h, &mut p, None, marks);
+        // Manual levels (a drag under Viridis) switched to Bipolar: ±max(|B|, |T|).
+        drag_top(&mut h, &mut p, marks, 20.0);
+        let ((b5, t5), auto) = p.levels();
+        assert!(
+            !auto && (b5 + 1.0).abs() < 1e-3 && t5 < 3.0 && t5 > 1.0,
+            "{b5} {t5}"
+        );
+        p.apply_kv("palette", "bipolar");
+        assert_eq!(p.levels(), ((-t5, t5), false));
+        // The right scroll bar shifts the centre (both lines move together).
+        let r = p.raster_rect();
+        settle(&mut h, &mut p, None, marks);
+        let mut f = |ui: &mut egui::Ui| {
+            p.ui(ui, None, marks, true);
+        };
+        h.click(
+            pos2(r.right() + ui_kit::BAR / 2.0, r.top() + 4.0),
+            PointerButton::Primary,
+            &mut f,
+        );
+        drop(f);
+        let ((b6, t6), _) = p.levels();
+        assert!(((t6 - b6) - 2.0 * t5).abs() < 1e-3 && t6 > t5, "{b6} {t6}");
+
+        // Unsigned raster (1 … 3): Bipolar keeps the quantiles.
+        let s = keyed_between(40_000, 1.0, 3.0);
+        let mut q = VmwPanel::new(2, &s, 0, Some(0.05), 0.0);
+        q.apply_kv("palette", "bipolar");
+        settle(&mut h, &mut q, None, marks);
+        let ((b, t), _) = q.levels();
+        assert!((b - 1.0).abs() < 1e-3 && (t - 3.0).abs() < 1e-3, "{b} {t}");
+        assert_eq!(q.colour_of(1.0), rgb(lut[0]));
+        assert_eq!(q.colour_of(3.0), rgb(lut[255]));
+    }
+
+    /// S-9 (review): a Bipolar drag of the Top or the Bottom line stays symmetric about zero
+    /// after every frame — drags in 5, 6 and 7 steps, with a frame without movement before
+    /// the release; the band between the lines shifts both (the centre moves).
+    #[test]
+    fn s9_bipolar_drag_symmetric_every_frame() {
+        let marks = VmwMarkers::default();
+        let s = keyed_between(40_000, -1.0, 3.0);
+        for (steps, which) in [(5, 0), (6, 1), (7, 0), (6, 2)] {
+            let mut p = VmwPanel::new(1, &s, 0, Some(0.05), 0.0);
+            p.apply_kv("palette", "bipolar");
+            let mut h = Harness::new();
+            settle(&mut h, &mut p, None, marks);
+            let ((b0, t0), _) = p.levels();
+            assert!((b0 + 3.0).abs() < 1e-3 && (t0 - 3.0).abs() < 1e-3);
+            let (strip, top_y, bot_y) = strip_rects(&p);
+            let ax = p.strip.fallback.unwrap();
+            let (k, o) = p.disp.unwrap();
+            let y_of = |v: f32| ax.y(((f64::from(v) - o) * f64::from(k)) as f32, top_y, bot_y);
+            // 0: Top down, 1: Bottom up, 2: the band between them (a shift).
+            let (from, dy) = match which {
+                0 => (y_of(t0), 40.0),
+                1 => (y_of(b0), -40.0),
+                _ => (0.5 * (y_of(t0) + y_of(b0)), -30.0),
+            };
+            let from = pos2(strip.center().x, from);
+            let to = from + egui::vec2(0.0, dy);
+            let btn = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let mut evs = vec![vec![Event::PointerMoved(from)], vec![btn(from, true)]];
+            for i in 1..=steps {
+                evs.push(vec![Event::PointerMoved(
+                    from + (to - from) * (i as f32 / steps as f32),
+                )]);
+            }
+            evs.push(Vec::new());
+            evs.push(vec![btn(to, false)]);
+            evs.push(Vec::new());
+            let mut moved = false;
+            for ev in evs {
+                h.frame(ev, &mut |ui| {
+                    p.ui(ui, None, marks, true);
+                });
+                let ((b, t), _) = p.levels();
+                moved |= (t - t0).abs() > 0.05 || (b - b0).abs() > 0.05;
+                if which == 2 {
+                    assert!(
+                        ((t - b) - 6.0).abs() < 1e-3,
+                        "shift keeps the range: {b} {t}"
+                    );
+                } else {
+                    assert!((b + t).abs() < 1e-4, "{steps} steps: {b} {t} not symmetric");
+                }
+            }
+            assert!(moved, "{steps} steps / {which}: the drag moved the levels");
+            if which == 2 {
+                let ((b, t), _) = p.levels();
+                assert!(b > b0 && t > t0, "band dragged up: both up, {b} {t}");
+            }
+        }
+    }
+
+    /// U-35: Options ▸ Default palette ▸ VMW — a palette there opens new panels with it, kept
+    /// whatever the units and saved as a choice; Auto (SA) is the V-14 rule; a session wins
+    /// over the default; panels already open keep theirs.
+    #[test]
+    fn u35_vmw_default_palette() {
+        let s = keyed(16_000);
+        let auto = VmwPanel::new(1, &s, 0, Some(0.05), 0.0);
+        assert_eq!(auto.palette(), Palette::SaVmwRed);
+        let auto_state = auto.session_state();
+        crate::palette_defaults::set_vmw(Some(Palette::Bipolar));
+        let mut p = VmwPanel::new(2, &s, 0, Some(0.05), 0.0);
+        assert_eq!(p.palette(), Palette::Bipolar);
+        p.set_hz_units(true);
+        assert_eq!(p.palette(), Palette::Bipolar, "kept on a Hz source");
+        assert_eq!(p.session_state().palette_default, Some(false));
+        assert_eq!(
+            auto.palette(),
+            Palette::SaVmwRed,
+            "an open panel keeps its own"
+        );
+        // A session saved with SA's default restores SA's default, not the option.
+        let mut r = VmwPanel::new(3, &s, 0, Some(0.05), 0.0);
+        r.restore_session(&auto_state);
+        r.set_hz_units(true);
+        assert_eq!(r.palette(), Palette::SaVmwPhase);
+        crate::palette_defaults::set_vmw(None);
+        let mut q = VmwPanel::new(4, &s, 0, Some(0.05), 0.0);
+        q.set_hz_units(true);
+        assert_eq!(q.palette(), Palette::SaVmwPhase, "Auto (SA): V-14");
+        assert_eq!(q.session_state().palette_default, Some(true));
+    }
+
     /// V-6: automatic levels from the raster (1 % / 99 %), the palette mapping (Bottom → first
     /// colour, Top → last), a drag of the Top line makes them manual, Auto brings them back,
     /// the right scroll bar moves both levels; palette and levels survive a session and old
@@ -3245,6 +3494,8 @@ mod v15_tester_tests;
 #[cfg(test)]
 mod v16_tests;
 
+#[cfg(test)]
+mod s9t_tester_tests;
 #[cfg(test)]
 mod u34o_tester_tests;
 #[cfg(test)]

@@ -28,6 +28,7 @@ mod mdi;
 mod multitone_view;
 mod ofdm_view;
 mod overview;
+mod palette_defaults;
 mod phaseplane_view;
 mod plot_cursor;
 mod plot_util;
@@ -81,9 +82,16 @@ struct Args {
     /// Kaiser β for --win kaiser.
     #[arg(long, default_value_t = 8.0)]
     beta: f64,
-    /// Initial palette: sa, gray, viridis, inferno, green, sa-red, sa-violet.
+    /// Palette of the sonogram windows opened in this run (Options ▸ Default palette ▸
+    /// Sonogram for this run, not remembered): sa, gray, viridis, inferno, green, sa-red,
+    /// sa-violet, bipolar.
     #[arg(long)]
     palette: Option<String>,
+    /// Palette of the VMW rasters opened in this run (Options ▸ Default palette ▸ VMW for
+    /// this run, not remembered): auto (SA's rule: sa-red, sa-violet on a Hz source) or a
+    /// palette name as for --palette.
+    #[arg(long, value_name = "NAME")]
+    vmw_palette: Option<String>,
     /// Initial Image (dynamic range, dB).
     #[arg(long)]
     image: Option<f32>,
@@ -187,7 +195,8 @@ struct Args {
     /// `shortcuts` (Help › Keyboard Shortcuts), `help` (Help › User Guide, at
     /// `--help-section`) or `menu-file` / `menu-windows` / `menu-tools` /
     /// `menu-tools-sonogram` / `menu-tools-toolbar` / `menu-help` / `menu-help-tours` (that
-    /// menu of the menu bar, with its shortcuts). Repeatable.
+    /// menu of the menu bar, with its shortcuts) or `menu-options-palette` (Options ▸ Default
+    /// palette). Repeatable.
     #[arg(long = "show", value_name = "WHAT")]
     show: Vec<String>,
     /// Open a generated signal (File › Generate signal… › Open) with these `sa gen`
@@ -303,6 +312,16 @@ fn main() -> eframe::Result {
         },
         None => None,
     };
+    let vmw_palette = match &args.vmw_palette {
+        Some(p) => match palette_defaults::parse_vmw(p) {
+            Some(k) => Some(k),
+            None => {
+                eprintln!("unknown VMW palette '{p}'");
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
     let op = match &args.op {
         Some(name) => {
             let mut kv = Vec::new();
@@ -358,6 +377,7 @@ fn main() -> eframe::Result {
     let mut show_metadata = false;
     let mut info_overlay = false;
     let mut show_help = None;
+    let mut show_palette_menu = false;
     for s in &args.show {
         let s = s.to_ascii_lowercase();
         let menu = s.strip_prefix("menu-").and_then(|m| {
@@ -384,6 +404,7 @@ fn main() -> eframe::Result {
             "metadata" => show_metadata = true,
             "info-overlay" | "overlay" => info_overlay = true,
             "shortcuts" | "keys" => show_shortcuts = true,
+            "menu-options-palette" | "menu-default-palette" => show_palette_menu = true,
             "help" | "guide" => {
                 show_help = Some(args.help_section.clone().unwrap_or_default());
             }
@@ -393,7 +414,7 @@ fn main() -> eframe::Result {
                     "unknown --show '{s}' (popup, presets, open, generator, history, info, metadata, \
                      info-overlay, shortcuts, \
                      help, menu-file, menu-windows, menu-tools, menu-tools-sonogram, \
-                     menu-tools-toolbar, menu-help, menu-help-tours)"
+                     menu-tools-toolbar, menu-help, menu-help-tours, menu-options-palette)"
                 );
                 std::process::exit(2);
             }
@@ -537,9 +558,12 @@ fn main() -> eframe::Result {
         theme,
         bright_icons: args.bright_icons,
         cursor_marks,
+        sonogram_palette: palette,
+        vmw_palette,
         generate,
         show_shortcuts,
         show_menu,
+        show_palette_menu,
         show_help,
         tour,
         export_window: args.export_window,

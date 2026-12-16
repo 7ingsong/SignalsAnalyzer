@@ -136,6 +136,10 @@ mod u34_option_tests;
 mod u34o_tester_tests;
 #[cfg(test)]
 mod u34t_tester_tests;
+#[cfg(test)]
+mod u35_tests;
+#[cfg(test)]
+mod u35t_tester_tests;
 #[cfg(all(test, unix))]
 mod u7_tests;
 #[cfg(test)]
@@ -248,6 +252,9 @@ pub struct StartupOptions {
     pub show_shortcuts: bool,
     /// Open this menu (or Tools submenu) of the menu bar (`--show menu-file`, `menu-tools-sonogram` …).
     pub show_menu: Option<Menu>,
+    /// Screenshot mode: keep Options ▸ Default palette open (`--show menu-options-palette`,
+    /// U-35).
+    pub show_palette_menu: bool,
     /// Screenshot mode: also export the topmost window's content to this PNG / PDF
     /// (`--export-window`), through the same path as File ▸ Export image….
     pub export_window: Option<PathBuf>,
@@ -280,6 +287,12 @@ pub struct StartupOptions {
     /// Options ▸ Cursor marks for this run instead of the remembered choice
     /// (`--cursor-marks normal|large`, U-34; not remembered).
     pub cursor_marks: Option<crate::marker_tri::MarkSize>,
+    /// Options ▸ Default palette ▸ Sonogram for this run instead of the remembered choice
+    /// (`--palette`, U-35; not remembered).
+    pub sonogram_palette: Option<sa_render::Palette>,
+    /// Options ▸ Default palette ▸ VMW for this run (`--vmw-palette`, U-35; `Some(None)`:
+    /// Auto (SA); not remembered).
+    pub vmw_palette: Option<Option<sa_render::Palette>>,
 }
 
 /// Rate mismatches of one playback request before giving up (the request is prepared again
@@ -505,6 +518,8 @@ pub struct SaApp {
     show_shortcuts: bool,
     /// Screenshot mode: the menu to open, and the ids of the menu buttons.
     startup_menu: Option<Menu>,
+    /// Screenshot mode: keep Options ▸ Default palette open (U-35).
+    startup_palette_menu: bool,
     menu_ids: HashMap<&'static str, Id>,
     /// File › Export image… / title-bar popup (E-4).
     image_export: crate::export::ImageExport,
@@ -720,6 +735,7 @@ impl SaApp {
             },
             show_shortcuts: opts.show_shortcuts,
             startup_menu: opts.show_menu,
+            startup_palette_menu: opts.show_palette_menu,
             menu_ids: HashMap::new(),
             image_export: Default::default(),
             startup_export: opts.export_window,
@@ -762,6 +778,11 @@ impl SaApp {
         crate::scales::set_show_scales(&app.ctx, settings.show_scales);
         // Options ▸ Cursor marks (U-34); `--cursor-marks` wins for this run.
         crate::marker_tri::set_mark_size(opts.cursor_marks.unwrap_or(settings.cursor_marks));
+        // Options ▸ Default palette (U-35); `--palette` / `--vmw-palette` win for this run.
+        crate::palette_defaults::set_sonogram(
+            opts.sonogram_palette.unwrap_or(settings.sonogram_palette),
+        );
+        crate::palette_defaults::set_vmw(opts.vmw_palette.unwrap_or(settings.vmw_palette));
         // Options ▸ Info by default; `--show info-overlay` turns it on for this run only.
         app.info_default = settings.info_default || opts.info_overlay;
         app.settings = settings;
@@ -3680,6 +3701,11 @@ impl SaApp {
         {
             egui::Popup::open_id(ui.ctx(), id.with("popup"));
         }
+        if self.startup_palette_menu
+            && let Some(id) = self.menu_ids.get("Options")
+        {
+            egui::Popup::open_id(ui.ctx(), id.with("popup"));
+        }
         let mut ids = Vec::new();
         let mut recent_pick = None;
         egui::MenuBar::new().ui(ui, |ui| {
@@ -3739,7 +3765,7 @@ impl SaApp {
                 self.mdi.activate(ui.ctx(), id);
             }
             ids.push(("Windows", r.response.id));
-            ui.menu_button("Options", |ui| {
+            let r = ui.menu_button("Options", |ui| {
                 self.window_options(ui);
                 ui.menu_button("Info by default", |ui| {
                     for (on, label) in [(true, "On"), (false, "Off")] {
@@ -3782,6 +3808,7 @@ impl SaApp {
                     );
                 });
             });
+            ids.push(("Options", r.response.id));
             let force = self
                 .startup_menu
                 .filter(|m| matches!(m, Menu::Sonogram | Menu::LowerToolbar));
@@ -3985,10 +4012,82 @@ impl SaApp {
                 }
             }
         });
+        if self.startup_palette_menu {
+            // Screenshot mode: keep the submenu open.
+            let next = ui.next_auto_id();
+            egui::containers::menu::MenuState::from_ui(ui, |st, _| {
+                st.open_item = Some(egui::containers::menu::SubMenu::id_from_widget_id(next));
+            });
+        }
+        ui.menu_button("Default palette", |ui| {
+            if self.default_palette_menu(ui) {
+                changed = true;
+                ui.close();
+            }
+        });
         if changed && self.persist_settings {
             self.settings.save();
         }
         ui.separator();
+    }
+
+    /// Options ▸ Default palette (U-35): the palette of new sonogram windows and of new VMW
+    /// rasters (Auto (SA): the V-14 rule). True when a choice was made.
+    fn default_palette_menu(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut picked = false;
+        ui.label(egui::RichText::new("Sonogram").strong())
+            .on_hover_text(
+                "Palette of newly opened sonogram windows. A window made from another one \
+                 keeps its source's palette (U-19); sessions keep their saved palettes",
+            );
+        let now = crate::palette_defaults::sonogram();
+        for p in sa_render::Palette::ALL {
+            if ui
+                .radio(now == p, p.name())
+                .on_hover_text(palette_tip(p))
+                .clicked()
+            {
+                self.choose_sonogram_palette(p);
+                picked = true;
+            }
+        }
+        ui.separator();
+        ui.label(egui::RichText::new("VMW").strong()).on_hover_text(
+            "Palette of newly opened VMW rasters; sessions keep their saved palettes",
+        );
+        let now = crate::palette_defaults::vmw();
+        for p in std::iter::once(None).chain(sa_render::Palette::ALL.map(Some)) {
+            let tip = match p {
+                None => {
+                    "As in SA: SA red for an amplitude or any other source, SA violet for a \
+                     phase-detector output (Hz)"
+                }
+                Some(p) => palette_tip(p),
+            };
+            if ui
+                .radio(now == p, crate::palette_defaults::vmw_label(p))
+                .on_hover_text(tip)
+                .clicked()
+            {
+                self.choose_vmw_palette(p);
+                picked = true;
+            }
+        }
+        picked
+    }
+
+    /// Options ▸ Default palette ▸ Sonogram (U-35): new sonogram windows open with `p`
+    /// (open windows keep theirs); remembered.
+    pub(crate) fn choose_sonogram_palette(&mut self, p: sa_render::Palette) {
+        crate::palette_defaults::set_sonogram(p);
+        self.settings.sonogram_palette = p;
+    }
+
+    /// Options ▸ Default palette ▸ VMW (U-35): new VMW rasters open with `p` (`None`: Auto
+    /// (SA), V-14); open ones keep theirs; remembered.
+    pub(crate) fn choose_vmw_palette(&mut self, p: Option<sa_render::Palette>) {
+        crate::palette_defaults::set_vmw(p);
+        self.settings.vmw_palette = p;
     }
 
     /// Options ▸ Cursor marks (U-34): every window draws and grabs its marker triangles in
@@ -6256,6 +6355,27 @@ impl eframe::App for SaApp {
                 shot.set_window_export(p.clone(), w.content, ctx.pixels_per_point());
             }
             shot.update(&ctx, loading, settled, !self.errors.is_empty() || asking);
+        }
+    }
+}
+
+/// Tooltip of a palette in Options ▸ Default palette (U-35).
+fn palette_tip(p: sa_render::Palette) -> &'static str {
+    use sa_render::Palette;
+    match p {
+        Palette::Sa => "SA's sonogram colours: dark blue → blue → cyan → yellow → red",
+        Palette::Grayscale => "Black → white",
+        Palette::Viridis => "Perceptually uniform: dark violet → green → yellow",
+        Palette::Inferno => "Perceptually uniform: black → red → pale yellow",
+        Palette::Green => "Black → green (phosphor screen)",
+        Palette::SaVmwRed => "SA's VMW colours of an amplitude: black → red → light orange",
+        Palette::SaVmwPhase => {
+            "SA's VMW colours of a phase-detector output: blue → violet → yellow"
+        }
+        Palette::Bipolar => {
+            "Blue for negative, dark at zero, red for positive (phase increment / decrement in \
+             the VMW of a phase-detector output, FSK with a zero crossing). The VMW centres its \
+             levels on zero when the values cross it; elsewhere Bottom is blue, Top red"
         }
     }
 }

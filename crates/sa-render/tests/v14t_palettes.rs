@@ -63,7 +63,7 @@ fn lut_smoothness() {
 /// row `index()` is the palette's LUT. Names are unique and parse back.
 #[test]
 fn gpu_lut_rows_and_names() {
-    assert_eq!(Palette::ALL.len(), 7);
+    assert_eq!(Palette::ALL.len(), 8);
     let all = all_luts();
     assert_eq!(all.len(), Palette::ALL.len() * LUT_SIZE * 4);
     for (k, p) in Palette::ALL.into_iter().enumerate() {

@@ -253,6 +253,9 @@ pub fn drag_to_in(scale: &StripScale, start: &LevelMap, grab: Grab, d_db: f32) -
 /// Something the strip asks the sonogram to do.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct StripResponse {
+    /// A line drag in progress this frame: what is dragged (Top, Bottom or Both) and the map
+    /// at the press (S-9: Bipolar mirrors the dragged line about the centre at the press).
+    pub drag: Option<(Grab, LevelMap)>,
     /// Auto button / double click: automatic levels now.
     pub auto: bool,
     /// The user moved a line: manual levels.
@@ -347,7 +350,7 @@ impl ColorStrip {
 
         let resp = ui.interact(body, id.with("strip"), Sense::click_and_drag());
         // Palette column: the mapping along the axis.
-        let lut = palette.lut();
+        let lut = palette.lut_ref();
         let bar = Rect::from_min_max(
             pos2(body.left() + 2.0, top_y),
             pos2(body.left() + 9.0, bot_y),
@@ -492,6 +495,7 @@ impl ColorStrip {
                         hi: a0.hi - d_db,
                     });
                 } else {
+                    out.drag = Some((grab, m0));
                     let m = drag_to_in(&scale, &m0, grab, d_db);
                     if m != *map {
                         *map = m;

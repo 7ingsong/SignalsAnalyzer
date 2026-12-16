@@ -244,7 +244,7 @@ of the visible levels, and two lines — Bottom (blue, first palette colour) and
 last colour), linear in dB between. Drag a line to move it, between them to move both,
 elsewhere to scroll the axis; the wheel zooms the axis. **Auto** (or a double-click) sets
 automatic levels; right-click chooses the palette (SA, Gray, Viridis, Inferno, Green, SA red, SA
-violet) and the smooth (bicubic) drawing of stretched images. With ALC Top is the column peak (0 dB) and only
+violet, Bipolar (blue–red)) and the smooth (bicubic) drawing of stretched images. With ALC Top is the column peak (0 dB) and only
 the range changes.
 
 **Automatic level.** By default the display level is automatic: Top = the 99.5th percentile
@@ -367,6 +367,26 @@ own Info state and does not change Options ▸ Info by default.
 | Scroll bar under the sonogram | Drag or click to move through the file |
 
 The same scheme is shown in **Help ▸ Markers and mouse**.
+
+**Bipolar (blue–red)** is a diverging palette for signed values: blue below the middle of the
+colour range, a dark grey (not the black of "no data") at the middle, red above it, equally
+bright at equal distances on either side (CIELAB lightness rises linearly from 10 at the middle
+to 64 at both ends). It is meant for the VMW raster of a phase-detector output or another
+signed signal (see *Colour* in the VMW section): a phase increment shows in one colour, a
+decrement in the other. On a sonogram (dB values have no zero) it simply maps Bottom → light
+blue, the middle → dark, Top → light red.
+
+**Default palette** (**Options ▸ Default palette**, remembered). Two groups of radio buttons:
+**Sonogram** — the palette a newly opened sonogram window starts with (SA by default); **VMW**
+— the palette a newly opened VMW raster starts with: **Auto (SA)** (the default: SA red, or SA
+violet for a phase-detector output, see the VMW section) or any palette, which is then kept
+whatever the source. The default applies only to new windows that have no palette of their
+own: windows already open keep theirs, a window made by an operation keeps its source
+window's palette, and a session restores the palettes it saved. A Harmonics (X^N)
+window takes the palette of its document window, so it follows the Sonogram default in newly
+opened files (the preview of the Open file explorer stays SA). For one run (screenshot
+mode) `--palette NAME` and `--vmw-palette NAME|auto` override the defaults without changing
+the remembered ones.
 
 **Marker triangles** (**Options ▸ Cursor marks**, remembered). **Normal** (the default) draws
 the ▼ / ▶ triangles of the markers (sonogram, WaveForm, ACF and phase-detector windows, VMW,
@@ -1360,7 +1380,20 @@ for an amplitude or any other signal, **SA violet** (near black → blue → vio
 orange → yellow) for a phase-detector output (Hz scale). Both palettes are in every palette
 menu (sonogram too). A palette you pick in the VMW's strip menu replaces this default for
 that window, whatever the source, and is kept in sessions; until then the VMW follows the
-source's units.
+source's units. **Options ▸ Default palette ▸ VMW** sets another palette for every new VMW
+raster (Auto (SA) is the rule above).
+
+With **Bipolar (blue–red)** the colour range is centred on zero whenever the raster's values
+cross it (the 1st / 99th percentiles have opposite signs: a signed waveform, the phase
+detector of an I/Q record, an FSK discriminator with a zero crossing): Auto sets Bottom / Top to
+± the larger of the two percentiles, so zero is the dark middle, positive values (a phase
+increment) are red and negative ones (a decrement) blue, equally bright for equal deviations.
+Dragging Top or Bottom moves the other line symmetrically about the centre; the right scroll
+bar moves both, i.e. shifts the centre (to centre on a carrier offset). Choosing Bipolar with
+manual levels on such a raster makes them ± the larger of |Bottom|, |Top|. Values that do not
+cross zero (an amplitude, the phase detector of a real record, which gives absolute Hz such as
+1300 / 1700 Hz) keep the plain percentiles: Bottom blue, Top red, their midpoint (about the
+carrier for a two-tone FSK) dark.
 
 **V markers.** The document's V markers are drawn in the raster as in SA (green ▼ at the top,
 a line through the rows) at the place where their time lies in the rows. Drag a marker by its
@@ -1960,7 +1993,8 @@ signals-analyzer --screenshot out.png --size 1400x900 [options] files...
 |---|---|
 | `--size WxH` | Window size in logical points |
 | `--iq`, `--raw cf32 --sr 48000`, `--data-start`, `--prescale` | How to read the files |
-| `--fft`, `--hop`, `--win`, `--beta`, `--palette`, `--image`, `--top`, `--alc`, `--hres`, `--no-interp`, `--waveform` | Sonogram settings (`--top` in SA's dB, 0 = silence) |
+| `--fft`, `--hop`, `--win`, `--beta`, `--palette`, `--image`, `--top`, `--alc`, `--hres`, `--no-interp`, `--waveform` | Sonogram settings (`--top` in SA's dB, 0 = silence; `--palette` is also Options ▸ Default palette ▸ Sonogram for this run: sa, gray, viridis, inferno, green, sa-red, sa-violet, bipolar) |
+| `--vmw-palette NAME\|auto` | Options ▸ Default palette ▸ VMW for this run (not remembered) |
 | `--view-time A:B`, `--view-freq LO:HI` | Initial zoom |
 | `--select-time A:B`, `--select-freq LO:HI` | V and H markers |
 | `--op NAME --op-arg KEY=VALUE` | Apply an operation to the first file (with the `--select-*` markers) |
@@ -1968,7 +2002,7 @@ signals-analyzer --screenshot out.png --size 1400x900 [options] files...
 | `--open WINDOW` | spectrum, wf, acf, ccf, phaseplane, harmonics, wfhist, aof, fsk2, mfsk, vmw, bits, ofdm, multitone (alias mt) |
 | `--measure freq\|adp` | Run a measurement |
 | `--demod KEY=VALUE` | Settings of the opened window, e.g. `fc=1800`, `br=1200`, `n=4`, `display=eye`, `relative=1`, `isd=am`; OFDM `tab=findct\|adp\|calck\|channels`, `auto=findct\|adp\|channels` (see `signals-analyzer --help`) |
-| `--show WHAT` | Also show `popup`, `presets`, `open` (the explorer), `generator`, `history`, `info` (Signal info), `metadata` (Signal info with Metadata expanded), `info-overlay` (Options ▸ Info by default On for this run: the Info overlay in every window), `shortcuts`, `help` (the User Guide) or a menu (`menu-file`, `menu-tools`, `menu-help-tours`...) |
+| `--show WHAT` | Also show `popup`, `presets`, `open` (the explorer), `generator`, `history`, `info` (Signal info), `metadata` (Signal info with Metadata expanded), `info-overlay` (Options ▸ Info by default On for this run: the Info overlay in every window), `shortcuts`, `help` (the User Guide) or a menu (`menu-file`, `menu-tools`, `menu-help-tours`..., `menu-options-palette`: Options ▸ Default palette) |
 | `--help-section SLUG` | The section of `--show help`: its anchor, e.g. `phaseplane` or `ofdm-analysis` |
 | `--tour NAME --tour-step N` | Start a tour (`first-steps`, `psk`, `fsk`, `ofdm`) and show step N; the steps before it are done with "Do it for me" |
 | `--generate "SA GEN ARGS"` | Open a generated signal, e.g. `--generate "psk --order 4 --baud 1200 --freq 1800"` |

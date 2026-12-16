@@ -1,7 +1,7 @@
 //! Options remembered between runs (`settings.json` in the configuration directory): how new
 //! windows open and whether windows are coloured by source file (G-10), the theme and the
 //! bright toolbar icons (U-12), markers that stay on screen when scrolling (U-13), Info by
-//! default, Show scales (U-21), Cursor marks (U-34), the last used filter rows of the WF window
+//! default, Show scales (U-21), Cursor marks (U-34), Default palette (U-35), the last used filter rows of the WF window
 //! and of the FSK dem (U-32), the Open Recent list (U-31). Unknown or missing fields take their defaults, so
 //! older and newer files both load.
 
@@ -69,6 +69,15 @@ pub struct Settings {
     /// for a file written before this option or with an unknown value) or Large.
     #[serde(deserialize_with = "lenient")]
     pub cursor_marks: crate::marker_tri::MarkSize,
+    /// Options ▸ Default palette ▸ Sonogram (U-35): the palette of new sonogram windows
+    /// without an inherited (U-19) or saved one. SA by default, also for a file written
+    /// before this option or with an unknown name.
+    #[serde(deserialize_with = "lenient")]
+    pub sonogram_palette: sa_render::Palette,
+    /// Options ▸ Default palette ▸ VMW (U-35): the palette of new VMW rasters; `None` (the
+    /// default, also for an unknown name) is Auto (SA), the V-14 rule.
+    #[serde(deserialize_with = "lenient")]
+    pub vmw_palette: Option<sa_render::Palette>,
     /// The last used filter row of the WF window (U-32: LPF / RRC, values, α, cycles); `None`
     /// until one is used (new windows copy Br). A broken value is dropped (not the file).
     #[serde(deserialize_with = "lenient")]
@@ -103,6 +112,8 @@ impl Default for Settings {
             info_default: false,
             show_scales: true,
             cursor_marks: crate::marker_tri::MarkSize::Normal,
+            sonogram_palette: sa_render::Palette::Sa,
+            vmw_palette: None,
             wf_filter: None,
             fsk_filter: None,
             recent: crate::recent::RecentFiles::default(),
@@ -235,6 +246,8 @@ mod tests {
             info_default: true,
             show_scales: false,
             cursor_marks: crate::marker_tri::MarkSize::Large,
+            sonogram_palette: sa_render::Palette::Bipolar,
+            vmw_palette: Some(sa_render::Palette::Viridis),
             wf_filter: Some(crate::wave_view::WfFilterMemory {
                 filter: crate::wave_view::WfFilter::Rrc,
                 lpf_fc: 300.0,
@@ -354,6 +367,67 @@ mod tests {
             let text = std::fs::read_to_string(&f).unwrap();
             assert!(text.contains(&format!(r#""show_scales": {on}"#)), "{text}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// U-35: the default palettes round-trip (every palette, Auto for the VMW); a file
+    /// without them loads SA / Auto; a bad value falls back to the default and keeps the
+    /// other options.
+    #[test]
+    fn default_palettes_round_trip_and_lenient() {
+        use sa_render::Palette;
+        let dir = std::env::temp_dir().join(format!("sa-settings-u35-{}", std::process::id()));
+        let f = dir.join("settings.json");
+        assert_eq!(
+            (
+                Settings::default().sonogram_palette,
+                Settings::default().vmw_palette
+            ),
+            (Palette::Sa, None)
+        );
+        for p in Palette::ALL {
+            for v in [None, Some(p)] {
+                let s = Settings {
+                    sonogram_palette: p,
+                    vmw_palette: v,
+                    ..Settings::default()
+                };
+                s.save_to(&f).unwrap();
+                assert_eq!(Settings::load_from(&f), s, "{p:?} {v:?}");
+            }
+        }
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(text.contains(r#""vmw_palette": "Bipolar""#), "{text}");
+        std::fs::write(&f, r#"{"show_scales": false}"#).unwrap();
+        let old = Settings::load_from(&f);
+        assert_eq!((old.sonogram_palette, old.vmw_palette), (Palette::Sa, None));
+        for bad in [r#""Sepia""#, "12", r#"{"a": 1}"#, "[1]", "true"] {
+            std::fs::write(
+                &f,
+                format!(
+                    r#"{{"show_scales": false, "theme": "dark", "sonogram_palette": {bad}, "vmw_palette": {bad}, "recent": ["/nowhere/a.wav"]}}"#
+                ),
+            )
+            .unwrap();
+            let s = Settings::load_from(&f);
+            assert_eq!(
+                (s.sonogram_palette, s.vmw_palette),
+                (Palette::Sa, None),
+                "{bad}"
+            );
+            assert!(!s.show_scales && s.theme == ThemeChoice::Dark, "{bad}");
+            assert!(!s.recent.is_empty(), "{bad}");
+        }
+        std::fs::write(
+            &f,
+            r#"{"vmw_palette": null, "sonogram_palette": "Inferno"}"#,
+        )
+        .unwrap();
+        let s = Settings::load_from(&f);
+        assert_eq!(
+            (s.sonogram_palette, s.vmw_palette),
+            (Palette::Inferno, None)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

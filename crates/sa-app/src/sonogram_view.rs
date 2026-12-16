@@ -472,7 +472,8 @@ impl SonogramView {
                 range_db: 60.0,
                 alc: false,
             },
-            palette: Palette::default(),
+            // Options ▸ Default palette (U-35); U-19 / a session replace it afterwards.
+            palette: crate::palette_defaults::sonogram(),
             view,
             show_waveform: false,
             wave,
@@ -3419,9 +3420,16 @@ pub(crate) fn paint_fixed_edge(painter: &egui::Painter, rect: Rect, x: f32) {
 }
 
 /// The lowest colour of `palette` (the background of a quiet sonogram / VMW raster), the
-/// background the triangles' outline colour is chosen against (U-34).
+/// background the triangles' outline colour is chosen against (U-34). Bipolar (S-9): its dark
+/// middle, what most of a raster centred on zero shows (its ends are light).
+/// One lookup in the cached LUT ([`Palette::lut_ref`]): cheap enough per triangle and frame.
 pub(crate) fn palette_floor(palette: Palette) -> Color32 {
-    let [r, g, b, _] = palette.lut()[0];
+    let i = if palette == Palette::Bipolar {
+        sa_render::colormap::LUT_SIZE / 2
+    } else {
+        0
+    };
+    let [r, g, b, _] = palette.lut_ref()[i];
     Color32::from_rgb(r, g, b)
 }
 

@@ -672,7 +672,7 @@ mod tests {
             let lut = p.lut();
             let rgb = |i: usize| Color32::from_rgb(lut[i][0], lut[i][1], lut[i][2]);
             for f in fills {
-                let c = outline_color(f, rgb(0));
+                let c = outline_color(f, crate::sonogram_view::palette_floor(p));
                 assert!(
                     contrast(c, f) >= MIN_CONTRAST,
                     "{p:?}: fill {f:?} outline {c:?}"
