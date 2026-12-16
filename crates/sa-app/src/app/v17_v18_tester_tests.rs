@@ -131,6 +131,11 @@ impl Run {
             .unwrap_or_else(|| panic!("markers: {sel:?}"))
     }
 
+    /// The window in front.
+    fn top(&self) -> Option<egui::Id> {
+        self.a.mdi.top(&self.a.ctx)
+    }
+
     fn rect(&mut self, id: DocId) -> egui::Rect {
         self.vmw(id).raster_rect()
     }
@@ -217,22 +222,6 @@ fn v17_v18t_wf_docked_workflow() {
     );
     assert_eq!(r.a.history.depth().0, depth + 1, "one Undo step");
     // Undo / Redo.
-    if std::env::var("EXP").is_ok() {
-        let cm = crate::vmw_view::marker_column((a1 + b1) / 2.0 / SR, 0.1, TS);
-        r.time += 3.0;
-        r.frame(vec![Event::PointerMoved(pos2(x_of(cm), band))]);
-        eprintln!("EXP hover {:?}", r.sel(id));
-        r.frame(vec![Event::PointerButton {
-            pos: pos2(x_of(cm), band),
-            button: PointerButton::Primary,
-            pressed: true,
-            modifiers: Modifiers::NONE,
-        }]);
-        eprintln!("EXP press {:?}", r.sel(id));
-        r.frame(vec![Event::PointerMoved(pos2(x_of(cm) - 50.0, band))]);
-        eprintln!("EXP move {:?}", r.sel(id));
-        panic!("EXP done");
-    }
     r.command(Command::Undo);
     assert_eq!(r.sel(id).time, Some(s0), "Undo: the pair before");
     r.command(Command::Redo);
@@ -241,10 +230,8 @@ fn v17_v18t_wf_docked_workflow() {
     assert!(((b2 - a2) - (b0 - a0)).abs() < 1e-9, "Redo: dT {}", b2 - a2);
     r.settle_vmw(id);
     assert_eq!(r.rect(id), rect, "the panel open after Undo / Redo");
-    // Undo / Redo bring the document's main (sonogram) window to the front, over this WF
-    // window (`apply_state`: `focus`); the user clicks the WF window to raise it again.
-    r.a.raise.push(wave_window_id(id));
-    r.frames(3);
+    // Undo / Redo made in the WF window keep it in front (#36 fix in `apply_state`).
+    assert_eq!(r.top(), Some(wave_window_id(id)), "the WF window in front");
     // Far left: the earlier ▼ stops on the left edge, exactly the row start (800), the later
     // one moved by the same amount (its fraction kept), one more Undo step.
     let depth = r.a.history.depth().0;
@@ -285,5 +272,105 @@ fn v17_v18t_wf_docked_workflow() {
     assert_eq!(q.sel(id2).time, Some(s1));
     assert_eq!(q.rect(id2).top(), closed.top(), "restored with More closed");
     assert!(r.a.errors.is_empty(), "{:?}", r.a.errors);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A WAV (a square wave) open with VMW (TS 26.345678 ms) on the markers 800..900.
+fn open_vmw(d: &std::path::Path) -> (Run, DocId) {
+    let _ = std::fs::remove_dir_all(d);
+    std::fs::create_dir_all(d).unwrap();
+    let x: Vec<f32> = (0..16_000)
+        .map(|k| if (k / 160) % 2 == 0 { 0.5 } else { -0.5 })
+        .collect();
+    let path = d.join("sq.wav");
+    sa_io::write_wav_file_meta(
+        &path,
+        &sa_core::Samples::from(x),
+        SR,
+        sa_io::WavSampleFormat::Float32,
+        None,
+    )
+    .unwrap();
+    let mut r = Run::new();
+    r.a.start_load(path, LoadSource::Wav(ChannelSelection::LEFT));
+    r.pump("open", |a| a.graph.len() == 1);
+    let id = r.a.graph.ids()[0];
+    r.frames(2);
+    r.a.graph.get_mut(id).unwrap().selection = Selection::default().with_time(800, 900);
+    r.time += 2.0 * crate::history::COALESCE_SECS;
+    r.frames(3);
+    r.a.handle_action(id, ViewAction::Vmw);
+    r.settle_vmw(id);
+    r.vmw(id).apply_kv("period", "26.345678");
+    r.settle_vmw(id);
+    r.time += 2.0 * crate::history::COALESCE_SECS;
+    r.frames(3);
+    (r, id)
+}
+
+/// #36 regression (tester): Undo of a pair move made in the VMW raster kept the document's
+/// sonogram in front of the WF window, so the next press in the raster went to the sonogram
+/// (markers 16000..16000). The WF window stays in front; the same move works again.
+#[test]
+fn v18t_undo_keeps_the_wf_window_in_front() {
+    let d = std::env::temp_dir().join(format!("sa-v1718r-{}", std::process::id()));
+    let (mut r, id) = open_vmw(&d);
+    let depth = r.a.history.depth().0;
+    let rect = r.rect(id);
+    let band = rect.top() + 4.0;
+    let ts = r.vmw(id).period();
+    let c = |t: f64| {
+        rect.left() + (crate::vmw_view::marker_column(t, 0.1, ts) * f64::from(rect.width())) as f32
+    };
+    let m = c(850.0 / SR);
+    r.drag(pos2(m, band), pos2(m + 40.0, band));
+    let s1 = r.sel(id).time.unwrap();
+    assert_eq!(s1.1 - s1.0, 100, "a pair move: {s1:?}");
+    assert_eq!(r.a.history.depth().0, depth + 1);
+    assert_eq!(r.top(), Some(wave_window_id(id)));
+    r.command(Command::Undo);
+    assert_eq!(r.sel(id).time, Some((800, 900)));
+    assert_eq!(r.top(), Some(wave_window_id(id)), "the WF window in front");
+    r.drag(pos2(m, band), pos2(m + 40.0, band));
+    assert_eq!(
+        r.sel(id).time,
+        Some(s1),
+        "the same pair move again after Undo"
+    );
+    r.command(Command::Undo);
+    r.command(Command::Redo);
+    assert_eq!(r.sel(id).time, Some(s1), "Redo");
+    assert_eq!(
+        r.top(),
+        Some(wave_window_id(id)),
+        "Redo: the WF window in front"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// #36 fix, the opposite case: Undo pressed while the document's sonogram is in front (the WF
+/// window open behind it) keeps the sonogram in front.
+#[test]
+fn v18t_undo_from_the_sonogram_keeps_it_in_front() {
+    let d = std::env::temp_dir().join(format!("sa-v1718s-{}", std::process::id()));
+    let (mut r, id) = open_vmw(&d);
+    r.a.raise.push(doc_window_id(id));
+    r.frames(4);
+    assert_eq!(r.top(), Some(doc_window_id(id)), "the sonogram in front");
+    // A marker step made while the sonogram is in front.
+    r.a.graph.get_mut(id).unwrap().selection = Selection::default().with_time(1200, 1500);
+    r.time += 2.0 * crate::history::COALESCE_SECS;
+    r.frames(3);
+    r.command(Command::Undo);
+    assert_eq!(r.sel(id).time, Some((800, 900)), "undone");
+    assert_eq!(
+        r.top(),
+        Some(doc_window_id(id)),
+        "the sonogram still in front"
+    );
+    assert!(
+        r.a.views.get(&id).is_some_and(|v| v.wave.is_some()),
+        "the WF window still open"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
