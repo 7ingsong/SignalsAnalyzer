@@ -16,7 +16,10 @@
 //! same as main); from 1815.4, 1816.0, 1816.6, 1817.0 … the AFC takes a line and they stay
 //! within 1.2 / 2.2 Hz. A restart from the carrier a run left in the field (the chain test)
 //! and Run segments at 100 s and 250 s hit this too (Fast up to 83.6 Hz, Hard 133 Hz with
-//! the equalizer). Only `windows_with_the_equalizer_hold_the_carrier` passes.
+//! the equalizer). Only `windows_with_the_equalizer_hold_the_carrier` passed then. The P-12
+//! PLL follow-up (the S/N-scheduled acquisition gain without an AFC line, the re-check of a
+//! long unlock) brought the Run segments within the limits except 100 s without the
+//! equalizer (`non_stop_and_segments_at_every_speed` bounds those rows by the new values).
 
 use sa_analysis::phaseplane::{self, ConstellationKind, DemodParams, DemodResult, PllSpeed};
 use sa_core::{Selection, Signal};
@@ -163,36 +166,29 @@ fn non_stop_and_segments_at_every_speed() {
                     &sa_dsp::no_progress,
                 )
                 .expect("demod");
-                // Task H decision: the MER 2.5 segments (100, 250 s) take no AFC line; Fast /
-                // Hard's full-gain acquisition there is a documented limitation (CHANGELOG), so
-                // they are bounded by main's deviation (94c96d9) plus 10 % + 1 Hz instead.
-                let main = match (eq, a as u32, pll) {
-                    (false, 100, PllSpeed::Fast) => Some(69.65),
-                    (false, 100, PllSpeed::Hard) => Some(53.73),
-                    (false, 250, PllSpeed::Fast) => Some(82.10),
-                    (false, 250, PllSpeed::Hard) => Some(90.14),
-                    (true, 250, PllSpeed::Fast) => Some(83.62),
-                    (true, 250, PllSpeed::Hard) => Some(133.25),
+                // The MER 2.5 segments (100, 250 s) take no AFC line. Task H bounded Fast /
+                // Hard there by main's deviation (94c96d9: 100 s 69.65 / 53.73 Hz, 250 s
+                // 82.10 / 90.14 Hz without and 83.62 / 133.25 Hz with the equalizer) and
+                // Medium at 250 s by main's 3.25 / 5.46 Hz. With the P-12 PLL follow-up
+                // (8189c70) they measure 24.30 / 22.20 Hz (100 s), 1.47 / 3.20 Hz (250 s)
+                // without and 5.38 / 3.80 Hz with the equalizer, Medium 0.39 / 0.71 Hz: only
+                // 100 s without the equalizer and Fast with it at 250 s (close to its 6 Hz)
+                // keep a bound of their own, about 25 % over the measured value; the other
+                // rows take the speed's limit (below).
+                let bound = match (eq, a as u32, pll) {
+                    (false, 100, PllSpeed::Fast) => Some(30.0),
+                    (false, 100, PllSpeed::Hard) => Some(28.0),
+                    (true, 250, PllSpeed::Fast) => Some(7.0),
                     _ => None,
                 };
-                if let Some(main) = main {
-                    let (d, lim) = (dev(&r), main * 1.1 + 1.0);
-                    println!("eq {eq} segment {a} {pll:?}: dev {d:.2} (main {main})");
+                if let Some(lim) = bound {
+                    let (d, fin) = (dev(&r), r.stats.final_carrier_hz);
+                    println!(
+                        "eq {eq} segment {a} {pll:?}: dev {d:.2} (bound {lim}), final {fin:.2}"
+                    );
                     if d > lim {
                         fails.push(format!(
-                            "eq {eq} segment {a} {pll:?}: dev {d:.2} > {lim:.2} (main {main})"
-                        ));
-                    }
-                    continue;
-                }
-                // Task H decision: Medium on the MER 2.5 segment is bounded by main (94c96d9:
-                // 3.25 Hz without, 5.46 Hz with the equalizer), which misses 3 Hz too.
-                if pll == PllSpeed::Medium && a == 250.0 {
-                    let (d, main) = (dev(&r), if eq { 5.46 } else { 3.25 });
-                    println!("eq {eq} segment {a} Medium: dev {d:.2} (main {main})");
-                    if d > main {
-                        fails.push(format!(
-                            "eq {eq} segment {a} Medium: dev {d:.2} > main {main}"
+                            "eq {eq} segment {a} {pll:?}: dev {d:.2} > {lim:.2}"
                         ));
                     }
                     continue;
