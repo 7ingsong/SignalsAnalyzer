@@ -507,8 +507,8 @@ fn learn_score(
 /// (at most 8 lost to decision errors, at most 1 data symbol kept) and trains in 21 or more
 /// of the 23 frames; selections of mostly interleaved 16-symbol probes and data (no ≈32
 /// symbol chunk repeats) may instead be not repeated at all (`repeats` 0: the yellow
-/// note / CLI warning), never a half-right probe. (Starts 31…50 symbols into the sync are
-/// a reported bug, not here.)
+/// note / CLI warning), never a half-right probe. Starts 31…50 symbols into the sync (the
+/// sync matching itself 31 symbols earlier; a bug in 627fa8d) are included.
 #[test]
 fn learn_s4285_selection_sweep() {
     use sa_analysis::phaseplane::probe::s4285_is_probe;
@@ -520,6 +520,9 @@ fn learn_s4285_selection_sweep() {
         (0, &[80, 128, 224, 256], true),
         (10, &[80, 224], true),
         (20, &[128], true),
+        (31, &[224], true),
+        (40, &[128, 224], true),
+        (50, &[80, 128], true),
         (60, &[224], true),
         (70, &[224], true),
         (96, &[200, 256], true),

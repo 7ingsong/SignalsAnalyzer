@@ -108,6 +108,9 @@ pub const PROBE_EPOCHS: usize = 4;
 pub const LEARN_REPEAT: f64 = 0.5;
 /// Symbols searched on each side of the selection for other occurrences of a learned probe.
 pub const LEARN_SEARCH: usize = 50_000;
+/// An occurrence of a learned selection is consistent when its decisions agree with at least
+/// this share of the symbols kept; fewer than half consistent: not repeated.
+pub const LEARN_CONSISTENT: f64 = 0.8;
 /// Chunk length (about) in which a learned selection's other occurrences are matched.
 pub const LEARN_CHUNK: usize = 32;
 /// Bound on the probability that data alone makes a position an occurrence of a learned
@@ -454,24 +457,29 @@ fn repeated(c: &Constellation, d: &[u32], at: usize, sel: &[u32]) -> (usize, Vec
         })
         .collect();
     let ln_pfa = LEARN_PFA.ln();
-    // Best rotation at `o`: (matches in the matching chunks, accepted, rotation).
+    // Best rotation at `o`: (matches over the whole selection, accepted, rotation). The
+    // acceptance counts the matching chunks only; the ranking counts every match, so of a
+    // true occurrence and a shifted copy whose accepted chunks tie (the STANAG 4285 sync
+    // matches itself 31 symbols earlier) the one that also matches the rest (the probes)
+    // wins.
     let score = |o: usize| {
         let w = &d[o..o + len];
         (0..sym as usize)
             .map(|r| {
                 let t = &turned[r];
-                let (mut n, mut m) = (0usize, 0usize);
+                let (mut n, mut m, mut all) = (0usize, 0usize, 0usize);
                 for &(a, b, need) in &chunks {
                     let k = (a..b).filter(|&i| t[i] == w[i]).count();
+                    all += k;
                     if k >= need {
                         n += b - a;
                         m += k;
                     }
                 }
                 let ok = n >= PROBE_MIN_KNOWN && ln_binomial_tail(n, m, chance) <= ln_pfa;
-                (m, ok, r)
+                (all, ok, r)
             })
-            .max_by_key(|&(m, ok, _)| (ok, m))
+            .max_by_key(|&(all, ok, _)| (ok, all))
             .unwrap_or((0, false, 0))
     };
     let lo = at.saturating_sub(LEARN_SEARCH);
@@ -504,7 +512,7 @@ fn repeated(c: &Constellation, d: &[u32], at: usize, sel: &[u32]) -> (usize, Vec
     if occ.is_empty() {
         return (0, vec![true; len]);
     }
-    let keep = (0..len)
+    let keep: Vec<bool> = (0..len)
         .map(|i| {
             let agree = occ
                 .iter()
@@ -513,6 +521,21 @@ fn repeated(c: &Constellation, d: &[u32], at: usize, sel: &[u32]) -> (usize, Vec
             agree as f64 >= LEARN_REPEAT * occ.len() as f64
         })
         .collect();
+    // Consistency: most occurrences must agree with most of the symbols kept; otherwise
+    // the occurrences are misaligned copies and the vote is meaningless: not repeated.
+    let kept = keep.iter().filter(|k| **k).count();
+    let consistent = occ
+        .iter()
+        .filter(|&&(q, r)| {
+            let agree = (0..len)
+                .filter(|&i| keep[i] && turned[r][i] == d[q + i])
+                .count();
+            agree as f64 >= LEARN_CONSISTENT * kept as f64
+        })
+        .count();
+    if (consistent as f64) < 0.5 * occ.len() as f64 {
+        return (0, vec![true; len]);
+    }
     (occ.len(), keep)
 }
 
@@ -1454,5 +1477,42 @@ mod tests {
         assert!((t.get(0).unwrap().norm() - 1.0).abs() < 1e-5);
         let sub = serde_json::from_str::<ProbeSymbols>(&j("[1e-40, 0]")).unwrap();
         assert!((sub.normalized().0.get(0).unwrap().re - 1.0).abs() < 1e-3);
+    }
+
+    /// `repeated`: occurrences that each match a different half of the selection vote every
+    /// symbol in (2 of 4) while each agrees with only half of them: not repeated. Whole
+    /// copies: all kept; copies with the second half data: that half dropped.
+    #[test]
+    fn repeated_needs_consistent_occurrences() {
+        let c = Constellation::new(ConstellationKind::Psk, 8);
+        let mut r = rnd(23);
+        let mut d: Vec<u32> = (0..2000).map(|_| (r() % 8) as u32).collect();
+        let sel: Vec<u32> = d[100..164].to_vec();
+        let put = |d: &mut Vec<u32>, at: usize, a: usize, b: usize| {
+            d[at + a..at + b].copy_from_slice(&sel[a..b]);
+        };
+        let mut half = d.clone();
+        for (at, (a, b)) in [
+            (400, (0, 32)),
+            (700, (0, 32)),
+            (1000, (32, 64)),
+            (1300, (32, 64)),
+        ] {
+            put(&mut half, at, a, b);
+        }
+        assert_eq!(repeated(&c, &half, 100, &sel), (0, vec![true; 64]));
+        let mut whole = d.clone();
+        for at in [400, 700, 1000, 1300] {
+            put(&mut whole, at, 0, 64);
+        }
+        assert_eq!(repeated(&c, &whole, 100, &sel), (4, vec![true; 64]));
+        for at in [400, 700, 1000, 1300] {
+            put(&mut d, at, 0, 32);
+        }
+        let (n, keep) = repeated(&c, &d, 100, &sel);
+        assert_eq!(n, 4);
+        assert!(keep[..32].iter().all(|k| *k));
+        // Data agree by chance (1/8) in 2 of 4 copies now and then.
+        assert!(keep[32..].iter().filter(|k| **k).count() <= 5, "{keep:?}");
     }
 }
