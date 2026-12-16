@@ -3495,6 +3495,8 @@ mod v15_tester_tests;
 mod v16_tests;
 
 #[cfg(test)]
+mod s9t_tester_tests;
+#[cfg(test)]
 mod u34o_tester_tests;
 #[cfg(test)]
 mod u34t_tester_tests;
