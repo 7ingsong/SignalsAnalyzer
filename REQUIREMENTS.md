@@ -267,8 +267,8 @@ Priorities: **P0** â€” without it the program is not an SA counterpart; **P1** â
 | ID | Requirement | Pri |
 |---|---|---|
 | D-1 | Input: discriminator output (WF). Br is set manually (Enter) or from a measurement. Zero-beat lines along the X axis serve for coarse symbol timing adjustment. | P0 |
-| D-2 | Coarse phasing slider and fine phase. **Automatic phase synchronization** (on by default). | P0 |
-| D-3 | "Decision line" (threshold): above = 1, below = 0. Display of levels at the synchronization point, which makes it possible to identify C4FM. | P0 |
+| D-2 | Coarse phasing slider and fine phase. **Automatic phase synchronization** (on by default). Switching it off keeps the phase it found; with manual phase a Br change keeps the symbol grid at the left edge of the level display, so the Br can be found by hand (a Br error shows as level lines crossing along time in the level display). | P0 |
+| D-3 | "Decision line" (threshold): above = 1, below = 0. Display of levels at the synchronization point (the point sample at each fractional decision instant, as SA: thin stripes, also at a few samples per symbol), which makes it possible to identify C4FM. | P0 |
 | D-4 | Double half-wave detector (for "stressed" FSK and C4FM). | P1 |
 
 ### 9.2 Universal MFSK demodulator

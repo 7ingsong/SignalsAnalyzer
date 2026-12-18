@@ -12,8 +12,9 @@
 //!   and `Raw` (HEX bytes with `x` instead of the default 32-symbol map) · `More ▾` (bit
 //!   mapping, invert, differential, format, integrate-and-dump, double half-wave, equal
 //!   spacing, Copy / Save / Bit viewer — our extras, D-4, D-12, D-14).
-//! * **Level display** (black): the values around every decision instant as green → yellow
-//!   → white dot clouds, one column per `bits per pixel` symbols, one band per level; the
+//! * **Level display** (black): the value at every decision instant (point sample at the
+//!   fractional instant) as green → yellow → white dots, one column per `bits per pixel`
+//!   symbols, one band per level; the
 //!   white lines are the lines of solution (FSK-2: the decision line, draggable, D-3), the
 //!   blue ▶ markers on the left edge sit on the extreme levels and can be dragged, inner level
 //!   lines too (D-10); level numbers in a black column on the right. The right scroll bar is the brightness,
@@ -1133,6 +1134,62 @@ impl FskWin {
         Some(c)
     }
 
+    /// Pivot of the Br re-anchoring ([`demod::rephase_for_br`]): the instant of the first
+    /// symbol on the level display (its left edge), else the start of the V fragment.
+    fn phase_pivot(&self) -> f64 {
+        self.result
+            .as_ref()
+            .and_then(|r| r.instants.get(self.pos).copied())
+            .unwrap_or_else(|| self.sel.time.map_or(0.0, |t| t.0 as f64))
+    }
+
+    /// The phase found by the automatic synchronization of `r`, for the Br now entered: the
+    /// result may be of an older Br (stepped while its job ran); its grid is then kept at the
+    /// left edge of the level display (identity when the Br is the same).
+    fn adopted_phase(&self, r: &FskDemodResult) -> f64 {
+        demod::rephase_for_br(
+            r.timing.phase.rem_euclid(1.0),
+            r.params.br,
+            self.params.br,
+            self.signal.info.sample_rate,
+            self.phase_pivot(),
+        )
+    }
+
+    /// Manual phase after the edits of this frame (`before`: the parameters at its start), so
+    /// the Br can be found by hand as in SA (D-1, D-2):
+    /// * auto phase switched off with the check box: the phase found by the automatic
+    ///   synchronization is adopted (as `A`, [`FskWin::adopted_phase`]), not the stale manual
+    ///   one — the symbol grid stays where it was and only the clock is now the entered Br;
+    /// * Br changed (spinner or field) with manual phase: the phase is re-anchored at the
+    ///   first symbol on the level display ([`FskWin::phase_pivot`],
+    ///   [`demod::rephase_for_br`]), so a Br step turns the level lines about the display's
+    ///   left edge instead of the record start.
+    fn follow_phase_edits(&mut self, before: &FskDemodParams) {
+        if before.auto_phase
+            && !self.params.auto_phase
+            && self.params.phase == before.phase
+            && let Some(r) = &self.result
+            && r.params.auto_phase
+        {
+            self.params.phase = self.adopted_phase(r);
+        }
+        if !self.params.auto_phase
+            && !before.auto_phase
+            && self.params.br != before.br
+            && self.params.br > 0.0
+            && before.br > 0.0
+        {
+            self.params.phase = demod::rephase_for_br(
+                self.params.phase,
+                before.br,
+                self.params.br,
+                self.signal.info.sample_rate,
+                self.phase_pivot(),
+            );
+        }
+    }
+
     /// Draw the window. The document's parameters are not followed after the window opened
     /// (SA copies Br only at module start, spec §3.3).
     /// `doc_sel`: the document's current V × H selection (for the phase-detector button).
@@ -1147,6 +1204,7 @@ impl FskWin {
         let mut actions = Vec::new();
         let before = self.params.clone();
         self.top_bar(ui, &mut actions);
+        self.follow_phase_edits(&before);
         // The input filter's value follows the dem's Br until it is edited by hand (U-26).
         if !self.filter_value_set {
             self.filter_value = self.clamp_filter_value(self.params.br);
@@ -1304,7 +1362,7 @@ impl FskWin {
                             .clicked()
                             && let Some(r) = &self.result
                         {
-                            self.params.phase = r.timing.phase.rem_euclid(1.0);
+                            self.params.phase = self.adopted_phase(r);
                             self.params.auto_phase = false;
                         }
                         ui.add(
@@ -1847,26 +1905,13 @@ impl FskWin {
                 ui.input(|i| i.pointer.any_down()) && self.tex_key.is_some_and(|k| k.3 != size);
             self.lv_wanted = Some(key);
             if self.tex_key != Some(key) && self.lv_job.is_none() && !resizing {
-                let (s, off, pos, boost) = (
-                    self.signal.clone(),
-                    self.sig_off,
-                    self.pos,
-                    (1.0 - self.bright / 0.9) as f32,
-                );
+                let (pos, boost) = (self.pos, (1.0 - self.bright / 0.9) as f32);
                 let rr = r.clone();
                 self.lv_job = Some((
                     key,
                     sa_jobs::spawn("FSK level display", move |ctx| {
                         ctx.check()?;
-                        Ok(level_image(
-                            (&s, off),
-                            &rr,
-                            pos,
-                            spp,
-                            size,
-                            (vlo, vhi),
-                            boost,
-                        ))
+                        Ok(level_image(&rr, pos, spp, size, (vlo, vhi), boost))
                     }),
                 ));
             }
@@ -2750,14 +2795,21 @@ fn levels_nav(
     (pos.round().clamp(0.0, max) as usize, bpp)
 }
 
-/// SA's level display as an image of `size` pixels: from symbol `pos` on, `spp` symbols per
-/// pixel column (below 1 a symbol spans several columns and its samples spread over them),
-/// the samples within ±0.3 symbol of every decision instant are accumulated per pixel and
-/// coloured green → yellow → white; `boost` (−1…1) is the brightness. At most
-/// [`MAX_IMG_SYMBOLS`] symbols are read. `signal` starts at sample `offset` of the record (the
-/// instants are record indices).
+/// SA's level display (D-3) as an image of `size` pixels: from symbol `pos` on, `spp`
+/// symbols per pixel column, the **point sample at every decision instant** (`r.values`:
+/// cubic interpolation at the fractional instant, rectified if the double half-wave detector
+/// is on; the values the level statistics and the sync histogram use) is accumulated per pixel
+/// and coloured green → yellow → white; `boost` (−1…1) is the brightness. Zoomed in (below 1
+/// symbol per column) a symbol's value is drawn across its columns as a short dash. At most
+/// [`MAX_IMG_SYMBOLS`] symbols are read.
+///
+/// As SA: the levels at the instant, so a phase-detector output at a few samples per symbol
+/// (e.g. OQPSK at 4) shows flat bands of thin stripes (its ISI patterns at the instant), and a
+/// Br error with manual phase shows as levels opening and closing along time. (Accumulating the
+/// samples within ±0.3 symbol, rounded to the sample grid, smeared the bands with transition
+/// samples at low samples per symbol and drew a periodic eye pattern as the instants slid
+/// through the grid.)
 fn level_image(
-    (signal, offset): (&Signal, usize),
     r: &FskDemodResult,
     pos: usize,
     spp: f64,
@@ -2768,49 +2820,29 @@ fn level_image(
     let [w, h] = size;
     let mut counts = vec![0u32; w * h];
     let spp = spp.max(1e-6);
-    let sps = r.sr / r.params.br.max(1e-9);
-    let reach = (0.3 * sps).max(0.0);
-    // Columns per symbol: zoomed in, more samples per symbol so its cloud fills them.
+    // Columns per symbol (zoomed in: the symbol's dash).
     let cols = 1.0 / spp;
-    let points = (6.0f64).max(cols.min(2.0 * reach));
-    let step = (2.0 * reach / points).max(1.0);
-    let centre = r.params.rect_centre();
-    let rect = r.params.rectify;
-    let get = |i: usize| -> Option<f64> {
-        let v = match &signal.samples {
-            sa_core::Samples::Real(x) => f64::from(*x.get(i.checked_sub(offset)?)?),
-            sa_core::Samples::Complex(_) => return None,
-        };
-        Some(if rect { (v - centre).abs() } else { v })
-    };
     let span = (vhi - vlo).max(1e-12);
-    let n = r.instants.len();
+    let n = r.values.len();
     let last = (pos + (w as f64 * spp).ceil() as usize + 1)
         .min(n)
         .min(pos + MAX_IMG_SYMBOLS);
-    for (k, &t) in r.instants.iter().enumerate().take(last).skip(pos) {
+    for (k, &v) in r.values.iter().enumerate().take(last).skip(pos) {
+        let v = f64::from(v);
+        if !v.is_finite() {
+            continue;
+        }
+        let y = ((vhi - v) / span * h as f64).floor();
+        if y < 0.0 || y as usize >= h {
+            continue;
+        }
         let x0 = (k - pos) as f64 / spp;
-        let mut o = -reach;
-        while o <= reach + 1e-9 {
-            // Position of the sample inside the symbol's columns.
-            let frac = if reach > 0.0 {
-                (o + reach) / (2.0 * reach + 1e-9)
-            } else {
-                0.5
-            };
-            let col = (x0 + frac * cols.max(0.0)).floor();
-            let i = (t + o).round();
-            if col >= 0.0
-                && (col as usize) < w
-                && i >= 0.0
-                && let Some(v) = get(i as usize)
-            {
-                let y = ((vhi - v) / span * h as f64).floor();
-                if y >= 0.0 && (y as usize) < h {
-                    counts[y as usize * w + col as usize] += 1;
-                }
-            }
-            o += step;
+        let c0 = x0.floor().max(0.0) as usize;
+        // At least one column; the symbol's columns when zoomed in.
+        let c1 = ((x0 + cols).ceil() as usize).max(c0 + 1).min(w);
+        let row = y as usize * w;
+        for c in c0..c1 {
+            counts[row + c] += 1;
         }
     }
     let max = counts.iter().copied().max().unwrap_or(0).max(1) as f32;
@@ -3084,17 +3116,20 @@ mod tests {
         let s = fsk_signal(3);
         let dp = FskDemodParams::new(100.0, 2, 1400.0, 1600.0);
         let r = fsk::demodulate(&s, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
-        let img = level_image((&s, 0), &r, 0, 1.0, [100, 60], (1300.0, 1700.0), 0.0);
+        let img = level_image(&r, 0, 1.0, [100, 60], (1300.0, 1700.0), 0.0);
         let lit = |rows: std::ops::Range<usize>| {
             rows.flat_map(|y| (0..100).map(move |x| (x, y)))
                 .filter(|&(x, y)| img.pixels[y * 100 + x] != Color32::BLACK)
                 .count()
         };
         let (top, mid, bottom) = (lit(0..25), lit(28..32), lit(35..60));
-        assert!(top > 50 && bottom > 50, "top {top}, bottom {bottom}");
+        // One point sample per symbol, one symbol per column: every column has its dot in
+        // one of the bands.
+        assert!(top > 30 && bottom > 30, "top {top}, bottom {bottom}");
+        assert_eq!(top + bottom, 100, "top {top}, bottom {bottom}");
         assert!(mid < top / 4, "the gap between the bands is dark: {mid}");
         // Few symbols (zoomed in, 0.1 symbol per pixel): the image is filled to the right.
-        let img = level_image((&s, 0), &r, 0, 0.1, [100, 60], (1300.0, 1700.0), 0.0);
+        let img = level_image(&r, 0, 0.1, [100, 60], (1300.0, 1700.0), 0.0);
         let right = (0..60)
             .filter(|&y| (90..100).any(|x| img.pixels[y * 100 + x] != Color32::BLACK))
             .count();
@@ -4008,6 +4043,10 @@ mod u20_tester_tests;
 #[cfg(test)]
 mod u26_tests;
 
+#[cfg(test)]
+mod level_display_tester_tests;
+#[cfg(test)]
+mod level_display_tests;
 #[cfg(test)]
 mod u26t_tests;
 #[cfg(test)]
