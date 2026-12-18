@@ -1346,10 +1346,15 @@ earlier versions, where the phase detector opened a WaveForm directly, restore a
   use the LPF there.
 * **Auto phase sync** (default): the clock line of the transitions with a coarse Br search
   ±2 %; bursts and idle runs are timed segment by segment; "Clock line weak: check Br" when it
-  is not clear. Or a coarse phase slider, plus a fine phase.
+  is not clear. Or a coarse phase slider, plus a fine phase. Unticking the check box keeps
+  the phase the automatic synchronization found (as `A`); then a Br change (▲▼ per digit or
+  the field) keeps the symbol grid at the left edge of the level display, so a Br error shows as
+  level lines that cross and open along time and the right Br makes them straight.
 * Integrate-and-dump decisions. Default: the central half symbol for FSK-2, a point sample for
   MFSK (the window would average in the transitions of close levels; C4FM gains from 0.5 at low
-  SNR). The level display always shows point samples, that is the true levels.
+  SNR). The level display always shows the point sample at each decision instant (interpolated
+  at the fractional instant), that is the true levels: at a few samples per symbol (e.g. OQPSK
+  at 4) each band is made of thin stripes, the levels of the ISI patterns at the instant.
 * **Double half-wave detector**: the centre c is frozen at the middle of the markers when it
   is switched on and can be edited; the markers then sit on the folded levels.
 * The signal plot shows the zero-beat lines (boundaries), the decision instants, the

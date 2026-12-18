@@ -4,6 +4,10 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+### Fixed
+- **FSK / MFSK dem: the level display at a few samples per symbol shows the levels as SA does** (D-1…D-3, forum report on a 24 kBd HF record at 96 kHz, 4 samples per symbol). The display accumulated the samples within ±0.3 symbol of each decision instant, rounded to the sample grid: at 4 samples per symbol this drew transition samples into the bands, and as the instants slid through the sample grid (Br is not a divisor of Fd) the bands opened and closed periodically along time, an eye pattern that no Br could straighten. It now shows, as SA, the point sample at each (fractional) decision instant — the values the level statistics and the sync histogram use — so the bands are flat and made of thin stripes (the levels of the ISI patterns at the instant); zoomed in below one symbol per pixel a symbol is a short dash.
+- **FSK / MFSK dem: the Br can be found by hand with auto phase off** (D-1, D-2). Unticking the auto phase check box kept the stale manual phase (0 unless `A` had been pressed), so the instants could sit on the transitions; it now adopts the phase found by the automatic synchronization, as `A` does (both carried over to the Br now entered if the last result was of another Br). A Br change (spin buttons or field) with manual phase now keeps the symbol grid at the first symbol shown on the level display (its left edge) instead of turning it about the record start, where a fine step on a fragment far into the record also jumped its phase. A Br error then shows as level lines that cross and open along time, and the right Br makes them straight. With auto phase on, the clock is tracked (±2 %), so the display is straight without the arrows.
+
 ## [0.13.0] - 2026-12-17
 
 ### Added

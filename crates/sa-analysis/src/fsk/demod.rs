@@ -632,6 +632,19 @@ pub struct FskDemodResult {
     pub sync_hist: Histogram,
 }
 
+/// Manual phase (D-2, [`FskDemodParams::phase`]: a symbol boundary at `(k + phase)·sr/Br` from
+/// the record start) after a Br change `br_old → br_new` that keeps the boundaries at sample
+/// `pivot` (a fractional sample index of the record; the FSK dem window uses the first
+/// decision instant on its level display) where they were: `phase + pivot·(br_new − br_old)/sr`,
+/// mod 1. Without it a Br step would turn the symbol grid about the record start and, for a
+/// fragment far into the record, also shift its phase at the fragment (0.001 Bd at 400 s:
+/// 0.4 symbol), so the levels could not be straightened by hand with the Br spinner (SA's
+/// workflow: a Br error shows as levels opening and closing along time; the right Br makes
+/// them straight). Computed in `f64`: exact to < 1e-9 symbol for records of hours.
+pub fn rephase_for_br(phase: f64, br_old: f64, br_new: f64, sr: f64, pivot: f64) -> f64 {
+    (phase + pivot * (br_new - br_old) / sr).rem_euclid(1.0)
+}
+
 /// Decision instants inside `[a, b)`: `u(n) = Br·n/sr + φ(n)/2π = k + ½ + fine` (u is an
 /// integer at the boundaries). Strictly increasing by at least half a symbol (a phase step
 /// between segments never duplicates an instant).
@@ -1323,5 +1336,114 @@ mod tests {
                 .check(8000.0)
                 .is_err()
         );
+    }
+
+    /// GMSK (B·T 0.3, deviation ±Br/4 = ±600 Hz) at 2400.12 Bd and 9600 Hz — 3.9998 samples
+    /// per symbol, so the instants slide through the sample grid — after the phase detector:
+    /// the low-sps case of the forum's 24 kBd OQPSK record.
+    fn low_sps_pd() -> (Signal, f64) {
+        let (sr, br) = (9600.0, 2400.12);
+        let x = sa_gen::msk(&sa_gen::MskParams {
+            sample_rate: sr,
+            carrier: 0.0,
+            baud: br,
+            len: 80_000,
+            amp: 0.5,
+            bt: Some(0.3),
+            complex: true,
+            seed: 11,
+        });
+        let z = sa_dsp::discriminator::phase_detector(
+            &x,
+            sr,
+            Some((-2400.0, 2400.0)),
+            None,
+            true,
+            &sa_dsp::no_progress,
+        )
+        .unwrap();
+        (Signal::new(z.into(), sr, "pd"), br)
+    }
+
+    /// Fraction of the point samples in the gap between the levels (within 15 % of the
+    /// spacing around the decision line; the innermost GMSK stripes, 1010…, are at ±22 %).
+    fn gap_fraction(r: &FskDemodResult) -> f64 {
+        let thr = r.threshold.unwrap();
+        let half = 0.15 * (r.lines[1] - r.lines[0]);
+        let n = r
+            .values
+            .iter()
+            .filter(|&&v| (f64::from(v) - thr).abs() < half)
+            .count();
+        n as f64 / r.values.len() as f64
+    }
+
+    /// D-1 / D-2 at 4 samples per symbol: the point samples at the instants have an open gap
+    /// with auto phase and with the adopted phase at the right Br; a Br error with manual
+    /// phase (one symbol of slip over the fragment) fills it; the Br spinner's re-anchoring
+    /// ([`rephase_for_br`]) brings the levels back when the Br is right again.
+    #[test]
+    fn low_sps_manual_br_is_found_by_hand() {
+        let (s, br) = low_sps_pd();
+        let sr = s.info.sample_rate;
+        let sel = Selection::default().with_time(4_000, 76_000);
+        let mut dp = FskDemodParams::new(br, 2, -600.0, 600.0);
+        let auto = demodulate(&s, &sel, &dp, &sa_dsp::no_progress).unwrap();
+        assert!(auto.timing.locked, "{} dB", auto.timing.line_db);
+        let g = gap_fraction(&auto);
+        assert!(g < 0.01, "auto phase: {g}");
+        // A off: the adopted phase at the entered Br.
+        dp.auto_phase = false;
+        dp.phase = auto.timing.phase;
+        let man = demodulate(&s, &sel, &dp, &sa_dsp::no_progress).unwrap();
+        let g = gap_fraction(&man);
+        assert!(g < 0.01, "manual phase, right Br: {g}");
+        // One spinner step on the 0.1 digit: 0.1/2400 × 18 000 symbols = 0.75 symbol of slip.
+        let pivot = sel.time.unwrap().0 as f64;
+        let mut off = dp.clone();
+        off.br = br - 0.1;
+        off.phase = rephase_for_br(dp.phase, br, off.br, sr, pivot);
+        let r = demodulate(&s, &sel, &off, &sa_dsp::no_progress).unwrap();
+        // The grid is kept at the fragment start…
+        assert!(
+            (r.instants[0] - man.instants[0]).abs() < 1e-3,
+            "{} vs {}",
+            r.instants[0],
+            man.instants[0]
+        );
+        let g_off = gap_fraction(&r);
+        assert!(g_off > 0.1, "a Br error shows: {g_off}");
+        // …and the levels open again where the instants are back on the symbol centres:
+        // the first tenth is still clean.
+        let tenth = r.values.len() / 10;
+        let head = r.values[..tenth]
+            .iter()
+            .filter(|&&v| f64::from(v).abs() < 150.0)
+            .count();
+        assert!(
+            head * 100 < tenth,
+            "the fragment start stays open: {head}/{tenth}"
+        );
+        // ▲ back to the right Br: straight again.
+        let mut back = off.clone();
+        back.br = br;
+        back.phase = rephase_for_br(off.phase, off.br, br, sr, pivot);
+        assert!((back.phase - dp.phase).abs() < 1e-9);
+        let r = demodulate(&s, &sel, &back, &sa_dsp::no_progress).unwrap();
+        assert!(gap_fraction(&r) < 0.01);
+    }
+
+    /// [`rephase_for_br`] keeps the boundary at the pivot (u(pivot) mod 1) and is the
+    /// identity at the record start.
+    #[test]
+    fn rephase_keeps_the_boundary_at_the_pivot() {
+        let (sr, b0, b1, pivot) = (96_000.0, 24_000.255, 24_000.3, 44_502_000.5);
+        let p0 = 0.651;
+        let p1 = rephase_for_br(p0, b0, b1, sr, pivot);
+        let u = |br: f64, ph: f64| (pivot * br / sr - ph).rem_euclid(1.0);
+        let d = (u(b0, p0) - u(b1, p1)).rem_euclid(1.0);
+        assert!(d.min(1.0 - d) < 1e-9, "{d}");
+        assert_eq!(rephase_for_br(p0, b0, b1, sr, 0.0), p0);
+        assert!((0.0..1.0).contains(&p1));
     }
 }
