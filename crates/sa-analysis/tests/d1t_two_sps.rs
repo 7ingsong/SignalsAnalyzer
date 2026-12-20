@@ -145,7 +145,8 @@ fn real_fsk_through_the_phase_detector() -> Vec<String> {
     let sel = Selection::default().with_time(m, n - m);
     let mut fails = Vec::new();
     for e in [4824.1206, 4775.8794] {
-        let p = FskDemodParams::new(e, 2, -br / 2.0, br / 2.0);
+        let mut p = FskDemodParams::new(e, 2, -br / 2.0, br / 2.0);
+        p.track = true;
         let r = fsk::demodulate(&sig, &sel, &p, &no_progress).unwrap();
         eprintln!(
             "real FSK-2 1.99 sps 20 s, Br {e}: tracked {:.4}, line {:.1} dB, locked {}, mirror \

@@ -4358,6 +4358,7 @@ impl SaApp {
         crate::wave_view::remember_wf_filter(&self.ctx, self.settings.wf_filter);
         crate::fsk_view::remember_fsk_filter(&self.ctx, self.settings.fsk_filter);
         crate::wave_view::remember_wf_sum(&self.ctx, self.settings.wf_sum);
+        crate::fsk_view::remember_fsk_track(&self.ctx, self.settings.fsk_track);
     }
 
     /// The last used filter rows changed in a window (U-32): remember them in the settings
@@ -4366,11 +4367,13 @@ impl SaApp {
         let wf = crate::wave_view::remembered_wf_filter(ctx);
         let fsk = crate::fsk_view::remembered_fsk_filter(ctx);
         let sum = crate::wave_view::remembered_wf_sum(ctx);
-        if (wf, fsk, sum)
+        let track = crate::fsk_view::remembered_fsk_track(ctx);
+        if (wf, fsk, sum, track)
             == (
                 self.settings.wf_filter,
                 self.settings.fsk_filter,
                 self.settings.wf_sum,
+                self.settings.fsk_track,
             )
             || ctx.input(|i| i.pointer.any_down())
         {
@@ -4379,6 +4382,7 @@ impl SaApp {
         self.settings.wf_filter = wf;
         self.settings.fsk_filter = fsk;
         self.settings.wf_sum = sum;
+        self.settings.fsk_track = track;
         if self.persist_settings {
             self.settings.save();
         }

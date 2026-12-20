@@ -9,6 +9,7 @@
 //! * [`histogram`]: level histograms and Count freqs (W-8, D-20…D-23).
 //! * [`demod`]: FSK-2 and universal MFSK demodulators with auto phase sync, levels display,
 //!   bit mapping and the inversion check (D-1…D-4, D-10…D-14).
+//! * [`phase_search`]: SA's `A`, the best sampling instant at the entered Br (D-2).
 //! * [`shape`]: h / B·T of GMSK, MSK, GFSK (D-31).
 //! * [`vmw`]: VMW raster and period alignment (V-1…V-5).
 //! * [`bitview`]: bit stream viewer analysis — period and sync word search (D-30).
@@ -18,13 +19,14 @@ pub mod bitview;
 pub mod demod;
 pub mod histogram;
 pub mod input_filter;
+pub mod phase_search;
 pub mod shape;
 pub mod vmw;
 
 pub use aof::{AofParams, AofResult, aof};
 pub use demod::{
-    BitMapping, DemodInput, FskDemodParams, FskDemodResult, MIRROR_AMBIGUOUS_MSG, demodulate,
-    demodulate_at,
+    BitMapping, DemodInput, FskDemodParams, FskDemodResult, MIRROR_AMBIGUOUS_MSG, TimingMode,
+    demodulate, demodulate_at,
 };
 pub use histogram::{CountFreqs, CountFreqsError, Histogram, count_freqs, count_freqs_values};
 pub use input_filter::{FilteredInput, InputFilter, filter_input};

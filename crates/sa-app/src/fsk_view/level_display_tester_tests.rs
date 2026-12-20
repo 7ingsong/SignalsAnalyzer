@@ -264,7 +264,7 @@ fn golden_low_sps_flat_bands_dark_gaps() {
         for (what, r) in [("auto", &auto), ("manual", &man)] {
             let n = r.values.len();
             let spp = n as f64 / size[0] as f64;
-            let img = level_image(r, 0, spp, size, view, 0.0);
+            let img = level_image(r, 0, spp, size, view);
             let xs = 0..size[0] - 2;
             let nc = xs.len();
             let g: Vec<usize> = gaps(&c.nominal, 0.15)
@@ -321,7 +321,7 @@ fn low_sps_with_noise_keeps_a_gap() {
     let r = fsk::demodulate(&s, &sel, &dp, &sa_dsp::no_progress).unwrap();
     let size = [600usize, 240usize];
     let view = (-900.0, 900.0);
-    let img = level_image(&r, 0, r.values.len() as f64 / 600.0, size, view, 0.0);
+    let img = level_image(&r, 0, r.values.len() as f64 / 600.0, size, view);
     let g = cols_lit_in(&img, 0..598, (-120.0, 120.0), view);
     let hi = cols_lit_in(&img, 0..598, (420.0, 700.0), view);
     let lo = cols_lit_in(&img, 0..598, (-700.0, -420.0), view);
@@ -389,7 +389,7 @@ fn ppm_br_error_deep_in_a_long_fragment() {
     let view = (-900.0, 900.0);
     let spp = 250.0;
     let gap = (-150.0, 150.0);
-    let img = level_image(&m0, w.pos, spp, size, view, 0.0);
+    let img = level_image(&m0, w.pos, spp, size, view);
     let g0 = cols_lit_in(&img, 0..600, gap, view);
     assert_eq!(g0, 0, "right Br, manual phase: straight");
     let phase0 = w.params.phase;
@@ -405,7 +405,7 @@ fn ppm_br_error_deep_in_a_long_fragment() {
     let m1 = fsk::demodulate(&s, &sel, &w.params, &sa_dsp::no_progress).unwrap();
     let d = nearest(&m1, edge) - edge;
     assert!(d.abs() < 1e-3, "left edge kept: {d} samples");
-    let img = level_image(&m1, w.pos, spp, size, view, 0.0);
+    let img = level_image(&m1, w.pos, spp, size, view);
     let left = cols_lit_in(&img, 0..60, gap, view);
     let right = cols_lit_in(&img, 450..600, gap, view);
     println!("5 ppm high: gap columns lit, left 60: {left}, right 150: {right}");
@@ -430,7 +430,7 @@ fn ppm_br_error_deep_in_a_long_fragment() {
         w.params.phase
     );
     let m2 = fsk::demodulate(&s, &sel, &w.params, &sa_dsp::no_progress).unwrap();
-    let img = level_image(&m2, w.pos, spp, size, view, 0.0);
+    let img = level_image(&m2, w.pos, spp, size, view);
     assert_eq!(cols_lit_in(&img, 0..600, gap, view), 0, "straight again");
     println!("ppm test: {:.1} s", t0.elapsed().as_secs_f64());
 }
@@ -470,7 +470,8 @@ fn rephase_long_record_and_wraparound() {
 
 /// 50 Bd FSK-2 at 8 kHz (160 samples per symbol): at auto fit (a symbol spans several
 /// columns) and at 1 bpp the two bands are drawn bright (every lit pixel at least the full
-/// green of the scale) at the window's default brightness, and nothing between them.
+/// green of the scale) with the window's default palette and automatic levels, and nothing
+/// between them.
 #[test]
 fn oversampled_fsk_is_visible_at_auto_fit_and_1bpp() {
     let (sr, br) = (8000.0, 50.0);
@@ -486,8 +487,6 @@ fn oversampled_fsk_is_visible_at_auto_fit_and_1bpp() {
         seed: 8,
     };
     let s = pd(&sa_gen::fsk(&p), sr, (1000.0, 2000.0));
-    let w = window(&s, Selection::default(), br);
-    let boost = (1.0 - w.bright / 0.9) as f32;
     let mut dp = FskDemodParams::new(br, 2, 1300.0, 1700.0);
     dp.auto_phase = true;
     let r = fsk::demodulate(&s, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
@@ -495,7 +494,7 @@ fn oversampled_fsk_is_visible_at_auto_fit_and_1bpp() {
     assert!((190..=201).contains(&n), "{n} symbols");
     let view = (1100.0, 1900.0);
     for spp in [n as f64 / 600.0, 1.0] {
-        let img = level_image(&r, 0, spp, [600, 200], view, boost);
+        let img = level_image(&r, 0, spp, [600, 200], view);
         let shown = ((n as f64 / spp).floor() as usize).min(600);
         let hi = cols_lit_in(&img, 0..shown, (1650.0, 1750.0), view);
         let lo = cols_lit_in(&img, 0..shown, (1250.0, 1350.0), view);
@@ -525,7 +524,7 @@ fn zoomed_dashes_at_the_edges() {
     let view = (-900.0, 900.0);
     let h = 180;
     for (w, spp, pos) in [(101usize, 0.37, 17usize), (257, 0.1, 1234), (33, 0.73, 0)] {
-        let img = level_image(&r, pos, spp, [w, h], view, 0.0);
+        let img = level_image(&r, pos, spp, [w, h], view);
         for x in 0..w {
             let k = (0..h).filter(|&y| lit(&img, x, y)).count();
             assert!((1..=2).contains(&k), "w {w} spp {spp}: column {x} has {k}");
@@ -538,24 +537,24 @@ fn zoomed_dashes_at_the_edges() {
         assert!(lit(&img, w - 1, yl), "last column shows symbol {kx}");
     }
     // Near the end: 3 symbols at 10 columns each, then black.
-    let img = level_image(&r, n - 3, 0.1, [100, h], view, 0.0);
+    let img = level_image(&r, n - 3, 0.1, [100, h], view);
     for x in 0..100 {
         let k = (0..h).filter(|&y| lit(&img, x, y)).count();
         assert_eq!(k, usize::from(x < 30), "column {x}");
     }
     // Past the end / degenerate sizes.
-    let img = level_image(&r, n + 5, 0.1, [50, 20], view, 0.0);
+    let img = level_image(&r, n + 5, 0.1, [50, 20], view);
     assert!(img.pixels.iter().all(|&c| c == Color32::BLACK));
-    let img = level_image(&r, 0, 1e-9, [1, 1], view, 0.0);
+    let img = level_image(&r, 0, 1e-9, [1, 1], view);
     assert_eq!(img.size, [1, 1]);
-    let img = level_image(&r, 0, 1e9, [7, 3], view, 0.0);
+    let img = level_image(&r, 0, 1e9, [7, 3], view);
     assert_eq!(img.pixels.len(), 21);
     // NaN / out-of-range values are skipped.
     let mut rr = r.clone();
     rr.values[0] = f32::NAN;
     rr.values[1] = 1e9;
     rr.values[2] = -1e9;
-    let img = level_image(&rr, 0, 0.1, [30, h], view, 0.0);
+    let img = level_image(&rr, 0, 0.1, [30, h], view);
     for x in 0..30 {
         assert_eq!((0..h).filter(|&y| lit(&img, x, y)).count(), 0, "column {x}");
     }
@@ -752,14 +751,7 @@ fn ui_untick_then_spin_br_down_and_back() {
     rig.settle(&mut w);
     let m2 = w.result.clone().unwrap();
     let view = (-900.0, 900.0);
-    let img = level_image(
-        &m2,
-        0,
-        m2.values.len() as f64 / 600.0,
-        [600, 200],
-        view,
-        0.0,
-    );
+    let img = level_image(&m2, 0, m2.values.len() as f64 / 600.0, [600, 200], view);
     assert_eq!(cols_lit_in(&img, 0..598, (-150.0, 150.0), view), 0);
 }
 

@@ -318,6 +318,9 @@ fn lpf_lowers_mfsk_spread_and_errors() {
 fn rrc_and_lpf_lower_fsk2_errors_and_back_restores() {
     let g = make_sig(2, 600.0, 600.0, 1.0, -3.0, 12);
     let mut w = win(&g, 2);
+    // With the Br tracking (Track): its timing on the noisy input leaves the errors the
+    // filters are measured against (SA's auto phase at the exact Br has only 0.3 % here).
+    w.set_track(true);
     let mut rig = Rig::new();
     rig.settle(&mut w);
     let r0 = result(&w);

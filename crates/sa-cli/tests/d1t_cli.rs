@@ -145,8 +145,11 @@ fn errors(truth: &[u8], got: &[u8]) -> (usize, usize) {
     best
 }
 
+/// `sa demod fsk2` with the Br tracking (`--track`, the timing this suite tests).
 fn demod_args<'a>(file: &'a str, br: &'a str, lo: &'a str, hi: &'a str) -> Vec<&'a str> {
-    vec!["demod", "fsk2", file, "--br", br, "--lo", lo, "--hi", hi]
+    vec![
+        "demod", "fsk2", file, "--br", br, "--lo", lo, "--hi", hi, "--track",
+    ]
 }
 
 /// The phase-detector output at 2.00001 and 1.8 samples per symbol, entered Br exact and

@@ -1,7 +1,15 @@
 //! FSK-2 (D-1…D-4) and universal MFSK (D-10…D-14) demodulators working on a discriminator
 //! output (the phase detector's WF document, or any real WF signal).
 //!
-//! # Symbol timing ([`symbol_timing`])
+//! # Timing modes ([`TimingMode`])
+//! * **Phase** (auto phase on, `track` off — the default, SA's `A`): the Br entered is taken as
+//!   correct and only the best sampling instant is found, by two Brent searches maximising
+//!   the mean absolute soft value at the instants ([`super::phase_search`]). A wrong Br then
+//!   shows as level lines that slope and cross in the level display.
+//! * **Track** (auto phase and `track` on): the Br tracking below.
+//! * **Manual**: the phase (coarse slider + fine phase) at the entered Br.
+//!
+//! # Br tracking ([`symbol_timing`], `track` on)
 //! The magnitude of the derivative `d[n] = |x[n+1] − x[n−1]|` is a train of pulses at the
 //! symbol boundaries (present whenever the level changes, absent in runs). Its spectral line
 //! at Br carries the boundary phase: per block of 64 symbols
@@ -96,7 +104,9 @@ pub struct FskDemodParams {
     pub level_lines: Option<Vec<f64>>,
     /// FSK-2 decision line; `None` → midway between the markers.
     pub threshold: Option<f64>,
-    /// Automatic phase synchronization (default on).
+    /// Automatic phase synchronization (default on): SA's `A`, the best sampling instant at
+    /// the entered Br ([`TimingMode::Phase`]); with [`FskDemodParams::track`] the Br is
+    /// tracked too.
     pub auto_phase: bool,
     /// Manual clock phase: position of a symbol boundary, in symbols (0…1) from the start of
     /// the record (used without auto phase).
@@ -119,6 +129,13 @@ pub struct FskDemodParams {
     /// cosine 4-level FSK (C4FM) gains from 0.5 at low SNR (SER 0.10 → 0.04 at 16 dB).
     #[serde(default)]
     pub integrate: f64,
+    /// Track the symbol rate (the FSK dem's `Track` check box, CLI `--track`; off by default,
+    /// also in older sessions): with `auto_phase`, the clock line with a Br search over ±2 %
+    /// and segment-by-segment timing ([`symbol_timing_with`]). Off (with `auto_phase`): SA's
+    /// `A` — only the sampling instant is found, at the entered Br ([`TimingMode`]). Without
+    /// `auto_phase` it has no effect (the manual phase).
+    #[serde(default)]
+    pub track: bool,
 }
 
 /// Default integrate-and-dump window for `levels` levels, symbols: 0.5 for FSK-2, 0 for MFSK.
@@ -149,6 +166,19 @@ impl FskDemodParams {
             rectify: false,
             rect_centre: None,
             integrate: default_integrate(levels),
+            track: false,
+        }
+    }
+
+    /// How the decision instants are found: the manual phase without `auto_phase` (a phase
+    /// set by hand always wins), Br tracking with `auto_phase` and `track`, else SA's
+    /// phase-only `A`. (The FSK dem window ticks the auto phase when Track is ticked, and
+    /// unticks Track with it.)
+    pub fn timing_mode(&self) -> TimingMode {
+        match (self.auto_phase, self.track) {
+            (false, _) => TimingMode::Manual,
+            (true, true) => TimingMode::Track,
+            (true, false) => TimingMode::Phase,
         }
     }
 
@@ -249,6 +279,37 @@ pub struct Timing {
     /// instead of "clock line weak".
     #[serde(default)]
     pub mirror_ambiguous: bool,
+    /// SA-style auto phase ([`TimingMode::Phase`], [`super::phase_search`]): the eye contrast
+    /// of the phase scan, `(max − min) / max` of the mean |soft value| over the sampling
+    /// offsets (≈ 0.3…0.9 at the right Br, near 0 when a wrong Br smears the eye). `None` for
+    /// the tracking and the manual timing.
+    #[serde(default)]
+    pub eye_contrast: Option<f64>,
+}
+
+/// How the decision instants are found ([`FskDemodParams::timing_mode`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TimingMode {
+    /// Manual phase (`phase`, `fine`) at the entered Br.
+    Manual,
+    /// SA's `A`: the best sampling instant at the entered Br, which is taken as correct (no
+    /// Br estimation; [`super::phase_search::phase_timing`]).
+    Phase,
+    /// Br tracking ([`symbol_timing_with`]): the clock line, a Br search over ±2 %, segment
+    /// by segment (bursts), the phase following the transmitter's clock.
+    Track,
+}
+
+impl TimingMode {
+    /// Name used in the CLI's report and JSON (`manual`, `phase`, `track`).
+    pub fn name(self) -> &'static str {
+        match self {
+            TimingMode::Manual => "manual",
+            TimingMode::Phase => "phase",
+            TimingMode::Track => "track",
+        }
+    }
 }
 
 /// Line strength (dB above the derivative's spectrum next to the line) above which the timing
@@ -1214,6 +1275,7 @@ fn fixed_rate_timing(
         locked: false,
         segments: segs.len(),
         mirror_ambiguous: false,
+        eye_contrast: None,
     };
     let phi0 = t.phase_at(a as f64);
     t.phase = (-phi0 / std::f64::consts::TAU).rem_euclid(1.0);
@@ -1406,6 +1468,7 @@ fn timing_from(
         locked: line_db >= LOCK_DB,
         segments: segs.len(),
         mirror_ambiguous: false,
+        eye_contrast: None,
     };
     let phi0 = t.phase_at(a as f64);
     t.phase = (-phi0 / std::f64::consts::TAU).rem_euclid(1.0);
@@ -1770,24 +1833,58 @@ pub fn demodulate(
     if progress(0.1).is_break() {
         return Err(OpError::Cancelled);
     }
-    let timing = if p.auto_phase {
-        symbol_timing_with(
+    let lines = p.lines();
+    let centre = p.rect_centre();
+    let tf = |v: f32| -> f32 {
+        if p.rectify {
+            (f64::from(v) - centre).abs() as f32
+        } else {
+            v
+        }
+    };
+    let threshold = (p.levels == 2).then(|| p.threshold.unwrap_or(0.5 * (lines[0] + lines[1])));
+    let timing = match p.timing_mode() {
+        TimingMode::Track => symbol_timing_with(
             x,
             range,
             sr,
             p.br,
             &sa_dsp::progress::stage(progress, 0.1, 0.5),
-        )?
-    } else {
-        let ph = -std::f64::consts::TAU * p.phase;
-        Timing {
-            phase: p.phase.rem_euclid(1.0),
-            track: vec![(a as f64, ph, 0)],
-            br_tracked: p.br,
-            line_db: f64::NAN,
-            locked: false,
-            segments: 1,
-            mirror_ambiguous: false,
+        )?,
+        TimingMode::Phase => {
+            // The soft value ([`super::phase_search::Soft`]): the distance from the decision
+            // centre, capped at the outer lines; with the double half-wave detector the raw
+            // value about its centre (on the folded value a transition between opposite levels
+            // passes the fold, far from the folded decision line, and would count fully).
+            let (l0, l1) = (lines[0], lines[lines.len() - 1]);
+            let soft = if p.rectify {
+                let r = l0.abs().max(l1.abs());
+                super::phase_search::Soft::new(centre, centre - r, centre + r)
+            } else {
+                let c = threshold.unwrap_or(0.5 * (l0 + l1));
+                super::phase_search::Soft::new(c, l0, l1)
+            };
+            super::phase_search::phase_timing(
+                x,
+                range,
+                sr,
+                p.br,
+                |v| soft.of(f64::from(v)),
+                &sa_dsp::progress::stage(progress, 0.1, 0.5),
+            )?
+        }
+        TimingMode::Manual => {
+            let ph = -std::f64::consts::TAU * p.phase;
+            Timing {
+                phase: p.phase.rem_euclid(1.0),
+                track: vec![(a as f64, ph, 0)],
+                br_tracked: p.br,
+                line_db: f64::NAN,
+                locked: false,
+                segments: 1,
+                mirror_ambiguous: false,
+                eye_contrast: None,
+            }
         }
     };
     if progress(0.5).is_break() {
@@ -1795,8 +1892,6 @@ pub fn demodulate(
     }
     // Instants: u(n) = Br·n/sr + φ(n)/2π = k + ½ + fine (u is an integer at the boundaries).
     let instants = decision_instants(&timing, p.br, sr, p.fine, (a, b));
-    let lines = p.lines();
-    let centre = p.rect_centre();
     // The value at a fractional instant: cubic at 3 samples per symbol and more; below, the
     // band-limited (windowed-sinc) reconstruction (cubic interpolation loses the levels of a
     // signal sampled near 2 samples per symbol; above, its mild smoothing of the noise is
@@ -1807,13 +1902,6 @@ pub fn demodulate(
             sa_dsp::sinc::sinc_at(len, |i| x[i], t)
         } else {
             cubic_at(x, t)
-        }
-    };
-    let tf = |v: f32| -> f32 {
-        if p.rectify {
-            (f64::from(v) - centre).abs() as f32
-        } else {
-            v
         }
     };
     // Integrate-and-dump around the instant (a matched filter for a flat level): the mean of
@@ -1839,7 +1927,6 @@ pub fn demodulate(
     } else {
         instants.par_iter().map(|&t| value_at(t)).collect()
     };
-    let threshold = (p.levels == 2).then(|| p.threshold.unwrap_or(0.5 * (lines[0] + lines[1])));
     let symbols: Vec<u32> = decision_values
         .par_iter()
         .map(|&v| match threshold {
@@ -2464,7 +2551,8 @@ mod tests {
             let (s, br, truth) = two_sps_pd(sr, sps, 60_000);
             let sel = Selection::default().with_time(1_000, 59_000);
             for d in entered {
-                let dp = FskDemodParams::new(br + d, 2, -br / 4.0, br / 4.0);
+                let mut dp = FskDemodParams::new(br + d, 2, -br / 4.0, br / 4.0);
+                dp.track = true;
                 let r = demodulate(&s, &sel, &dp, &sa_dsp::no_progress).unwrap();
                 let t = &r.timing;
                 assert!(

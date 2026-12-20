@@ -769,7 +769,10 @@ pub fn run_fsk_demod(
     let mut p = FskDemodParams::new(br, levels, lo, hi);
     p.threshold = o.threshold;
     p.auto_phase = !o.manual_phase;
+    p.track = o.track && p.auto_phase;
     p.phase = o.clock_phase;
+    let mode = p.timing_mode();
+    let tracking = mode == demod::TimingMode::Track;
     p.fine = o.fine;
     if let Some(w) = o.integrate {
         p.integrate = w;
@@ -835,10 +838,12 @@ pub fn run_fsk_demod(
             "bits": bits.len(),
             "lines": r.lines,
             "threshold": r.threshold,
-            "timing": {"phase": r.timing.phase, "br_tracked": r.timing.br_tracked,
+            "timing": {"mode": mode.name(), "phase": r.timing.phase,
+                       "br_tracked": tracking.then_some(r.timing.br_tracked),
                        "line_db": r.timing.line_db, "locked": r.timing.locked,
                        "segments": r.timing.segments,
-                       "mirror_ambiguous": r.timing.mirror_ambiguous},
+                       "mirror_ambiguous": r.timing.mirror_ambiguous,
+                       "eye_contrast": r.timing.eye_contrast},
             "level_stats": r.level_stats,
             "ambiguous": r.ambiguous,
             "runs": runs,
@@ -863,14 +868,25 @@ pub fn run_fsk_demod(
     if let Some(f) = &filt {
         writeln!(out, "  input filter: {}", f.label())?;
     }
-    writeln!(
-        out,
-        "  timing: {} phase {:.3} symbol, clock line {:.1} dB, tracked Br {:.4} Bd",
-        if p.auto_phase { "auto" } else { "manual" },
-        r.timing.phase,
-        r.timing.line_db,
-        r.timing.br_tracked
-    )?;
+    match mode {
+        demod::TimingMode::Track => writeln!(
+            out,
+            "  timing: track phase {:.3} symbol, clock line {:.1} dB, tracked Br {:.4} Bd",
+            r.timing.phase, r.timing.line_db, r.timing.br_tracked
+        )?,
+        demod::TimingMode::Phase => writeln!(
+            out,
+            "  timing: auto phase {:.3} symbol at Br {} Bd (not tracked), eye contrast {:.2}",
+            r.timing.phase,
+            br,
+            r.timing.eye_contrast.unwrap_or(f64::NAN)
+        )?,
+        demod::TimingMode::Manual => writeln!(
+            out,
+            "  timing: manual phase {:.3} symbol at Br {} Bd",
+            r.timing.phase, br
+        )?,
+    }
     writeln!(
         out,
         "  levels at the sync instants (line: mean ± std, count):"
@@ -882,13 +898,24 @@ pub fn run_fsk_demod(
             l.line, l.mean, l.std, l.count
         )?;
     }
-    if p.auto_phase && !r.timing.locked {
+    if mode == demod::TimingMode::Phase && !r.timing.locked {
+        writeln!(
+            out,
+            "  warning: eye nearly closed at every phase (contrast {:.2}): check Br (or few \
+             transitions in the fragment), or try --track",
+            r.timing.eye_contrast.unwrap_or(0.0)
+        )?;
+        eprintln!(
+            "warning: eye nearly closed at every phase: check Br (or few transitions in the fragment)"
+        );
+    }
+    if tracking && !r.timing.locked {
         if r.timing.mirror_ambiguous {
             writeln!(
                 out,
                 "  warning: Br {:.4} and its mirror Fd - Br {:.4} fit alike (about 2 samples \
                  per symbol): following the entered Br; resample up first or enter the right \
-                 Br with A off",
+                 Br without --track",
                 r.timing.br_tracked,
                 sr - r.timing.br_tracked
             )?;
@@ -948,6 +975,11 @@ pub struct FskDemodOpts {
     /// FSK/MFSK: auto phase sync off (use --clock-phase / --fine).
     #[arg(long)]
     pub manual_phase: bool,
+    /// FSK/MFSK: track the symbol rate (the window's `Track`: clock line, Br search ±2 %,
+    /// bursts timed one by one). Default: SA's auto phase — only the best sampling instant at
+    /// the given Br, which is taken as correct.
+    #[arg(long, conflicts_with_all = ["manual_phase", "no_clock"])]
+    pub track: bool,
     /// FSK/MFSK: fine phase of the decision instant, symbols (±0.5).
     #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
     pub fine: f64,

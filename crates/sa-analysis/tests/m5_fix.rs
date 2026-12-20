@@ -176,7 +176,8 @@ fn br_error_one_percent_and_lock() {
     );
     for err in [-0.01, 0.005, 0.01, 0.015] {
         let b = br * (1.0 + err);
-        let dp = FskDemodParams::new(b, 2, 1650.0, 1950.0);
+        let mut dp = FskDemodParams::new(b, 2, 1650.0, 1950.0);
+        dp.track = true;
         let res = fsk::demodulate(&f, &Selection::default(), &dp, &no_progress).unwrap();
         let sps = sr / br;
         let mut e = 0;

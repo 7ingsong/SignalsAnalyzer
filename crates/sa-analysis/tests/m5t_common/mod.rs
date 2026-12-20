@@ -103,6 +103,13 @@ pub fn demod(f: &Signal, br: f64, m: u32, lo: f64, hi: f64) -> FskDemodResult {
     fsk::demodulate(f, &Selection::default(), &dp, &no_progress).unwrap()
 }
 
+/// [`demod`] with the Br tracking on (`Track`: Br search, bursts timed one by one).
+pub fn demod_track(f: &Signal, br: f64, m: u32, lo: f64, hi: f64) -> FskDemodResult {
+    let mut dp = FskDemodParams::new(br, m, lo, hi);
+    dp.track = true;
+    fsk::demodulate(f, &Selection::default(), &dp, &no_progress).unwrap()
+}
+
 /// SER of a demodulation against the source symbols: the instant `t` belongs to source
 /// symbol `round(t/sps − ½) + off`; the best offset in −2…2 is used. Returns
 /// `(ser, symbols compared, offset)`. Symbols with index in `skip` (predicate) are ignored.

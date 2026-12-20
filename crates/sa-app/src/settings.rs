@@ -3,7 +3,7 @@
 //! bright toolbar icons (U-12), markers that stay on screen when scrolling (U-13), Info by
 //! default, Show scales (U-21), Cursor marks (U-34), Default palette (U-35),
 //! Help ▸ Show tooltips (U-36), the busy indicator and its sound (U-38), the last used filter rows of the WF window
-//! and of the FSK dem (U-32), the Open Recent list (U-31). Unknown or missing fields take their defaults, so
+//! and of the FSK dem (U-32), the FSK dem's Track check box (D-2), the Open Recent list (U-31). Unknown or missing fields take their defaults, so
 //! older and newer files both load.
 
 use std::path::{Path, PathBuf};
@@ -100,6 +100,11 @@ pub struct Settings {
     /// with a value that is not a boolean.
     #[serde(deserialize_with = "lenient")]
     pub wf_sum: bool,
+    /// The last state of the FSK dem's `Track` check box (D-2: Br tracking): new FSK dem
+    /// windows open with it. Off by default (SA's auto phase at the entered Br), also for a
+    /// file written before this option or with a value that is not a boolean.
+    #[serde(deserialize_with = "lenient")]
+    pub fsk_track: bool,
     /// File ▸ Open Recent (U-31): the last files and sessions opened, most recent first.
     #[serde(deserialize_with = "lenient")]
     pub recent: crate::recent::RecentFiles,
@@ -134,6 +139,7 @@ impl Default for Settings {
             wf_filter: None,
             fsk_filter: None,
             wf_sum: false,
+            fsk_track: false,
             recent: crate::recent::RecentFiles::default(),
         }
     }
@@ -285,6 +291,7 @@ mod tests {
                 alpha: 0.25,
             }),
             wf_sum: true,
+            fsk_track: true,
             recent: crate::recent::RecentFiles::from_paths([
                 PathBuf::from("/nowhere/b.wav"),
                 PathBuf::from("/nowhere/a.sasession"),
@@ -548,6 +555,32 @@ mod tests {
         std::fs::write(&f, r#"{"show_scales": false, "wf_sum": "on"}"#).unwrap();
         let bad = Settings::load_from(&f);
         assert!(!bad.wf_sum && !bad.show_scales);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D-2: the FSK dem's `Track` state round-trips; off for a fresh install, a file written
+    /// before the option and a bad value (which keeps the other options).
+    #[test]
+    fn fsk_track_round_trip_default_off() {
+        let dir = std::env::temp_dir().join(format!("sa-settings-d2-{}", std::process::id()));
+        let f = dir.join("settings.json");
+        assert!(!Settings::default().fsk_track);
+        for on in [true, false] {
+            let s = Settings {
+                fsk_track: on,
+                ..Settings::default()
+            };
+            s.save_to(&f).unwrap();
+            assert_eq!(Settings::load_from(&f), s);
+            let text = std::fs::read_to_string(&f).unwrap();
+            assert!(text.contains(&format!(r#""fsk_track": {on}"#)), "{text}");
+        }
+        std::fs::write(&f, r#"{"show_scales": false}"#).unwrap();
+        let old = Settings::load_from(&f);
+        assert!(!old.fsk_track && !old.show_scales);
+        std::fs::write(&f, r#"{"show_scales": false, "fsk_track": 1}"#).unwrap();
+        let bad = Settings::load_from(&f);
+        assert!(!bad.fsk_track && !bad.show_scales);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -158,6 +158,10 @@ fn args<'a>(
     if kind == "mfsk" {
         a.extend(["--levels", levels]);
     }
+    // The Br tracking (`--track`, the timing this suite tests) unless the phase is manual.
+    if !extra.contains(&"--manual-phase") {
+        a.push("--track");
+    }
     a.extend_from_slice(extra);
     a
 }

@@ -132,8 +132,7 @@ impl Rig {
 
     fn frame(&mut self, w: &mut FskWin, events: Vec<egui::Event>) {
         self.time += 0.05;
-        let will_start = w.dirty && w.input != fsk::DemodInput::Iq;
-        let job_before = w.job.is_some();
+        let starts_before = w.starts;
         self.ctx.enable_accesskit();
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0))),
@@ -154,9 +153,8 @@ impl Rig {
         self.cursor = out.platform_output.cursor_icon;
         self.upd = out.platform_output.accesskit_update.take();
         out.drop_without_applying_deltas();
-        if will_start || (!job_before && w.job.is_some()) {
-            self.starts += 1;
-        }
+        // The demodulation jobs the window started in this frame.
+        self.starts += w.starts - starts_before;
     }
 
     /// Frames until no job runs and the level image is up to date (60 s limit).

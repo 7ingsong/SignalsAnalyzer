@@ -17,6 +17,9 @@
 //! The geometry and the drag rules are pure functions ([`StripAxis`], [`hit`], [`drag_to_in`]),
 //! tested without a UI.
 //!
+//! The FSK dem's level display (GitHub #43) uses the dB strip on the number of symbols per
+//! pixel in dB, with its own tooltips ([`ColorStrip::tips`]).
+//!
 //! The VMW raster (V-6) uses the same strip on its raw values instead of dB
 //! ([`StripScale::values`]): the strip then works in *display units* (`(value − origin) ×
 //! unit`, with an origin and a power of ten chosen from the raster, so the display values stay
@@ -280,6 +283,10 @@ pub struct ColorStrip {
     pub fallback: Option<StripAxis>,
     /// Widest tick / level label of the last frame (points).
     label_w: f32,
+    /// Tooltips `(Auto button, strip)` of a strip on another quantity than the sonogram's dB
+    /// or the VMW raster's values (the FSK dem's level display, GitHub #43); `None`: the
+    /// sonogram's / VMW's.
+    pub tips: Option<(&'static str, &'static str)>,
 }
 
 /// Most ticks drawn on the strip's axis.
@@ -333,6 +340,7 @@ impl ColorStrip {
              Bottom; recomputed when the view or SizeFFT, Shear, WinF change. Double-click \
              the strip does the same."
         };
+        let auto_tip = self.tips.map_or(auto_tip, |t| t.0);
         if b.on_hover_text(auto_tip).clicked() {
             out.auto = true;
         }
@@ -525,7 +533,9 @@ impl ColorStrip {
         if resp.double_clicked() {
             out.auto = true;
         }
-        let resp = resp.on_hover_text(if scale.values {
+        let resp = resp.on_hover_text(if let Some((_, tip)) = self.tips {
+            tip
+        } else if scale.values {
             "Colour control: Bottom (blue) → first palette colour, Top (orange) → last, linear \
              in the raster values between (the signal's units; Hz after the phase detector). \
              The histogram is that of the raster shown. Drag a line to move it, between them \

@@ -90,9 +90,12 @@ impl Case {
         (d[0] * self.br, d[d.len() - 1] * self.br)
     }
 
+    /// Parameters with the Br tracking on (`Track`, the timing these suites test).
     pub fn params(&self, br_entered: f64) -> FskDemodParams {
         let (lo, hi) = self.markers();
-        FskDemodParams::new(br_entered, self.kind.levels(), lo, hi)
+        let mut p = FskDemodParams::new(br_entered, self.kind.levels(), lo, hi);
+        p.track = true;
+        p
     }
 
     pub fn demod(&self, sel: &Selection, p: &FskDemodParams) -> FskDemodResult {

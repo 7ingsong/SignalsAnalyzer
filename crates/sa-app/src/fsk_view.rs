@@ -6,19 +6,22 @@
 //!   1 Hz … 0.49·Fd, checked = RRC matched filter with the combo value as Br 5 Hz … 0.6·Fd and α
 //!   0.05 … 1; the value defaults to the dem's Br) · **BR** field (type, Enter; copied from the
 //!   global Br when the window opens, spec §3.3) with columns of ▲/▼ spin buttons, one per
-//!   digit (±10, ±1 │ ±0.1 … ±0.00001 Bd) · phase tools: auto phase sync checkbox + `A`
-//!   (adopt the automatic phase and switch to manual), `<= Exactly` (fine phase of the
-//!   decision instant) and `<= Roughly` (coarse phase, manual mode) sliders · levels (2…256)
+//!   digit (±10, ±1 │ ±0.1 … ±0.00001 Bd); with `Track` the tracked Br and `Use` (copy it into
+//!   the box) · phase tools: auto phase sync checkbox (SA's: the best sampling instant at the
+//!   Br in the box, no Br estimation, D-2) + `A` (adopt the automatic phase and switch to
+//!   manual), `Track` (Br tracking, off by default, remembered), `<= Exactly` (fine phase of
+//!   the decision instant) and `<= Roughly` (coarse phase, manual mode) sliders · levels (2…256)
 //!   and `Raw` (HEX bytes with `x` instead of the default 32-symbol map) · `More ▾` (bit
 //!   mapping, invert, differential, format, integrate-and-dump, double half-wave, equal
 //!   spacing, Copy / Save / Bit viewer — our extras, D-4, D-12, D-14).
 //! * **Level display** (black): the value at every decision instant (point sample at the
-//!   fractional instant) as green → yellow → white dots, one column per `bits per pixel`
+//!   fractional instant) as dots coloured by the symbols per pixel, one column per `bits per pixel`
 //!   symbols, one band per level; the
 //!   white lines are the lines of solution (FSK-2: the decision line, draggable, D-3), the
 //!   blue ▶ markers on the left edge sit on the extreme levels and can be dragged, inner level
-//!   lines too (D-10); level numbers in a black column on the right. The right scroll bar is the brightness,
-//!   the bottom one moves through the symbols. The popup switches the display to the eye
+//!   lines too (D-10); level numbers in a black column on the right. At the right the
+//!   sonogram's colour strip (GitHub #43: symbols per pixel in dB, Bottom / Top, Auto,
+//!   palette); the bottom scroll bar moves through the symbols. The popup switches the display to the eye
 //!   diagram (D-13), the signal trace with the zero-beat lines (D-1) or the histogram of the
 //!   levels at the sync instants with per-level statistics (D-3).
 //! * **Text output** on the right (cyan on black): `SA - MFSK dem`, Levels, Fd, Br, Data as,
@@ -37,7 +40,9 @@ use sa_core::{DocId, Selection, Signal, SignalParams};
 use std::sync::Arc;
 
 use sa_jobs::{JobHandle, JobOutcome};
+use sa_render::{LevelMap, Palette};
 
+use crate::color_strip::{ColorStrip, StripAxis};
 use crate::info_overlay::{DEFAULT_BR, Shared};
 use crate::marker_tri::{self, TriDir, TriSize};
 use crate::plot_cursor::{PlotDrag, PlotHit};
@@ -95,6 +100,25 @@ pub fn remember_fsk_filter(ctx: &egui::Context, m: Option<FskFilterMemory>) {
     ctx.data_mut(|d| d.insert_temp(fsk_filter_id(), m));
 }
 
+fn fsk_track_id() -> egui::Id {
+    egui::Id::unique("sa_fsk_track_memory")
+}
+
+/// The remembered `Track` check box of the FSK dem (D-2; off until set): new windows open with
+/// it, across documents and (in `settings.json`) restarts. A session restores its own.
+pub fn remembered_fsk_track(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp(fsk_track_id())).unwrap_or(false)
+}
+
+/// Remember the `Track` check box (the app sets it from `settings.json` at start).
+pub fn remember_fsk_track(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(fsk_track_id(), on));
+}
+
+/// Default palette of the level display (GitHub #43): black → green → pale green, the
+/// closest of the sonogram palettes to SA's green / yellow dot clouds on black.
+pub const LV_PALETTE: Palette = Palette::Green;
+
 /// Actions for the app.
 #[derive(Debug, Clone)]
 pub enum FskAction {
@@ -144,9 +168,16 @@ pub struct FskState {
     bpp: usize,
     bpp_auto: bool,
     vzoom: f64,
-    bright: f64,
     display: FskDisplay,
     rrc_alpha: f64,
+    /// Palette of the level display's colour control (GitHub #43); older sessions (which had
+    /// a brightness instead): [`LV_PALETTE`].
+    #[serde(default)]
+    lv_palette: Option<Palette>,
+    /// Manual Bottom / Top of the level display (dB of the symbols per pixel); `None` (also
+    /// older sessions): Auto.
+    #[serde(default)]
+    lv_levels: Option<LevelMap>,
     /// Input filter group (U-26): the `RRC` check box (off = LPF); older sessions: off.
     #[serde(default)]
     filter_rrc: bool,
@@ -180,6 +211,15 @@ pub struct FskWin {
     differential: bool,
     format: BitFormat,
     job: Option<JobHandle<Result<FskDemodResult, String>>>,
+    /// A cancelled demodulation job that has not ended yet: no new job starts before it
+    /// ends, the latest parameters wait (they run then). A Br dragged or stepped with the
+    /// autorepeating arrows changes the parameters every frame; cancelling and restarting a
+    /// job each frame piled up jobs on rayon's pool (the VMW crashed from that pattern, see
+    /// `vmw_view.rs`). At most one runs, plus this one draining.
+    stale_job: Option<JobHandle<Result<FskDemodResult, String>>>,
+    /// Demodulation jobs started (tests).
+    #[cfg(test)]
+    starts: usize,
     result: Option<Arc<FskDemodResult>>,
     error: Option<String>,
     dirty: bool,
@@ -197,8 +237,22 @@ pub struct FskWin {
     full_now: bool,
     /// Vertical zoom of the level display.
     vzoom: f64,
-    /// Brightness of the level display (right scroll bar position 0…0.9).
-    bright: f64,
+    /// Colour control of the level display (GitHub #43): the sonogram's colour strip on the
+    /// symbols per pixel in dB ([`count_db`]).
+    strip: ColorStrip,
+    /// Bottom / Top of the level display's colours (dB of the symbols per pixel).
+    lv_map: LevelMap,
+    /// Palette of the level display.
+    lv_palette: Palette,
+    /// The levels follow the picture ([`auto_level_map`], the strip's Auto).
+    lv_auto: bool,
+    /// Symbol counts per pixel of the shown level display (recoloured on the UI thread when
+    /// the levels or the palette change).
+    lv_counts: Option<Arc<LevelCounts>>,
+    /// Levels and palette the texture was coloured with.
+    tex_colour: Option<(LevelMap, Palette)>,
+    /// Rectangle of the colour strip in the last frame (tests).
+    strip_rect: Rect,
     display: FskDisplay,
     /// Drag of a level / decision line in the trace plot (U-20; Y range frozen meanwhile).
     tr_drag: Option<LvDrag>,
@@ -225,8 +279,8 @@ pub struct FskWin {
     /// Level-display texture and its key.
     tex: Option<egui::TextureHandle>,
     tex_key: Option<TexKey>,
-    /// Level-display image being built, with its key.
-    lv_job: Option<(TexKey, JobHandle<ColorImage>)>,
+    /// Level-display counts being built, with their key.
+    lv_job: Option<(TexKey, JobHandle<LevelCounts>)>,
     /// Key the display wants now (screenshot mode: settled when the texture has it).
     lv_wanted: Option<TexKey>,
     /// Width of the display in the last frame.
@@ -267,9 +321,9 @@ pub struct FskWin {
 /// differential, format, levels.
 type BitsKey = (u64, u8, String, bool, bool, BitFormat, u32);
 
-/// Key of the level-display texture: result generation, first symbol, symbols per pixel,
-/// size, view range bits, brightness bits.
-type TexKey = (u64, usize, u64, [usize; 2], [u64; 2], u64);
+/// Key of the level-display counts: result generation, first symbol, symbols per pixel,
+/// size, view range bits.
+type TexKey = (u64, usize, u64, [usize; 2], [u64; 2]);
 
 /// Mapped bits of a result, with their text and inversion check.
 #[derive(Debug)]
@@ -664,6 +718,9 @@ impl FskWin {
             differential: false,
             format: BitFormat::Symbols,
             job: None,
+            stale_job: None,
+            #[cfg(test)]
+            starts: 0,
             result: None,
             error: None,
             // An I/Q input is never demodulated (the window shows why and offers the phase
@@ -679,7 +736,17 @@ impl FskWin {
             vzoom: 1.0,
             lv_drag: None,
             lv_view: None,
-            bright: 0.3,
+            strip: ColorStrip::default(),
+            lv_map: LevelMap {
+                top_db: 10.0,
+                range_db: 16.0,
+                alc: false,
+            },
+            lv_palette: LV_PALETTE,
+            lv_auto: true,
+            lv_counts: None,
+            tex_colour: None,
+            strip_rect: Rect::NOTHING,
             display: FskDisplay::Levels,
             tr_drag: None,
             tr_reauto: false,
@@ -722,8 +789,9 @@ impl FskWin {
             bpp: self.bpp,
             bpp_auto: self.bpp_auto,
             vzoom: self.vzoom,
-            bright: self.bright,
             display: self.display,
+            lv_palette: Some(self.lv_palette),
+            lv_levels: (!self.lv_auto).then_some(self.lv_map),
             rrc_alpha: self.rrc_alpha,
             filter_rrc: self.filter_rrc,
             filter_value: self.filter_value,
@@ -748,9 +816,15 @@ impl FskWin {
         if st.vzoom.is_finite() && st.vzoom > 0.0 {
             self.vzoom = st.vzoom;
         }
-        if st.bright.is_finite() {
-            self.bright = st.bright;
+        self.lv_palette = st.lv_palette.unwrap_or(LV_PALETTE);
+        match st.lv_levels {
+            Some(m) if m.top_db.is_finite() && m.range_db.is_finite() && m.range_db > 0.0 => {
+                self.lv_map = m;
+                self.lv_auto = false;
+            }
+            _ => self.lv_auto = true,
         }
+        self.tex_colour = None;
         self.display = st.display;
         if st.rrc_alpha.is_finite() {
             self.rrc_alpha = st.rrc_alpha.clamp(0.05, 1.0);
@@ -825,13 +899,43 @@ impl FskWin {
         }
     }
 
-    /// First frame: start with the remembered input filter (U-32), unless a session gave it.
+    /// First frame: start with the remembered input filter (U-32) and `Track` check box
+    /// (D-2), unless a session gave them.
     fn take_remembered_filter(&mut self, ctx: &egui::Context) {
         if std::mem::replace(&mut self.filter_seen, true) {
             return;
         }
         if let Some(m) = remembered_fsk_filter(ctx) {
             self.apply_filter_memory(&m);
+        }
+        if remembered_fsk_track(ctx) {
+            self.set_track(true);
+        }
+    }
+
+    /// The `Track` check box (D-2): Br tracking on / off. Ticking it ticks the automatic phase
+    /// (tracking estimates the phase too).
+    pub fn set_track(&mut self, on: bool) {
+        self.params.track = on;
+        if on {
+            self.params.auto_phase = true;
+        }
+    }
+
+    /// The Br tracked by the current result (Track on), if any: shown next to the Br box with
+    /// `Use`.
+    pub fn tracked_br(&self) -> Option<f64> {
+        let r = self.result.as_ref()?;
+        (r.params.timing_mode() == demod::TimingMode::Track && r.timing.br_tracked.is_finite())
+            .then_some(r.timing.br_tracked)
+    }
+
+    /// `Use` (D-2): the tracked Br into the Br box (on the box's 0.00001 Bd grid).
+    pub fn use_tracked_br(&mut self) {
+        if let Some(b) = self.tracked_br()
+            && b > 0.0
+        {
+            self.params.br = (b * 1e5).round() / 1e5;
         }
     }
 
@@ -952,7 +1056,11 @@ impl FskWin {
             || (self.lv_job.is_none()
                 && self.lv_wanted.is_some()
                 && self.lv_wanted == self.tex_key);
-        self.job.is_none() && self.filt_job.is_none() && !self.dirty && image_ok
+        self.job.is_none()
+            && self.stale_job.is_none()
+            && self.filt_job.is_none()
+            && !self.dirty
+            && image_ok
     }
 
     /// Window title (follows the number of levels).
@@ -984,6 +1092,7 @@ impl FskWin {
                 }
             }
             "threshold" => self.params.threshold = num,
+            "track" => self.set_track(v != "0"),
             "rectify" => self.params.set_rectify(v != "0"),
             "rect_centre" => self.params.rect_centre = num,
             "map" if v == "apco25" => self.select_apco25(),
@@ -1013,6 +1122,9 @@ impl FskWin {
 
     fn poll(&mut self) {
         self.poll_filter();
+        if self.stale_job.as_ref().is_some_and(|h| h.is_finished()) {
+            self.stale_job = None;
+        }
         if let Some(h) = &mut self.job
             && let Some(o) = h.take_result()
         {
@@ -1057,7 +1169,27 @@ impl FskWin {
         self.cache = None;
     }
 
+    /// Start the demodulation of the current parameters. A running job (older parameters) is
+    /// cancelled and kept as [`FskWin::stale_job`] until it ends; while one drains nothing
+    /// starts and the window stays dirty, so the latest parameters run when it has ended (one
+    /// job in flight, however fast the Br changes).
     fn start(&mut self) {
+        if self.stale_job.as_ref().is_some_and(|h| h.is_finished()) {
+            self.stale_job = None;
+        }
+        if let Some(h) = self.job.take()
+            && !h.is_finished()
+        {
+            h.cancel();
+            // A second stale job cannot exist: no job starts while one drains.
+            if self.stale_job.is_none() {
+                self.stale_job = Some(h);
+            }
+        }
+        if self.stale_job.is_some() {
+            self.dirty = true;
+            return;
+        }
         self.dirty = false;
         let (s, sel, p, off) = (
             self.signal.clone(),
@@ -1071,9 +1203,17 @@ impl FskWin {
             self.job = None;
             return;
         }
+        #[cfg(test)]
+        {
+            self.starts += 1;
+        }
         self.job = Some(sa_jobs::spawn("FSK demodulator", move |ctx| {
             let prog = crate::loader::job_progress(ctx, 1.0);
-            Ok(fsk::demodulate_at(&s, off, &sel, &p, &prog).map_err(|e| e.to_string()))
+            match fsk::demodulate_at(&s, off, &sel, &p, &prog) {
+                Ok(r) => Ok(Ok(r)),
+                Err(sa_analysis::ops::OpError::Cancelled) => Err(sa_jobs::Cancelled),
+                Err(e) => Ok(Err(e.to_string())),
+            }
         }));
     }
 
@@ -1169,6 +1309,10 @@ impl FskWin {
     ///   [`demod::rephase_for_br`]), so a Br step turns the level lines about the display's
     ///   left edge instead of the record start.
     fn follow_phase_edits(&mut self, before: &FskDemodParams) {
+        // Tracking needs the automatic phase: the manual phase unticks Track.
+        if !self.params.auto_phase {
+            self.params.track = false;
+        }
         if before.auto_phase
             && !self.params.auto_phase
             && self.params.phase == before.phase
@@ -1208,6 +1352,11 @@ impl FskWin {
         let before = self.params.clone();
         self.top_bar(ui, &mut actions);
         self.follow_phase_edits(&before);
+        // New windows open with this window's Track, also when unticking the automatic phase
+        // unticked it.
+        if self.params.track != before.track {
+            remember_fsk_track(ui.ctx(), self.params.track);
+        }
         // The input filter's value follows the dem's Br until it is edited by hand (U-26).
         if !self.filter_value_set {
             self.filter_value = self.clamp_filter_value(self.params.br);
@@ -1229,7 +1378,7 @@ impl FskWin {
         if self.dirty && self.filt_job.is_none() {
             self.start();
         }
-        if self.filt_job.is_some() {
+        if self.filt_job.is_some() || (self.dirty && self.stale_job.is_some()) {
             ui.ctx().request_repaint();
         }
         let bottom_h = 28.0;
@@ -1348,13 +1497,35 @@ impl FskWin {
             // BR field + spin columns.
             group(ui, &mut |ui| {
                 br_control(ui, self.id, &mut self.params.br);
+                // Track on (D-2): the tracked Br and a one-click copy into the box.
+                if let Some(b) = self.tracked_br() {
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(format!("{b:.5}")).monospace())
+                            .on_hover_text("Br tracked by Track (Bd)");
+                        let differs = (b * 1e5).round() / 1e5 != self.params.br;
+                        let r = ui
+                            .add_enabled(differs, egui::Button::new("Use").small())
+                            .on_hover_text("Copy the tracked Br into the Br box")
+                            .on_disabled_hover_text("The Br box has the tracked Br");
+                        crate::tour::anchor(ui, "fsk:Use", r.rect);
+                        if r.clicked() {
+                            self.use_tracked_br();
+                        }
+                    });
+                }
             });
             // Phase tools.
             group(ui, &mut |ui| {
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.params.auto_phase, "")
-                            .on_hover_text("Automatic phase synchronization (D-2, default on)");
+                        let r = ui.checkbox(&mut self.params.auto_phase, "").on_hover_text(
+                            "Automatic phase synchronization (D-2, default on), as SA's: the \
+                             best sampling instant at the Br in the box, which is taken as \
+                             correct (a wrong Br shows as level lines that slope and cross; \
+                             step the Br to straighten them). With Track the Br is tracked too.",
+                        );
+                        crate::tour::anchor(ui, "fsk:auto", r.rect);
                         let can = self.result.as_ref().is_some_and(|r| r.params.auto_phase);
                         if ui
                             .add_enabled(can, egui::Button::new(RichText::new("A").strong()))
@@ -1375,7 +1546,17 @@ impl FskWin {
                         ui.label("<= Exactly");
                     });
                     ui.horizontal(|ui| {
-                        ui.add_space(46.0);
+                        let mut track = self.params.track;
+                        let r = ui.checkbox(&mut track, "Track").on_hover_text(
+                            "Track the symbol rate (off by default): the clock line with a Br \
+                             search over ±2 %, bursts timed one by one; the tracked Br is shown \
+                             next to the Br box with Use. Ticks the automatic phase.",
+                        );
+                        crate::tour::anchor(ui, "fsk:Track", r.rect);
+                        if r.changed() {
+                            // Remembered for new windows in `ui` (with every other change).
+                            self.set_track(track);
+                        }
                         ui.add_enabled(
                             !self.params.auto_phase,
                             egui::Slider::new(&mut self.params.phase, 0.0..=1.0).show_value(false),
@@ -1739,9 +1920,16 @@ impl FskWin {
     }
 
     fn display_area(&mut self, ui: &mut egui::Ui, outer: Rect) {
+        // The level display's colour control (GitHub #43) at the right; the other displays
+        // take the width.
+        let strip_w = if self.display == FskDisplay::Levels {
+            crate::color_strip::STRIP_W + crate::color_strip::STRIP_GAP
+        } else {
+            0.0
+        };
         let rect = Rect::from_min_max(
             outer.min,
-            Pos2::new(outer.right() - ui_kit::BAR, outer.bottom() - ui_kit::BAR),
+            Pos2::new(outer.right() - strip_w, outer.bottom() - ui_kit::BAR),
         );
         let num_w = if self.display == FskDisplay::Levels {
             NUM_W
@@ -1749,19 +1937,15 @@ impl FskWin {
             0.0
         };
         self.disp_w = (rect.width() - num_w).max(16.0) as usize;
-        // Right scroll bar: brightness / contrast.
-        ui_kit::scroll_bar_at(
-            ui,
-            ("fsk_bright", self.id),
-            Rect::from_min_max(
-                Pos2::new(rect.right(), rect.top()),
-                Pos2::new(outer.right(), rect.bottom()),
-            ),
-            false,
-            &mut self.bright,
-            0.1,
-            1.0,
-        );
+        if self.display == FskDisplay::Levels {
+            self.colour_strip(
+                ui,
+                Rect::from_min_max(
+                    Pos2::new(rect.right() + crate::color_strip::STRIP_GAP, rect.top()),
+                    Pos2::new(outer.right(), rect.bottom()),
+                ),
+            );
+        }
         // Bottom scroll bar: moving through the symbols.
         let n = self.result.as_ref().map_or(0, |r| r.instants.len());
         let per_page = match self.display {
@@ -1850,6 +2034,63 @@ impl FskWin {
         }
     }
 
+    /// The colour control of the level display (GitHub #43): the sonogram's colour strip on
+    /// the symbols per pixel in dB ([`count_db`]) — histogram of the picture, Bottom / Top
+    /// lines, Auto ([`auto_level_map`]), palette on a right click.
+    fn colour_strip(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        self.strip_rect = rect;
+        self.strip.tips = Some((LV_AUTO_TIP, LV_STRIP_TIP));
+        let max_db = self.lv_counts.as_ref().map_or(10.0, |c| c.max_db);
+        self.strip.fallback = Some(StripAxis {
+            lo: self.lv_map.bottom().min(0.0) - 3.0,
+            hi: self.lv_map.top().max(max_db) + 3.0,
+        });
+        let mut map = self.lv_map;
+        let r = self.strip.ui(
+            ui,
+            rect,
+            egui::Id::unique(("fsk_strip", self.id)),
+            &mut map,
+            &mut self.lv_palette,
+            None,
+            self.lv_auto,
+        );
+        if r.manual || map != self.lv_map {
+            self.lv_map = map;
+            self.lv_auto = false;
+        }
+        if r.auto {
+            self.lv_auto = true;
+            if let Some(c) = &self.lv_counts {
+                self.lv_map = auto_level_map(&c.counts);
+            }
+        }
+    }
+
+    /// Colour the counts of the level display with the levels and the palette into the
+    /// texture (when they or the counts changed).
+    fn recolour(&mut self, ctx: &egui::Context) {
+        let Some(c) = &self.lv_counts else {
+            return;
+        };
+        let want = (self.lv_map, self.lv_palette);
+        if self.tex_colour == Some(want) && self.tex.is_some() {
+            return;
+        }
+        let img = colour_counts(c, &self.lv_map, self.lv_palette);
+        match &mut self.tex {
+            Some(t) => t.set(img, egui::TextureOptions::NEAREST),
+            None => {
+                self.tex = Some(ctx.load_texture(
+                    format!("fsk_lv{}", self.id),
+                    img,
+                    egui::TextureOptions::NEAREST,
+                ))
+            }
+        }
+        self.tex_colour = Some(want);
+    }
+
     /// SA's level display: dot clouds per symbol, lines of solution, ▶ markers.
     fn levels_view(&mut self, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response) {
         let p = ui.painter_at(rect);
@@ -1905,7 +2146,6 @@ impl FskWin {
             spp.to_bits(),
             size,
             [vlo.to_bits(), vhi.to_bits()],
-            self.bright.to_bits(),
         );
         if let Some(r) = &res {
             // The image is built in a job; the old one stays (stretched) until the new one is
@@ -1915,19 +2155,20 @@ impl FskWin {
                 ui.input(|i| i.pointer.any_down()) && self.tex_key.is_some_and(|k| k.3 != size);
             self.lv_wanted = Some(key);
             if self.tex_key != Some(key) && self.lv_job.is_none() && !resizing {
-                let (pos, boost) = (self.pos, (1.0 - self.bright / 0.9) as f32);
+                let pos = self.pos;
                 let rr = r.clone();
                 self.lv_job = Some((
                     key,
                     sa_jobs::spawn("FSK level display", move |ctx| {
                         ctx.check()?;
-                        Ok(level_image(&rr, pos, spp, size, (vlo, vhi), boost))
+                        Ok(level_counts(&rr, pos, spp, size, (vlo, vhi)))
                     }),
                 ));
             }
             if self.lv_job.is_some() {
                 ui.ctx().request_repaint();
             }
+            self.recolour(ui.ctx());
             if let Some(t) = &self.tex {
                 p.image(
                     t.id(),
@@ -2165,7 +2406,7 @@ impl FskWin {
         self.tr_reauto = true;
     }
 
-    /// A finished level-display job becomes the texture.
+    /// A finished level-display job: its counts are coloured into the texture.
     fn poll_level_image(&mut self, ctx: &egui::Context) {
         let Some((key, h)) = &mut self.lv_job else {
             return;
@@ -2175,17 +2416,15 @@ impl FskWin {
         };
         let key = *key;
         self.lv_job = None;
-        if let JobOutcome::Done(img) = o {
-            match &mut self.tex {
-                Some(t) => t.set(img, egui::TextureOptions::NEAREST),
-                None => {
-                    self.tex = Some(ctx.load_texture(
-                        format!("fsk_lv{}", self.id),
-                        img,
-                        egui::TextureOptions::NEAREST,
-                    ))
-                }
+        if let JobOutcome::Done(c) = o {
+            // Auto: the levels follow the picture (recomputed whenever it changes).
+            if self.lv_auto {
+                self.lv_map = auto_level_map(&c.counts);
             }
+            self.strip.hist = Some(c.hist.clone());
+            self.lv_counts = Some(Arc::new(c));
+            self.tex_colour = None;
+            self.recolour(ctx);
             self.tex_key = Some(key);
         }
     }
@@ -2228,19 +2467,29 @@ impl FskWin {
                 BitFormat::Bytes => "Bytes (HEX)",
             }
         ));
-        if let Some(r) = r
-            && r.params.auto_phase
-            && !r.timing.locked
-        {
-            if r.timing.mirror_ambiguous {
-                h.push_str(fsk::MIRROR_AMBIGUOUS_MSG);
-                h.push('\n');
-            } else {
+        match r.map(|r| (r, r.params.timing_mode())) {
+            Some((r, demod::TimingMode::Track)) => {
                 h.push_str(&format!(
-                    "Clock line weak ({:.1} dB): check Br\n",
-                    r.timing.line_db
+                    "Br tracked: {}\n",
+                    crate::plot_util::fmt_freq_upto(r.timing.br_tracked, 5)
+                ));
+                if r.timing.mirror_ambiguous {
+                    h.push_str(fsk::MIRROR_AMBIGUOUS_MSG);
+                    h.push('\n');
+                } else if !r.timing.locked {
+                    h.push_str(&format!(
+                        "Clock line weak ({:.1} dB): check Br\n",
+                        r.timing.line_db
+                    ));
+                }
+            }
+            Some((r, demod::TimingMode::Phase)) if !r.timing.locked => {
+                h.push_str(&format!(
+                    "Eye nearly closed (contrast {:.2}): check Br (or few transitions in the fragment)\n",
+                    r.timing.eye_contrast.unwrap_or(0.0)
                 ));
             }
+            _ => {}
         }
         h.push_str("Data:\n");
         h
@@ -2347,13 +2596,24 @@ impl FskWin {
                 || "no result yet".to_string(),
                 |r| {
                     let t = &r.timing;
+                    let timing = match r.params.timing_mode() {
+                        demod::TimingMode::Track => format!(
+                            "Track · clock line {:.1} dB · Br {:.4}",
+                            t.line_db, t.br_tracked
+                        ),
+                        demod::TimingMode::Phase => format!(
+                            "auto phase · eye contrast {:.2} · Br {:.4} (not tracked)",
+                            t.eye_contrast.unwrap_or(f64::NAN),
+                            r.params.br
+                        ),
+                        demod::TimingMode::Manual => {
+                            format!("manual phase · Br {:.4}", r.params.br)
+                        }
+                    };
                     format!(
-                        "{} symbols · phase {:.3} · clock line {:.1} dB · Br {:.4} · ambiguous \
-                         {:.2} %",
+                        "{} symbols · phase {:.3} · {timing} · ambiguous {:.2} %",
                         r.symbols.len(),
                         if t.phase > 0.9995 { 0.0 } else { t.phase },
-                        t.line_db,
-                        t.br_tracked,
                         100.0 * r.ambiguous
                     )
                 },
@@ -2810,28 +3070,58 @@ fn levels_nav(
     (pos.round().clamp(0.0, max) as usize, bpp)
 }
 
-/// SA's level display (D-3) as an image of `size` pixels: from symbol `pos` on, `spp`
-/// symbols per pixel column, the **point sample at every decision instant** (`r.values`:
-/// cubic interpolation at the fractional instant, rectified if the double half-wave detector
-/// is on; the values the level statistics and the sync histogram use) is accumulated per pixel
-/// and coloured green → yellow → white; `boost` (−1…1) is the brightness. Zoomed in (below 1
-/// symbol per column) a symbol's value is drawn across its columns as a short dash. At most
-/// [`MAX_IMG_SYMBOLS`] symbols are read.
+/// Tooltip of the level display's Auto button (GitHub #43).
+const LV_AUTO_TIP: &str = "Automatic levels from the level display: Top = the 99.5th percentile of \
+     the symbols per pixel (at least 3 dB), Bottom below 0 dB (one symbol) by 40 % of Top (at \
+     least 6 dB), so single symbols stay visible; recomputed whenever the picture changes. \
+     Double-click the strip does the same.";
+
+/// Tooltip of the level display's colour strip (GitHub #43).
+const LV_STRIP_TIP: &str = "Colour control of the level display: the number of symbols that fall \
+     in a pixel, in dB (10·log10 n: 0 dB = one symbol, 10 dB = ten); empty pixels are black. \
+     Bottom (blue) → first palette colour, Top (orange) → last. The histogram is that of the \
+     pixels shown. Drag a line to move it, between them to move both, elsewhere to scroll the \
+     axis; wheel: zoom the axis; double-click or Auto: automatic levels; right-click: palette.";
+
+/// Symbols per pixel of the level display (D-3) and their histogram for the colour strip
+/// (GitHub #43).
+#[derive(Debug, Clone)]
+pub(crate) struct LevelCounts {
+    /// Image size (columns, rows).
+    pub size: [usize; 2],
+    /// Symbols per pixel, row by row from the top.
+    pub counts: Vec<u32>,
+    /// Histogram of [`count_db`] of the lit pixels (0.5 dB bins).
+    pub hist: sa_analysis::levels::Histogram,
+    /// Largest [`count_db`] (0 when nothing is lit).
+    pub max_db: f32,
+}
+
+/// Level of a pixel holding `c` symbols, dB: `10·log10 c` (one symbol = 0 dB).
+pub(crate) fn count_db(c: u32) -> f32 {
+    10.0 * (c.max(1) as f32).log10()
+}
+
+/// SA's level display (D-3) as symbol counts per pixel of an image of `size` pixels: from
+/// symbol `pos` on, `spp` symbols per pixel column, the **point sample at every decision
+/// instant** (`r.values`: cubic interpolation at the fractional instant, rectified if the
+/// double half-wave detector is on; the values the level statistics and the sync histogram
+/// use) is counted in its pixel. Zoomed in (below 1 symbol per column) a symbol's value is
+/// drawn across its columns as a short dash. At most [`MAX_IMG_SYMBOLS`] symbols are read.
+/// [`colour_counts`] colours them with the colour strip's levels and palette.
 ///
 /// As SA: the levels at the instant, so a phase-detector output at a few samples per symbol
 /// (e.g. OQPSK at 4) shows flat bands of thin stripes (its ISI patterns at the instant), and a
-/// Br error with manual phase shows as levels opening and closing along time. (Accumulating the
-/// samples within ±0.3 symbol, rounded to the sample grid, smeared the bands with transition
-/// samples at low samples per symbol and drew a periodic eye pattern as the instants slid
-/// through the grid.)
-fn level_image(
+/// Br error shows as levels opening and closing along time. (Accumulating the samples within
+/// ±0.3 symbol, rounded to the sample grid, smeared the bands with transition samples at low
+/// samples per symbol and drew a periodic eye pattern as the instants slid through the grid.)
+pub(crate) fn level_counts(
     r: &FskDemodResult,
     pos: usize,
     spp: f64,
     size: [usize; 2],
     (vlo, vhi): (f64, f64),
-    boost: f32,
-) -> ColorImage {
+) -> LevelCounts {
     let [w, h] = size;
     let mut counts = vec![0u32; w * h];
     let spp = spp.max(1e-6);
@@ -2860,27 +3150,79 @@ fn level_image(
             counts[row + c] += 1;
         }
     }
-    let max = counts.iter().copied().max().unwrap_or(0).max(1) as f32;
-    let gain = 10f32.powf(boost * 1.5 - 1.0);
-    let pixels = counts
+    // Histogram of the lit pixels' levels, 0.5 dB bins from 0 dB.
+    let max = counts.iter().copied().max().unwrap_or(0);
+    let max_db = if max > 0 { count_db(max) } else { 0.0 };
+    let bin_db = 0.5f32;
+    let mut hc = vec![0u32; (max_db / bin_db) as usize + 1];
+    for &c in counts.iter().filter(|&&c| c > 0) {
+        let b = ((count_db(c) / bin_db) as usize).min(hc.len() - 1);
+        hc[b] += 1;
+    }
+    LevelCounts {
+        size,
+        counts,
+        hist: sa_analysis::levels::Histogram {
+            lo_db: 0.0,
+            bin_db,
+            counts: hc,
+        },
+        max_db,
+    }
+}
+
+/// Automatic levels of the level display (the strip's Auto, GitHub #43): Top = the 99.5th
+/// percentile of the lit pixels' [`count_db`] (at least 3 dB), Bottom = −40 % of Top (at least
+/// 6 dB below 0 dB), so a pixel with one symbol is still well visible.
+pub(crate) fn auto_level_map(counts: &[u32]) -> LevelMap {
+    let mut lit: Vec<u32> = counts.iter().copied().filter(|&c| c > 0).collect();
+    let top = if lit.is_empty() {
+        3.0
+    } else {
+        let k = ((lit.len() - 1) as f64 * 0.995).round() as usize;
+        let (_, v, _) = lit.select_nth_unstable(k);
+        count_db(*v).max(3.0)
+    };
+    let bottom = -(0.4 * top).max(6.0);
+    LevelMap {
+        top_db: top,
+        range_db: top - bottom,
+        alc: false,
+    }
+}
+
+/// The level display's image: empty pixels black, the others the palette's colour of their
+/// [`count_db`] between Bottom and Top of `map`.
+pub(crate) fn colour_counts(c: &LevelCounts, map: &LevelMap, palette: Palette) -> ColorImage {
+    let lut = palette.lut_ref();
+    let pixels = c
+        .counts
         .iter()
-        .map(|&c| {
-            if c == 0 {
+        .map(|&n| {
+            if n == 0 {
                 Color32::BLACK
             } else {
-                let t = ((1.0 + c as f32 * gain).ln() / (1.0 + max * gain).ln()).clamp(0.0, 1.0);
-                // green → yellow → white
-                if t < 0.7 {
-                    let u = t / 0.7;
-                    Color32::from_rgb((u * 255.0) as u8, (170.0 + u * 85.0) as u8, 0)
-                } else {
-                    let u = (t - 0.7) / 0.3;
-                    Color32::from_rgb(255, 255, (u * 255.0) as u8)
-                }
+                let rgb = lut[LevelMap::lut_index(map.normalize_level(count_db(n)))];
+                Color32::from_rgb(rgb[0], rgb[1], rgb[2])
             }
         })
         .collect();
-    ColorImage::new([w, h], pixels)
+    ColorImage::new(c.size, pixels)
+}
+
+/// The level display as the window draws it by default: [`level_counts`] coloured with the
+/// automatic levels and [`LV_PALETTE`] (tests, screenshots).
+#[cfg(test)]
+pub(crate) fn level_image(
+    r: &FskDemodResult,
+    pos: usize,
+    spp: f64,
+    size: [usize; 2],
+    view: (f64, f64),
+) -> ColorImage {
+    let c = level_counts(r, pos, spp, size, view);
+    let map = auto_level_map(&c.counts);
+    colour_counts(&c, &map, LV_PALETTE)
 }
 
 /// 2 % / 98 % quantiles of the V fragment (decimated to ≤ 200k values).
@@ -3131,7 +3473,7 @@ mod tests {
         let s = fsk_signal(3);
         let dp = FskDemodParams::new(100.0, 2, 1400.0, 1600.0);
         let r = fsk::demodulate(&s, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
-        let img = level_image(&r, 0, 1.0, [100, 60], (1300.0, 1700.0), 0.0);
+        let img = level_image(&r, 0, 1.0, [100, 60], (1300.0, 1700.0));
         let lit = |rows: std::ops::Range<usize>| {
             rows.flat_map(|y| (0..100).map(move |x| (x, y)))
                 .filter(|&(x, y)| img.pixels[y * 100 + x] != Color32::BLACK)
@@ -3144,7 +3486,7 @@ mod tests {
         assert_eq!(top + bottom, 100, "top {top}, bottom {bottom}");
         assert!(mid < top / 4, "the gap between the bands is dark: {mid}");
         // Few symbols (zoomed in, 0.1 symbol per pixel): the image is filled to the right.
-        let img = level_image(&r, 0, 0.1, [100, 60], (1300.0, 1700.0), 0.0);
+        let img = level_image(&r, 0, 0.1, [100, 60], (1300.0, 1700.0));
         let right = (0..60)
             .filter(|&y| (90..100).any(|x| img.pixels[y * 100 + x] != Color32::BLACK))
             .count();
@@ -4072,3 +4414,8 @@ mod u26t_tests;
 mod u32t_tester_tests;
 #[cfg(test)]
 mod u34o_tester_tests;
+
+#[cfg(test)]
+mod d2_track_tests;
+#[cfg(test)]
+mod d2t_tester_tests;

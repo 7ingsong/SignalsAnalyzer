@@ -98,7 +98,7 @@ fn hft_oqpsk_record_level_display() {
         let auto = dp.auto_phase;
         let r = fsk::demodulate(&s, &sel, &dp, &sa_dsp::no_progress).unwrap();
         let spp = r.instants.len() as f64 / size[0] as f64;
-        let img = level_image(&r, 0, spp, size, (vlo, vhi), 0.0);
+        let img = level_image(&r, 0, spp, size, (vlo, vhi));
         if let Some(d) = &out {
             save_png(&img, &d.join(format!("{name}.png")));
         }
@@ -150,8 +150,8 @@ fn hft_oqpsk_record_level_display() {
 /// The forum record (as [`hft_oqpsk_record_level_display`], `SA_TEST_HFT_OQPSK`) on the I/Q
 /// path without resampling: Copy, Filter, Phase detector at 48 kHz, so the true Br
 /// 24 000.256 is just above Fd/2 (2 samples per symbol). The dem accepts it (the limit was
-/// Fd/2: "above half the sample rate", no bits); auto phase from any Br entered 23 990…24 010
-/// tracks it (the timing on the upsampled fragment, not the clock line's mirror at
+/// Fd/2: "above half the sample rate", no bits); auto phase with Track from any Br entered
+/// 23 990…24 010 tracks it (the timing on the upsampled fragment, not the clock line's mirror at
 /// 23 999.744), and the level display has its dark gap, with auto phase and with the
 /// adopted phase.
 #[test]
@@ -196,10 +196,12 @@ fn hft_oqpsk_record_at_48k_two_samples_per_symbol() {
     let check = |br: f64, phase: Option<f64>| -> (f64, f64, f64) {
         let mut dp = FskDemodParams::new(br, 2, -4000.0, 4800.0);
         dp.auto_phase = phase.is_none();
+        // Track: the Br entered is off by up to 10 Bd.
+        dp.track = phase.is_none();
         dp.phase = phase.unwrap_or(0.0);
         let r = fsk::demodulate(&s, &sel, &dp, &sa_dsp::no_progress).unwrap();
         let spp = r.instants.len() as f64 / size[0] as f64;
-        let img = level_image(&r, 0, spp, size, (vlo, vhi), 0.0);
+        let img = level_image(&r, 0, spp, size, (vlo, vhi));
         let thr = r.threshold.unwrap();
         let row = |v: f64| ((vhi - v) / (vhi - vlo) * size[1] as f64) as usize;
         let half = 0.12 * (4800.0 + 4000.0);
@@ -296,7 +298,7 @@ fn low_sps_level_display_is_flat_stripes() {
     let render = |dp: &FskDemodParams| {
         let r = fsk::demodulate(&s, &sel, dp, &sa_dsp::no_progress).unwrap();
         let spp = r.instants.len() as f64 / size[0] as f64;
-        (level_image(&r, 0, spp, size, (vlo, vhi), 0.0), r)
+        (level_image(&r, 0, spp, size, (vlo, vhi)), r)
     };
     let (img, auto) = render(&dp);
     for x in 0..size[0] - 10 {
@@ -342,7 +344,7 @@ fn zoomed_in_symbol_is_a_dash() {
     let (s, br) = low_sps_pd();
     let dp = FskDemodParams::new(br, 2, -600.0, 600.0);
     let r = fsk::demodulate(&s, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
-    let img = level_image(&r, 0, 0.1, [100, 90], (-900.0, 900.0), 0.0);
+    let img = level_image(&r, 0, 0.1, [100, 90], (-900.0, 900.0));
     for k in 0..10 {
         let lit: Vec<usize> = (k * 10..k * 10 + 10)
             .map(|x| lit_in(&img, x, 0..90))

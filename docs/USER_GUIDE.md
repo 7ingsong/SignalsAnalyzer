@@ -1400,12 +1400,27 @@ earlier versions, where the phase detector opened a WaveForm directly, restore a
   steps of a plain FSK / MFSK its narrower band (−3 dB at Br/2) smears neighbouring symbols
   and can raise the error rate (on MFSK-4 in tests: 31 % → 40 %, the LPF: 31 % → 1.3 %) —
   use the LPF there.
-* **Auto phase sync** (default): the clock line of the transitions with a coarse Br search
-  ±2 %; bursts and idle runs are timed segment by segment; "Clock line weak: check Br" when it
-  is not clear. Below 4 samples per symbol the clock is found on a band-limited copy of the
-  fragment upsampled to at least 8 samples per symbol, and the candidate rates (the entered
-  Br, a grid over ±2 %, the mirror Fd − Br of each) are compared by the eye opening, as SA's
-  Auto does; below 3 samples per symbol the values at the instants are band-limited
+* **Auto phase sync** (default), as SA's `A`: the Br in the box is taken as correct and only
+  the best sampling instant is found — two Brent searches (the coarse offset in samples, then
+  the fine phase) that maximise the mean absolute soft value at the instants (the distance
+  from the decision line, or from the middle of the outer MFSK levels, a value beyond the
+  outer levels counting as on them: the widest eye), the instant then centred on the eye's
+  top. The Br is not estimated: a wrong Br shows as level lines that slope and cross along the
+  fragment in the level display, and stepping the Br with the ▲▼ columns straightens them
+  (e.g. 50.00 → 50.09 Bd on a Baudot record). When the eye is smeared at every phase the text
+  panel says "Eye nearly closed (contrast …): check Br (or few transitions in the fragment)".
+  Smooth-pulse 4-level keying such as C4FM at moderate SNR can read near that threshold even
+  at the right Br.
+* **Track** (under the auto phase check box; off by default, remembered for new windows and
+  kept by sessions) also tracks the Br: the clock line of the transitions with a coarse Br
+  search ±2 %; bursts and idle runs are timed segment by segment; "Clock line weak: check Br"
+  when it is not clear. The tracked Br is shown next to the Br box with **Use**, which copies
+  it into the box (the text panel also shows `Br tracked: …`). Ticking Track ticks the auto
+  phase; unticking the auto phase (or `A`) unticks Track, and new windows then open without it
+  (the remembered Track follows the last window's check box). Below 4 samples per symbol the
+  clock is found on a band-limited copy of the fragment upsampled to at least 8 samples per symbol, and the candidate rates (the entered
+  Br, a grid over ±2 %, the mirror Fd − Br of each) are compared by the eye opening; below 3
+  samples per symbol the values at the instants are band-limited
   interpolations. On a long fragment (over 200 000 symbols) the candidates are compared on two
   windows and the winner is then timed over the whole fragment (15 minutes at 48 kHz take a
   few seconds). Near 2 samples per symbol the mirror rate Fd − Br is a real rival only for
@@ -1418,11 +1433,17 @@ earlier versions, where the phase detector opened a WaveForm directly, restore a
   the Br as exactly as you can, or resample up first (I/Q → Real) if the record allows it. A
   mirror-ambiguous result holds one fixed rate per segment (no rate tracking), so for a
   transmitter whose clock drifts use a shorter fragment or resample up to ≥ 4 samples per
-  symbol first. Or a
-  coarse phase slider, plus a fine phase. Unticking the check box keeps
+  symbol first. Known limits of Track at 4 samples per symbol and more: GMSK B·T 0.3 at 4…8
+  samples per symbol with the Br entered 0.5 % off can lock about 0.1 % off with slips, and
+  the weak clock line of C4FM may not lock; enter the Br closely, or use the auto phase
+  without Track at the right Br.
+* Or a coarse phase slider, plus a fine phase. Unticking the check box keeps
   the phase the automatic synchronization found (as `A`); then a Br change (▲▼ per digit or
   the field) keeps the symbol grid at the left edge of the level display, so a Br error shows as
   level lines that cross and open along time and the right Br makes them straight.
+* `sa demod fsk2|mfsk`: the auto phase (SA's, at `--br`) by default; `--track` tracks the Br
+  (not with `--manual-phase`); the JSON `timing` has `mode` (`phase`, `track`, `manual`),
+  `br_tracked` with `--track` and `eye_contrast` with the auto phase.
 * Integrate-and-dump decisions. Default: the central half symbol for FSK-2, a point sample for
   MFSK (the window would average in the transitions of close levels; C4FM gains from 0.5 at low
   SNR). The level display always shows the point sample at each decision instant (interpolated
@@ -1438,6 +1459,13 @@ earlier versions, where the phase detector opened a WaveForm directly, restore a
   code map; an inversion check (run lengths); Copy / Save / **Bit viewer**.
 * Level display: scroll moves through the symbols, pinch or ⌘ + wheel zooms by octaves of bits
   per pixel around the pointer; the red ✕ goes back to the automatic X scale (all symbols).
+* **Colour** of the level display (GitHub #43): at its right is the sonogram's colour strip on
+  the number of symbols in a pixel in dB (10·log10 n: 0 dB = one symbol; empty pixels stay
+  black) — its histogram, the Top (orange) and Bottom (blue) lines to drag (between them:
+  both), **Auto** (or a double-click; on by default: Top at the 99.5th percentile, Bottom low
+  enough for single symbols to show, recomputed whenever the picture changes) and the palette
+  on a right click (default Green). Palette and manual levels are saved in sessions. This
+  replaces the brightness bar.
 * **Moving the levels in the level display** (as in SA):
   * a ▶ marker at the left edge moves the lowest / highest level; the inner level lines (the
     short blue dashes at the left edge, or anywhere along the line) and the FSK-2 decision line

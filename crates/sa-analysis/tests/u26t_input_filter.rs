@@ -1,6 +1,6 @@
 //! Tester U-26 — input filter of the FSK-2 / MFSK dem (analysis layer):
 //! `demodulate_at` on a crop equals `demodulate` on the record (fractional symbol offsets,
-//! offset 0, selections touching the record start / end, auto and manual phase, FSK-2 and
+//! offset 0, selections touching the record start / end, auto phase (phase-only and Track) and manual phase, FSK-2 and
 //! MFSK-4); `filter_input` + `demodulate_at` equals the whole-record filter + `demodulate`;
 //! range checks at the boundaries (LPF 1 Hz … 0.49·Fd, RRC 5 Hz … 0.6·Fd, Br ≥ SR/4096,
 //! α 0.05 … 1, NaN / ∞ / invalid SR), degenerate inputs (empty, 1 sample, NaN samples, empty
@@ -144,13 +144,22 @@ fn demodulate_at_equals_the_record() {
         for &((s, e), a, b) in &cases {
             let sel = Selection::default().with_time(s, e);
             let c = crop(&rec, a, b);
-            for phase in [None, Some(0.0), Some(0.37), Some(0.999)] {
+            // Auto phase without and with Track (None), manual phases.
+            for (phase, track) in [
+                (None, false),
+                (None, true),
+                (Some(0.0), false),
+                (Some(0.37), false),
+                (Some(0.999), false),
+            ] {
                 let mut dp = FskDemodParams::new(baud, levels, lo, hi);
                 dp.auto_phase = phase.is_none();
+                dp.track = track;
                 dp.phase = phase.unwrap_or(0.21);
                 let r0 = demodulate(&rec, &sel, &dp, &no_progress).unwrap();
                 let r1 = demodulate_at(&c, a, &sel, &dp, &no_progress).unwrap();
-                let what = format!("M{levels} sel {s}..{e} crop {a}..{b} phase {phase:?}");
+                let what =
+                    format!("M{levels} sel {s}..{e} crop {a}..{b} phase {phase:?} track {track}");
                 assert!(
                     r0.symbols.len() > 50,
                     "{what}: {} symbols",
@@ -173,7 +182,7 @@ fn demodulate_at_equals_the_record() {
 
 /// Item 1b: ▶F as the app runs it: `filter_input` (V fragment + margin) then `demodulate_at`
 /// equals the whole record filtered and demodulated (same symbols and instants) for the LPF
-/// and the RRC, with selections in the middle and touching either end, both phase modes.
+/// and the RRC, with selections in the middle and touching either end, all timing modes (phase-only, Track, manual).
 #[test]
 fn filtered_crop_equals_whole_record_filter() {
     let (rec, lo, hi) = pd_record(2, 75.0, 200.0, 10.0, 21);
@@ -210,13 +219,14 @@ fn filtered_crop_equals_whole_record_filter() {
                 "{f:?}"
             );
             assert_eq!(part.signal.samples.len(), part.signal.info.len);
-            for auto in [true, false] {
+            for (auto, track) in [(true, false), (true, true), (false, false)] {
                 let mut dp = FskDemodParams::new(75.0, 2, lo, hi);
                 dp.auto_phase = auto;
+                dp.track = track;
                 dp.phase = 0.6;
                 let r0 = demodulate(&whole.signal, &sel, &dp, &no_progress).unwrap();
                 let r1 = demodulate_at(&part.signal, part.offset, &sel, &dp, &no_progress).unwrap();
-                let what = format!("{f:?} sel {s}..{e} auto {auto}");
+                let what = format!("{f:?} sel {s}..{e} auto {auto} track {track}");
                 assert_eq!(r1.range, r0.range, "{what}");
                 assert_eq!(r1.symbols, r0.symbols, "{what}");
                 let d = r0

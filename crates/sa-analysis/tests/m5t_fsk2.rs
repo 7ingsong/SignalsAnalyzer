@@ -167,7 +167,7 @@ fn fsk2_br_error_up_to_500_ppm() {
         -500.0, -200.0, -100.0, 0.0, 100.0, 200.0, 500.0, 1000.0, 3000.0,
     ] {
         let b = br * (1.0 + ppm * 1e-6);
-        let r = demod(&f, b, 2, 1650.0, 1950.0);
+        let r = demod_track(&f, b, 2, 1650.0, 1950.0);
         let (e, _) = ser(&r, &src, sr / br);
         println!(
             "  {ppm:5}   {e:.5}   {:+.5}               {}",
@@ -257,8 +257,8 @@ fn fsk2_bursts_with_gaps_reacquire() {
         .collect();
     let sig = Signal::new(y.into(), sr, "bursts");
     let f = pd(&sig, (1500.0, 2100.0), Some(br));
-    // Whole record demodulated at once.
-    let r = demod(&f, br, 2, 1700.0, 1900.0);
+    // Whole record demodulated at once (Track: each packet has its own clock phase).
+    let r = demod_track(&f, br, 2, 1700.0, 1900.0);
     println!("4 packets × 400 symbols, gaps {gap_s:?} s, Es/N0 20 dB (whole record at once):");
     let mut worst = 0.0f64;
     let mut worst_t = 0.0f64;

@@ -219,6 +219,13 @@ fn demod_run(f: &Signal, br: f64, m: u32, lo: f64, hi: f64) -> fsk::FskDemodResu
     fsk::demodulate(f, &Selection::default(), &dp, &no_progress).unwrap()
 }
 
+/// [`demod_run`] with the Br tracking on (`Track`).
+fn demod_track(f: &Signal, br: f64, m: u32, lo: f64, hi: f64) -> fsk::FskDemodResult {
+    let mut dp = FskDemodParams::new(br, m, lo, hi);
+    dp.track = true;
+    fsk::demodulate(f, &Selection::default(), &dp, &no_progress).unwrap()
+}
+
 #[test]
 fn fsk2_ser_vs_snr_and_long_initial_run() {
     let sr = 8000.0;
@@ -265,7 +272,7 @@ fn fsk2_ser_vs_snr_and_long_initial_run() {
     // Br 100 ppm off: the tracking keeps the timing (no errors at 20 dB).
     let s = sa_gen::add_awgn(&clean, 20.0, 1);
     let f = phase_detect(&Signal::new(s, sr, "f2"), (1400.0, 2200.0), Some(br));
-    let res = demod_run(&f, br * 1.0001, 2, 1650.0, 1950.0);
+    let res = demod_track(&f, br * 1.0001, 2, 1650.0, 1950.0);
     let (e, _) = ser(&res, &src, sps);
     assert!(e < 1e-3, "{e}");
     assert!(

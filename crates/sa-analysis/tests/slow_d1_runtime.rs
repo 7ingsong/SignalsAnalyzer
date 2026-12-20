@@ -75,10 +75,17 @@ fn d1_two_sps_timing_of_15_minutes_at_48k() {
     p.auto_phase = false;
     let (r, el_man, mem_man) = measured(|| c.demod(&sel, &p));
     drop(r);
+    // SA's `A` (phase only, no Br tracking) at the true Br.
+    let mut pp = c.params(br);
+    pp.track = false;
+    let (r, el_ph, mem_ph) = measured(|| c.demod(&sel, &pp));
+    let ph_locked = r.timing.locked;
+    drop(r);
     println!(
-        "demodulate (auto): {el_dem:.2} s (+{mem_dem:.0} MB), {n_dem} symbols; manual phase: \
-         {el_man:.2} s (+{mem_man:.0} MB)"
+        "demodulate (track): {el_dem:.2} s (+{mem_dem:.0} MB), {n_dem} symbols; manual phase: \
+         {el_man:.2} s (+{mem_man:.0} MB); phase only: {el_ph:.2} s (+{mem_ph:.0} MB)"
     );
+    assert!(ph_locked, "phase only at the true Br: eye open");
     // A few seconds on a desktop (≈ 3…4.5 s on the reference Mac); the shared CI runners (`CI`
     // set) are about 3× slower: there the bound only catches a gross slowdown.
     let limit = if std::env::var_os("CI").is_some() {
@@ -90,5 +97,10 @@ fn d1_two_sps_timing_of_15_minutes_at_48k() {
     assert!(
         el_dem <= limit + el_man,
         "demodulate {el_dem} s (manual {el_man} s)"
+    );
+    // The phase search reads at most 50 000 instants: about the manual phase's time.
+    assert!(
+        el_ph <= 0.5 * limit + el_man,
+        "phase only {el_ph} s (manual {el_man} s)"
     );
 }

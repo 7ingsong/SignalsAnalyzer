@@ -115,6 +115,8 @@ fn window_br_limit_and_two_sps() {
     for sps in [2.000_01, 1.7] {
         let (s, p, br, truth) = pd_2sps(sps, 3000, 7);
         let mut w = win(&s, &p, br * 1.0005);
+        // The Br tracking (Track) finds the true Br.
+        w.set_track(true);
         settle(&mut h, &mut w);
         assert!(w.error.is_none(), "sps {sps}: {:?}", w.error);
         let r = w.result.clone().expect("a result");
@@ -365,6 +367,8 @@ fn text_panel_names_the_mirror_ambiguity() {
     let mut h = Harness::new();
     let (s, p, br, _) = pd_2sps(1.99, 3000, 11);
     let mut w = win(&s, &p, br);
+    // The mirror ambiguity is the Br tracking's (Track).
+    w.set_track(true);
     settle(&mut h, &mut w);
     let r = w.result.clone().expect("a result");
     assert!(r.timing.mirror_ambiguous && !r.timing.locked);
@@ -373,6 +377,8 @@ fn text_panel_names_the_mirror_ambiguity() {
     assert!(!hd.contains("Clock line weak"), "{hd}");
     let (s, p, br, _) = pd_2sps(1.8, 3000, 11);
     let mut w = win(&s, &p, br);
+    // The mirror ambiguity is the Br tracking's (Track).
+    w.set_track(true);
     settle(&mut h, &mut w);
     let r = w.result.clone().expect("a result");
     assert!(r.timing.locked && !r.timing.mirror_ambiguous);

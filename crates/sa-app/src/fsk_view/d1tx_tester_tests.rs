@@ -288,6 +288,8 @@ fn ui_auto_off_on_and_a_above_half_rate() {
 fn ui_mirror_note_goes_with_manual_phase() {
     let (s, p, br, truth, m) = pd(2, 1.0, 1.99, 3000, 22);
     let mut w = win(&s, &p, 2, br, m);
+    // The mirror ambiguity is the Br tracking's (Track).
+    w.set_track(true);
     let mut rig = Rig::new();
     rig.settle(&mut w);
     let r0 = w.result.clone().expect("auto result");
@@ -321,6 +323,8 @@ fn ui_mirror_note_goes_with_manual_phase() {
 fn ui_mfsk4_at_two_and_a_half_sps() {
     let (s, p, br, truth, m) = pd(4, 0.3, 2.5, 3000, 23);
     let mut w = win(&s, &p, 4, br * 1.002, m);
+    // Track: the Br 0.2 % off is found.
+    w.set_track(true);
     let mut rig = Rig::new();
     rig.settle(&mut w);
     assert!(w.error.is_none(), "{:?}", w.error);
