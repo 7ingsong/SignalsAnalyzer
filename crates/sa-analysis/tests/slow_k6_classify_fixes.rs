@@ -132,6 +132,64 @@ fn the_order_under_a_periodic_sync_is_measured_on_the_symbols() {
     }
 }
 
+/// The reviewer's re-review case: QAM / APSK data under an 80-symbol BPSK sync in 256-symbol
+/// frames (2400 Bd, 20–25 dB) — its unit symbols still have moments (16-QAM r₄ 0.36) and its
+/// modulus has rings: never a confirmed PSK, no n-Ary of a PSK.
+#[test]
+fn qam_and_apsk_under_a_periodic_sync_are_no_confirmed_psk() {
+    use sa_gen::Constellation;
+    let apsk = |r: &mut dyn FnMut() -> u64| -> (f64, f64) {
+        let k = r() % 16;
+        let (rad, a) = if k < 4 {
+            (
+                1.0 / 2.57,
+                std::f64::consts::FRAC_PI_4 + std::f64::consts::FRAC_PI_2 * k as f64,
+            )
+        } else {
+            (
+                1.0,
+                std::f64::consts::PI / 12.0 + std::f64::consts::PI / 6.0 * (k - 4) as f64,
+            )
+        };
+        (rad * a.cos(), rad * a.sin())
+    };
+    let mut cases: Vec<(String, p57t_common::Points, f64)> = Vec::new();
+    for (name, c) in [
+        ("16-QAM", Constellation::Qam16),
+        ("32-QAM", Constellation::Qam32),
+        ("64-QAM", Constellation::Qam64),
+    ] {
+        for snr in [25.0, 20.0] {
+            let (pts, _) = p57t_common::framed(c, Constellation::Bpsk, 176, 80, 120, 31);
+            cases.push((format!("{name} + BPSK sync, {snr} dB"), pts, snr));
+        }
+    }
+    {
+        let (sync_pts, _) =
+            p57t_common::framed(Constellation::Bpsk, Constellation::Bpsk, 0, 80, 1, 32);
+        let mut r = p57t_common::rng(33);
+        let mut pts = Vec::new();
+        for _ in 0..120 {
+            pts.extend((0..176).map(|_| apsk(&mut r)));
+            pts.extend(sync_pts.iter().copied());
+        }
+        cases.push(("16-APSK + BPSK sync, 25 dB".into(), pts, 25.0));
+    }
+    let rs: Vec<(String, ClassifyResult)> = cases
+        .into_par_iter()
+        .map(|(w, pts, snr)| (w, auto(&p57t_common::record(&pts, snr, false))))
+        .collect();
+    for (what, r) in rs {
+        println!("{what}: {}", summary(&r));
+        no_confident(&r, SignalClass::Psk, &what);
+        assert!(
+            !matches!(r.params.n_ary, Some(4 | 8)) || r.class != SignalClass::Psk,
+            "{what}: {}",
+            summary(&r)
+        );
+    }
+}
+
 fn no_confident_label(r: &ClassifyResult, label: &str, what: &str) {
     for x in r.ranked.iter().filter(|x| x.label == label) {
         assert!(

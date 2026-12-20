@@ -2377,13 +2377,17 @@ fn measured(order: u32, clear: bool, s4285: bool) -> crate::classify::symbol_ord
             moments: [2, 4, 8].iter().map(|&m| Moment { m, r: r(m) }).collect(),
             order: Some(order),
             clear,
+            radial_kurtosis: 3.0,
+            qam_like: false,
         },
         br: 2400.03,
         carrier: 1817.72,
         mer_db: 14.0,
         final_carrier_hz: 1817.7,
-        s4285_hits: if s4285 { (20, 24) } else { (0, 24) },
-        window_s: (12.0, 14.1),
+        s4285_hits: if s4285 { 20 } else { 0 },
+        s4285_frames: 24,
+        window_start_s: 12.0,
+        window_end_s: 14.1,
         windows: 8,
         s4285,
     }
@@ -2455,6 +2459,31 @@ fn x2_line_of_periodic_symbols_is_no_bpsk() {
     let (ranked, _) = decide(&f, &t);
     assert_eq!(ranked[0].label, "PSK-8", "{ranked:?}");
     assert!(ranked[0].confidence <= GUESS_CAP + 1e-9, "{ranked:?}");
+    // A strong ADP clock on a line of the frame comb (148 × 2400.03 / 256): no disagreement.
+    let t = Tools {
+        adp: Some(adp(Some(1387.495), 1.0)),
+        symbols: Some(measured(8, true, false)),
+        ..base.clone()
+    };
+    let (ranked, _) = decide(&f, &t);
+    assert_eq!(ranked[0].label, "PSK-8", "{ranked:?}");
+    assert!(ranked[0].confidence > GUESS_CAP, "{ranked:?}");
+    // Rings in the modulus (16-QAM data under the sync, r₄ 0.36): QAM-like, a guess, no n-Ary.
+    let mut q = measured(4, false, false);
+    q.reading.qam_like = true;
+    q.reading.radial_kurtosis = 2.1;
+    let t = Tools {
+        symbols: Some(q),
+        ..base.clone()
+    };
+    let (ranked, p) = decide(&f, &t);
+    assert_eq!(ranked[0].label, "PSK (n-Ary >= 4)", "{ranked:?}");
+    assert!(ranked[0].confidence <= GUESS_CAP + 1e-9, "{ranked:?}");
+    assert!(
+        ranked[0].evidence.iter().any(|e| e.contains("QAM-like")),
+        "{ranked:?}"
+    );
+    assert_eq!(p.n_ary, None);
     // ADP's clock agrees with the clock sidelines: confirmed, ADP's Br.
     let t = Tools {
         adp: Some(adp(Some(2400.0), 1.0)),

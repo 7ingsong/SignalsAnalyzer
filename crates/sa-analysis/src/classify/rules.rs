@@ -1529,13 +1529,26 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                     rd.r(8),
                     match measured_order(t) {
                         Some(m) => format!("the data are {}", psk_label(m)),
+                        None if rd.qam_like => format!(
+                            "the modulus has rings (its kurtosis {:.2} < {}): QAM-like, no PSK \
+                             order and no n-Ary",
+                            rd.radial_kurtosis,
+                            super::symbol_order::RADIAL_KURTOSIS_MIN
+                        ),
                         None => "no clear order: the n-Ary is open".into(),
                     }
                 ));
+                if let Some(fc) = tooth_carrier(t, &p, x.carrier) {
+                    note.push_str(&format!(
+                        "; the demodulator's carrier {fc:.2} Hz replaces X^N's {:.2} Hz (a tooth \
+                         of the frame comb next to the line)",
+                        x.carrier.unwrap_or(0.0)
+                    ));
+                }
                 if so.s4285 {
                     note.push_str(&format!(
                         "; the STANAG 4285 probe found on {} of {} frames",
-                        so.s4285_hits.0, so.s4285_hits.1
+                        so.s4285_hits, so.s4285_frames
                     ));
                 }
             }
@@ -1544,8 +1557,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             // multiple of the frame rate) is no disagreement.
             let adp_disagrees = adp_conf >= 0.5
                 && !weak_envelope_clock(t)
-                && adp_br
-                    .is_some_and(|b| rel_err(b, p.br) > 0.01 && !frame_multiple(b, p.frame_hz));
+                && adp_br.is_some_and(|b| rel_err(b, p.br) > 0.01 && !frame_multiple(b, &p));
             periodic_ok = measured_order(t).is_some() && !adp_disagrees;
             if periodic_ok {
                 periodic_note = Some(note);
@@ -2412,13 +2424,26 @@ fn measured_order(t: &Tools) -> Option<u32> {
         .filter(|&m| m > 2)
 }
 
-/// `b` is a multiple of the frame rate `frame_hz` (within a tenth of the frame rate, at most
-/// 0.2 % of `b`): a line of the frame comb.
-fn frame_multiple(b: f64, frame_hz: f64) -> bool {
-    frame_hz > 0.0 && {
-        let k = (b / frame_hz).round();
-        k >= 1.0 && (b - k * frame_hz).abs() <= (0.1 * frame_hz).min(0.002 * b)
+/// `b` is a multiple of the frame rate (within 0.02 of a frame line): a line of the frame
+/// comb. The frame rate is `Br / symbols per frame` with the frame length rounded to whole
+/// symbols (STANAG 4285: 2400.03 / 256 = 9.3751 Hz, ADP's 1387.495 Bd 148.0 of it), not the
+/// comb's measured spacing.
+fn frame_multiple(b: f64, p: &PeriodicSymbols) -> bool {
+    let fs = p.frame_symbols.round();
+    fs >= 1.0 && p.br > 0.0 && {
+        let k = b / (p.br / fs);
+        k >= 0.5 && (k - k.round()).abs() <= 0.02
     }
+}
+
+/// With a clear order measured on the symbols, the demodulator's carrier when X^N's `xc`
+/// differs from it by more than [`CARRIER_TOOTH_SHARE`] of a comb tooth.
+fn tooth_carrier(t: &Tools, ps: &PeriodicSymbols, xc: Option<f64>) -> Option<f64> {
+    let so = t.symbols.as_ref()?;
+    ps.n_ary(t)?;
+    let fc = xc?;
+    ((so.final_carrier_hz - fc).abs() > CARRIER_TOOTH_SHARE * ps.frame_hz / f64::from(ps.n))
+        .then_some(so.final_carrier_hz)
 }
 
 /// [`periodic_symbols`] unless the symbols measured the line's own order or lower (the data
@@ -2809,11 +2834,8 @@ fn parameters(class: SignalClass, label: &str, f: &Features, t: &Tools) -> Param
                     p.n_ary = ps.n_ary(t);
                     // X^N's line can be a tooth of the frame comb next to the carrier; the
                     // demodulator that measured a clear order tracked the carrier itself.
-                    if let (Some(so), Some(_), Some(fc)) = (&t.symbols, ps.n_ary(t), p.carrier)
-                        && (so.final_carrier_hz - fc).abs()
-                            > CARRIER_TOOTH_SHARE * ps.frame_hz / f64::from(ps.n)
-                    {
-                        p.carrier = Some(so.final_carrier_hz);
+                    if let Some(fc) = tooth_carrier(t, &ps, p.carrier) {
+                        p.carrier = Some(fc);
                     }
                     let adp_agrees = !weak_envelope_clock(t)
                         && t.adp
