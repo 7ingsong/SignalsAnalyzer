@@ -44,8 +44,16 @@ fn hf_modem_like_burst_cli() {
     let v: serde_json::Value = serde_json::from_str(&sa(&["ofdm", "adp", fs, "--json"])).unwrap();
     let off = v["offset_hz"].as_f64().unwrap();
     assert!((off - 1.2).abs() < 0.05, "{v}");
-    assert!(o.contains("Sign: the channels sit +1.2"), "{o}");
-    assert!(o.contains("Shift Frequency) is -1.2"), "{o}");
+    // (Parsed: the preamble block left out of ADP moves the value by ≈ 0.01 Hz.)
+    let after = |pat: &str| -> f64 {
+        o.split(pat)
+            .nth(1)
+            .and_then(|r| r.split(" Hz").next())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("{pat}: {o}"))
+    };
+    assert!((after("Sign: the channels sit ") - 1.2).abs() < 0.05, "{o}");
+    assert!((after("Shift Frequency) is ") + 1.2).abs() < 0.05, "{o}");
 
     let o = sa(&["ofdm", "channels", fs]);
     assert!(o.contains("Channels: 73 (bins 9…81"), "{o}");

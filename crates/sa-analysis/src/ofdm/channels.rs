@@ -144,6 +144,22 @@ const OCC_CLEAN_RUN_BELOW_DB: f32 = 3.0;
 const OCC_ISOLATED_BELOW_DB: f32 = 10.0;
 /// Step under its inner neighbour of a clean block's outer bin that marks the block's skirt.
 const OCC_CLEAN_EDGE_STEP_DB: f32 = 3.0;
+/// A bin whose CP noise test reads this far (dB) under what a channel at its level would read
+/// has no CP structure of this signal: the clean split does not add it (see
+/// [`occupancy_from`]).
+const OCC_FOREIGN_DEFICIT_DB: f32 = 3.0;
+/// The block's edge channels next to a neighbour band at about the channels' level read their
+/// CP noise test ≥ this (dB; ≈ 4.2…4.8 at 0…+0.5 dB, at 10…20 dB SNR), the neighbour's bins
+/// under it (≈ 1 ± 0.7 dB, its bin next to the block up to ≈ 3.3 from the block's leakage).
+const OCC_EDGE_CP_DB: f32 = 3.5;
+/// Walking out from the block, a bin no more than this (dB) under the previous one follows the
+/// block's edge (a receiver filter's roll-off: ≈ 0.5…1 dB per bin; a neighbour's leakage
+/// lifts the top channels) and is the block's, or a neighbour at its level, counted.
+const OCC_EDGE_FOLLOW_DB: f32 = 1.5;
+/// A band beside the block is left out only when its mean power lies this much (dB) or more
+/// under the block's edge level (and it has no CP of this signal): a band at or above the
+/// block's edge is never removed, so no channel of the block can be lost with it.
+const OCC_FOREIGN_BELOW_EDGE_DB: f32 = 2.0;
 
 /// Edge extension of the occupied run (see [`occupancy`]): SNR over the measured noise (dB),
 /// largest drop from the occupied neighbour (dB), largest depth below the level (dB).
@@ -467,14 +483,30 @@ pub fn occupancy(
         band.is_some(),
     );
     // Leakage: an occupied bin ≥ 3 dB below an occupied bin up to LEAK_SPAN bins away whose
-    // values it copies (coherence ≥ 0.5; independent channels give ≈ 1/√n).
+    // values it copies (coherence ≥ 0.5; independent channels give ≈ 1/√n). Not a bin at the
+    // channels' level (within OCC_CLEAN_RUN_BELOW_DB under the occupied bins' median) copying
+    // a bin farther out from the block's centre: a top channel of the block beside a much
+    // stronger counted neighbour (+12 dB) also copies the neighbour's leakage, but is a
+    // channel (a boosted pilot's leakage just outside the block is still leakage).
     let n = o.occupied.len();
+    let occ: Vec<usize> = (0..n).filter(|&i| o.occupied[i]).collect();
+    let occ_med = {
+        let mut l: Vec<f32> = occ.iter().map(|&i| o.power_db[i]).collect();
+        l.sort_by(f32::total_cmp);
+        l.get(l.len() / 2).copied().unwrap_or(f32::INFINITY)
+    };
+    let ctr = occ.get(occ.len() / 2).copied().unwrap_or(0) as i64;
     let leak: Vec<bool> = (0..n)
         .map(|i| {
+            let at_level = o.power_db[i] >= occ_med - OCC_CLEAN_RUN_BELOW_DB;
             o.occupied[i]
                 && (1..=LEAK_SPAN).any(|d| {
                     let below = |j: usize, c: f32| {
-                        o.occupied[j] && c >= 0.5 && o.power_db[j] - o.power_db[i] >= 3.0
+                        let outward = (j as i64 - ctr).abs() > (i as i64 - ctr).abs();
+                        o.occupied[j]
+                            && c >= 0.5
+                            && o.power_db[j] - o.power_db[i] >= 3.0
+                            && !(at_level && outward)
                     };
                     (i >= d && below(i - d, coh(i - d, d)))
                         || (i + d < n && below(i + d, coh(i, d)))
@@ -553,6 +585,138 @@ fn otsu(v: &[f32]) -> Option<f32> {
         }
     }
     best.1
+}
+
+/// Bands beside a clean block that hold no CP of this signal (O-30, O-31): `true` for every
+/// bin of such a band. A band is out wholly or in wholly; only a band clearly under the
+/// block's edge level is removed, so no channel of the block is ever lost with it (a band at
+/// or above the channels' level, stronger or equal, is counted: the per-bin noise test cannot
+/// place the block's edge there — it compares two FFT windows LG/2 apart, so its resolution is
+/// ≈ LU/LG bins and a neighbour's power fails the block's top channels as well).
+/// `cthr` / `med`: the clean split's threshold and the channel cluster's median level, `t`
+/// the Otsu split (empty bins ≤ t), `v` the per-bin CP noise-test SNR.
+///
+/// - The block's core: the outermost bins within OCC_CLEAN_RUN_BELOW_DB of `med` that pass
+///   the noise test; nothing inside it is removed (a channel in a partial multipath notch).
+/// - On each side, walking out from the core over the bins above `cthr`: the bins that read
+///   ≥ OCC_EDGE_CP_DB, then those no more than OCC_EDGE_FOLLOW_DB under the previous one
+///   (the block's roll-off, its top channels lifted by a neighbour's leakage, or a neighbour
+///   at or above its level) are kept; the last of them gives the block's edge level.
+/// - Beyond them the bins above `cthr` form bands (apart when OCC_CLEAN_RUN_GAP or more bins
+///   under `cthr` lie between: a band around the clean split's threshold is one band). A band
+///   is left out when its mean power lies ≥ OCC_FOREIGN_BELOW_EDGE_DB under the edge level,
+///   its median noise test fails (< OCC_SNR_MIN_DB) and reads OCC_FOREIGN_DEFICIT_DB under
+///   what a channel at its level reads: the lower of the block's median noise-test SNR
+///   (inter-symbol interference scales with the signal) and the band's median level over the
+///   empty bins' noise. Under multipath the block itself fails the noise test and nothing is
+///   removed.
+fn foreign_bands(
+    power_db: &[f32],
+    v: &[f32],
+    consider: &[usize],
+    cthr: f32,
+    med: f32,
+    t: f32,
+) -> Vec<bool> {
+    let n = power_db.len();
+    let mut foreign = vec![false; n];
+    let median = |mut x: Vec<f32>| {
+        x.sort_by(f32::total_cmp);
+        x.get(x.len() / 2).copied()
+    };
+    let near = |i: usize| (power_db[i] - med).abs() <= OCC_CLEAN_RUN_BELOW_DB;
+    let core_bins: Vec<usize> = consider
+        .iter()
+        .copied()
+        .filter(|&i| v[i].is_finite() && v[i] >= OCC_SNR_MIN_DB && near(i))
+        .collect();
+    let core = median(
+        consider
+            .iter()
+            .filter(|&&i| v[i].is_finite() && near(i))
+            .map(|&i| v[i])
+            .collect(),
+    );
+    let floor = median(
+        consider
+            .iter()
+            .filter(|&&i| v[i].is_finite() && power_db[i] <= t)
+            .map(|&i| power_db[i] - v[i])
+            .collect(),
+    );
+    let (Some(c), Some(f), Some(&lo), Some(&hi)) =
+        (core, floor, core_bins.first(), core_bins.last())
+    else {
+        return foreign;
+    };
+    let mut in_consider = vec![false; n];
+    for &i in consider {
+        in_consider[i] = true;
+    }
+    let above = |i: usize| in_consider[i] && power_db[i] > cthr;
+    let cp_less = |band: &[usize]| {
+        let vs: Vec<f32> = band
+            .iter()
+            .filter(|&&i| v[i].is_finite())
+            .map(|&i| v[i])
+            .collect();
+        match (
+            median(vs),
+            median(band.iter().map(|&i| power_db[i]).collect()),
+        ) {
+            (Some(mv), Some(mp)) => {
+                mv < OCC_SNR_MIN_DB && mv < c.min(mp - f) - OCC_FOREIGN_DEFICIT_DB
+            }
+            _ => false,
+        }
+    };
+    let mean_db = |band: &[usize]| {
+        10.0 * (band
+            .iter()
+            .map(|&i| 10f32.powf(0.1 * power_db[i]))
+            .sum::<f32>()
+            / band.len().max(1) as f32)
+            .log10()
+    };
+    // The bins beside the core on each side, from the core outwards, with the core's last bin.
+    let sides: [(usize, Vec<usize>); 2] =
+        [(hi, (hi + 1..n).collect()), (lo, (0..lo).rev().collect())];
+    for (inner, side) in sides {
+        let mut edge_level = power_db[inner];
+        let mut kept = 0;
+        while kept < side.len() {
+            let i = side[kept];
+            let follows = (v[i].is_finite() && v[i] >= OCC_EDGE_CP_DB)
+                || power_db[i] >= edge_level - OCC_EDGE_FOLLOW_DB;
+            if !above(i) || !follows {
+                break;
+            }
+            edge_level = power_db[i];
+            kept += 1;
+        }
+        // Bands beyond the kept bins.
+        let mut bands: Vec<Vec<usize>> = Vec::new();
+        let mut gap = 0usize;
+        for &i in &side[kept..] {
+            if !above(i) {
+                gap += 1;
+                continue;
+            }
+            match bands.last_mut() {
+                Some(b) if gap < OCC_CLEAN_RUN_GAP => b.push(i),
+                _ => bands.push(vec![i]),
+            }
+            gap = 0;
+        }
+        for band in &bands {
+            if mean_db(band) <= edge_level - OCC_FOREIGN_BELOW_EDGE_DB && cp_less(band) {
+                for &i in band {
+                    foreign[i] = true;
+                }
+            }
+        }
+    }
+    foreign
 }
 
 /// Classify bins (see [`Occupancy`]). `snr_db`: per-bin mean power over the measured noise
@@ -634,6 +798,19 @@ pub(crate) fn occupancy_from(
                 && power_db[i] > level_db - OCC_BELOW_LEVEL_DB
         })
     });
+    // A band with no CP structure of this signal beside the block is not added by the clean
+    // split (an adjacent weaker signal or a fading tail of another transmission, ANgazu's
+    // HFDVL record: 13 bins 3…17 dB under the channels, their CP noise test at 0…1.8 dB while
+    // the channels read 4.4…7.6 dB). The decision is per band, never per bin, so a neighbour
+    // is wholly out or wholly in, without holes: the per-bin noise test has the resolution of
+    // the CP (≈ LU/LG bins), so a strong neighbour's leakage fails the block's top channels
+    // as well and the test alone cannot place the block's edge (see `foreign_bands`).
+    let foreign: Vec<bool> = match (clean, snr_ok, split) {
+        (Some((cthr, med)), Some(v), Some(t)) => {
+            foreign_bands(&power_db, v, &consider, cthr, med, t)
+        }
+        _ => vec![false; power_db.len()],
+    };
     for &i in &consider {
         let b = bin0 + i as i64;
         // Real records: 0 Hz and SR/2 only count at the signal level.
@@ -642,9 +819,12 @@ pub(crate) fn occupancy_from(
             // Against the measured noise floor (not two signal levels): boosted pilots in a
             // tight H band do not hide the data channels. A clean level split still counts
             // every bin of its channel cluster (the noise test can only add bins then).
+            // A band without this signal's CP is out wholly (a bin of it passing the noise
+            // test by chance leaves no channel in it).
             Some(v) => {
-                (v[i] >= OCC_SNR_MIN_DB && power_db[i] > level_db - OCC_BELOW_LEVEL_DB)
-                    || clean_thr.is_some_and(|c| power_db[i] > c.max(thr))
+                !foreign[i]
+                    && ((v[i] >= OCC_SNR_MIN_DB && power_db[i] > level_db - OCC_BELOW_LEVEL_DB)
+                        || clean_thr.is_some_and(|c| power_db[i] > c.max(thr)))
             }
             None => power_db[i] > thr,
         };
@@ -4270,6 +4450,199 @@ mod tests {
         snr[8] = 5.6;
         let o = occupancy_from(p, 0, true, &inband, Some(&snr), false);
         assert_eq!((o.first_bin, o.last_bin, o.channels), (8, 81, 74), "{o:?}");
+    }
+
+    /// O-30/O-31 (ANgazu's HFDVL record): an adjacent band without the block's CP structure
+    /// (another transmission, fading by 12 dB over the record; ≈ 2 dB under the channels over
+    /// the 200 symbols of the count) does not extend the block of 73 channels although it is
+    /// within the clean split's 6 dB of the channels (without the CP rule: 86, bins 9…94).
+    #[test]
+    fn adjacent_band_without_cp_does_not_extend_the_block() {
+        use rustfft::FftPlanner;
+        let mut p = OfdmParams::hf_modem_like(9600.0).with_duration(12.0);
+        p.burst = None;
+        let sa_core::Samples::Real(x) = ofdm(&p) else {
+            unreachable!()
+        };
+        let n = x.len();
+        let px = x.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / n as f64;
+        // Band noise over bins 82…94 (the 13 bins above the block), flat.
+        let sa_core::Samples::Real(w) = sa_gen::white_noise(n, 1.0, false, 77) else {
+            unreachable!()
+        };
+        let mut spec: Vec<C64> = w.iter().map(|v| C64::new(f64::from(*v), 0.0)).collect();
+        let mut planner = FftPlanner::<f64>::new();
+        planner.plan_fft_forward(n).process(&mut spec);
+        let shift = p.shift();
+        let (lo, hi) = (81.5 * shift, 94.5 * shift);
+        for (i, v) in spec.iter_mut().enumerate() {
+            let f = i.min(n - i) as f64 * p.sample_rate / n as f64;
+            if !(lo..=hi).contains(&f) {
+                *v = C64::new(0.0, 0.0);
+            }
+        }
+        planner.plan_fft_inverse(n).process(&mut spec);
+        let band: Vec<f64> = spec.iter().map(|v| v.re).collect();
+        let pb = band.iter().map(|v| v * v).sum::<f64>() / n as f64;
+        // Per bin: the channels' power / 73 vs the band's / 13; +1 dB at the start, −11 at the
+        // end.
+        let g0 = (px / 73.0 / (pb / 13.0)).sqrt();
+        let mixed: Vec<f32> = x
+            .iter()
+            .zip(&band)
+            .enumerate()
+            .map(|(i, (a, b))| {
+                let rel_db = 1.0 - 12.0 * i as f64 / n as f64;
+                (f64::from(*a) + b * g0 * 10f64.powf(rel_db / 20.0)) as f32
+            })
+            .collect();
+        let y = add_awgn(&sa_core::Samples::Real(mixed.into()), 20.0, 3);
+        let z = analytic(&y, p.sample_rate);
+        let c = ChannelParams::new(p.lu, p.lg, p.ls() as f64, p.lg as f64);
+        let a = analyze_channels(&z, p.sample_rate, true, &c, &sa_dsp::no_progress).unwrap();
+        let bins = &a.channel_bins;
+        assert_eq!(
+            (bins.len(), bins.first(), bins.last()),
+            (73, Some(&9), Some(&81)),
+            "{bins:?}"
+        );
+        // The band at the clean split's level: without the CP test it would count.
+        let lv = |b: i64| a.occupancy.power_db[(b - a.occupancy.bin0) as usize];
+        assert!(
+            lv(83) > lv(40) - 6.0,
+            "band {} vs channel {}",
+            lv(83),
+            lv(40)
+        );
+    }
+
+    /// O-30 (the HFDVL record's levels): bins beside a clean block that fail the CP noise test
+    /// far under the block's SNR (0…1.8 dB against 4.4…7.6) are another signal, not channels;
+    /// an edge channel failing the test by a little, an interior bin in a partial notch and the
+    /// multipath case (the whole block failing the test) keep their channels.
+    #[test]
+    fn clean_split_skips_bins_without_cp_structure() {
+        let n = 128;
+        let mut p = vec![-61.0f32; n];
+        let mut snr = vec![0.0f32; n];
+        for b in 9..=81 {
+            p[b] = -40.5 + 0.8 * ((b % 3) as f32 - 1.0);
+            snr[b] = 6.0 + 0.8 * ((b % 4) as f32 - 1.5);
+        }
+        for b in 82..=94 {
+            p[b] = -46.5 + 0.25 * (b - 82) as f32;
+            snr[b] = 0.1 * (b - 82) as f32;
+        }
+        let inband = vec![true; n];
+        let o = occupancy_from(p.clone(), 0, true, &inband, Some(&snr), false);
+        assert_eq!((o.first_bin, o.last_bin, o.channels), (9, 81, 73), "{o:?}");
+        // An edge channel of the block 2 dB down that fails the noise test (a filtered edge
+        // channel) is kept: it follows the block's edge level.
+        let (mut p2, mut s2) = (p.clone(), snr.clone());
+        p2[82..=94].fill(-61.0);
+        s2[82..=94].fill(0.0);
+        p2[82] = -42.5;
+        s2[82] = 2.5;
+        let o = occupancy_from(p2.clone(), 0, true, &inband, Some(&s2), false);
+        assert_eq!((o.first_bin, o.last_bin, o.channels), (9, 82, 74), "{o:?}");
+        // A band at the channels' level beyond it is counted with them (only a band clearly
+        // under the block's edge is removed).
+        s2[82] = 3.8;
+        p2[83..=94].fill(-40.7);
+        s2[83..=94].fill(1.0);
+        let o = occupancy_from(p2, 0, true, &inband, Some(&s2), false);
+        assert_eq!((o.first_bin, o.last_bin, o.channels), (9, 94, 86), "{o:?}");
+        // A bin inside the block in a partial notch (4 dB down, failing the test) is kept.
+        let (mut p3, mut s3) = (p.clone(), snr.clone());
+        p3[82..=94].fill(-61.0);
+        s3[82..=94].fill(0.0);
+        p3[40] = -44.5;
+        s3[40] = 1.0;
+        let o = occupancy_from(p3, 0, true, &inband, Some(&s3), false);
+        assert_eq!((o.first_bin, o.last_bin, o.channels), (9, 81, 73), "{o:?}");
+        // Multipath: the block fails the test too; the bins at the block's level are kept.
+        snr[9..=81].fill(2.5);
+        p[82..=94].fill(-43.0);
+        snr[82..=94].fill(1.0);
+        let o = occupancy_from(p, 0, true, &inband, Some(&snr), false);
+        assert_eq!((o.first_bin, o.last_bin, o.channels), (9, 94, 86), "{o:?}");
+    }
+
+    /// O-30 / O-31: no channel of the block is lost to a band beside it: a strong band (+12 dB)
+    /// whose leakage fails the noise test of the block's 6 top channels is counted with the
+    /// block, on either side; so is a band at the channels' level after a rolled-off edge
+    /// (the outer 4 channels 3 dB down, failing the noise test); a band 6 dB under the block
+    /// around the clean split's threshold (its bins above and under it) is out wholly, also
+    /// after the rolled-off edge.
+    #[test]
+    fn neighbour_bands_never_take_a_block_channel() {
+        // 256 bins: SR/2 (counted only at the signal level) far from the bins in use.
+        let n = 256;
+        let inband = vec![true; n];
+        let base = || {
+            let mut p = vec![-61.0f32; n];
+            let mut snr = vec![0.0f32; n];
+            for b in 9..=81 {
+                p[b] = -40.0 + 0.3 * ((b % 3) as f32 - 1.0);
+                snr[b] = 15.0;
+            }
+            (p, snr)
+        };
+        let span = |p: Vec<f32>, s: Vec<f32>| {
+            let o = occupancy_from(p, 0, true, &inband, Some(&s), false);
+            assert!(
+                (9..=81).all(|b| o.occupied[b]),
+                "a block channel lost: {o:?}"
+            );
+            (o.first_bin, o.last_bin, o.channels)
+        };
+        // +12 dB above; the block's top channels 76…81 read the noise test down to −3 dB.
+        let (mut p, mut s) = base();
+        for (k, b) in (76..=81).enumerate() {
+            s[b] = 2.0 - k as f32;
+            p[b] += [0.2, 0.3, 0.5, 0.9, 1.0, 3.5][k];
+        }
+        for b in 82..=94 {
+            p[b] = -28.0 + 0.4 * ((b % 2) as f32);
+            s[b] = 1.0;
+        }
+        assert_eq!(span(p, s), (9, 94, 86));
+        // The same below the block (bins 2…8, the top channels 9…14).
+        let (mut p, mut s) = base();
+        for (k, b) in (9..=14).rev().enumerate() {
+            s[b] = 2.0 - k as f32;
+            p[b] += [0.2, 0.3, 0.5, 0.9, 1.0, 3.5][k];
+        }
+        for b in 2..=8 {
+            p[b] = -28.0 + 0.4 * ((b % 2) as f32);
+            s[b] = 1.0;
+        }
+        assert_eq!(span(p, s), (2, 81, 80));
+        // The outer 4 channels rolled off by 0.75…3 dB, failing the noise test.
+        let rolled = || {
+            let (mut p, mut s) = base();
+            for (k, b) in (78..=81).enumerate() {
+                p[b] = -40.0 - 0.75 * (k + 1) as f32;
+                s[b] = 3.0;
+            }
+            (p, s)
+        };
+        // A band at the channels' level beyond it: counted.
+        let (mut p, mut s) = rolled();
+        for b in 82..=94 {
+            p[b] = -40.0 + 0.4 * ((b % 2) as f32);
+            s[b] = 1.0;
+        }
+        assert_eq!(span(p, s), (9, 94, 86));
+        // A band 6 dB under the block around the clean split's threshold (−46), bins above and
+        // under it with gaps of 1…2 bins: out wholly, flat or rolled-off edge.
+        for mut ps in [base(), rolled()] {
+            for (k, b) in (82..=94).enumerate() {
+                ps.0[b] = if k % 3 == 1 { -46.5 } else { -45.6 };
+                ps.1[b] = 1.5;
+            }
+            assert_eq!(span(ps.0, ps.1), (9, 81, 73));
+        }
     }
 
     /// O-36: the rotation from the scattered pilots (mod 2π/3) and the data's 4th power
