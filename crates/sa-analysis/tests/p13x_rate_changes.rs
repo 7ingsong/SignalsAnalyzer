@@ -8,9 +8,9 @@
 //! The lag P-13 documents: during the acquisition (16 design integral time constants after
 //! the restart: Slow 12 000, Medium 3 000, Fast 1 200, Hard 600 symbols) the shown BR is the
 //! loop's integrator; then the running mean of the strobe period with a time constant
-//! `clamp(0.5·n, τ₀, cap)` (cap Slow 65 536, Medium 32 768, Fast 16 384, Hard 8 192
-//! symbols). A rate step `n₀` symbols after the acquisition reaches 90 % at `n ≈ 3.16·n₀`
-//! while the window still grows, then within `ln 10 · cap` once it is at its cap
+//! `clamp(n, τ₀, cap)` (cap Slow 65 536, Medium 32 768, Fast 16 384, Hard 8 192
+//! symbols). A rate step `n₀` symbols after the acquisition reaches 50 % at `n ≈ 2·n₀`
+//! while the window still grows, then within `ln 2 · cap` once it is at its cap
 //! ([`p13x_common::model_track`]); a drift of `d` (relative per second) is shown late by at
 //! most `d · cap` Bd (`d·Br` Bd/s times `cap/Br` s), whatever the Br.
 
@@ -24,7 +24,7 @@ use sa_core::Selection;
 const BR: f64 = 2400.0;
 
 /// A +0.02 % rate step 8 s into a 28 s 8-PSK record (2400 → 2400.48 Bd, Es/N0 20 dB) at
-/// every speed without the equalizer, and Slow / Medium with it: the shown BR reaches 90 %
+/// every speed without the equalizer, and Slow / Medium with it: the shown BR reaches 50 %
 /// of the step within the documented lag ([`LAG_FACTOR`] × the model), ends at the model's
 /// value, and the demodulation goes on through the step (no slip, BER ≤ 1e-3).
 #[test]
@@ -51,17 +51,14 @@ fn rate_step_mid_record() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
-/// Slow without the equalizer narrows its clock loop's integral gain after the
-/// acquisition (P-13: integral time constant growing as 0.5·n up to 65 536 symbols). A
-/// +0.05 % rate step 20 s into a 60 s 8-PSK record (Es/N0 20 dB, 2400 → 2401.2 Bd) must
-/// still be followed: no strobe lost, MER within 0.5 dB of Slow with the equalizer (whose
-/// loop keeps the design gain, as 0.14.0), the shown BR at the model's value. Medium for
-/// comparison.
+/// A +0.05 % rate step 20 s into a 60 s 8-PSK record (Es/N0 20 dB, 2400 → 2401.2 Bd) at
+/// Slow without the equalizer: no strobe lost, MER within 0.5 dB of Slow with the
+/// equalizer, the shown BR at the model's value. Medium for comparison.
 ///
-/// Found by this test: with the narrowed integrator alone Slow without the equalizer lost
-/// strobes after the step (the proportional path cannot hold a 5e-4 period offset): MER
-/// 19.5 (0.14.0) → 9.7 dB, 29 symbols lost. Fixed by the sustained-bias detector
-/// (`SymbolSync::watch_clock_bias`), which reopens the design integral gain.
+/// Found by this test: a P-13 draft that narrowed Slow's clock integral gain without the
+/// equalizer lost strobes after the step (the proportional path cannot hold a 5e-4 period
+/// offset): MER 19.5 (0.14.0) → 9.7 dB, 29 symbols lost. The loop gains are back to
+/// 0.14.0's; only the shown BR is averaged.
 #[test]
 fn slow_without_eq_follows_a_later_rate_step() {
     let rel = 5e-4;
@@ -377,7 +374,7 @@ fn run_segment_shows_the_segments_rate() {
 
 /// The time mapping and the ISD corrector keep the whole run's mean strobe rate
 /// (`final_br`), entered 0.1 % off the truth at Slow (pull-in 12 000 symbols, so the
-/// shown BR and `final_br` differ by about 0.013 Bd): a stored-symbol limit (truncated
+/// shown BR and `final_br` differ by about 0.0035 Bd): a stored-symbol limit (truncated
 /// result) maps symbols with `sr / final_br` and every stored symbol's record sample
 /// (`sample_of`) after the pull-in is within 2 symbols of the sent one (measured 0.2); a
 /// full pass maps by its exact range, uniformly: the ~5 extra strobes of the pull-in
@@ -415,7 +412,8 @@ fn time_mapping_and_isd_use_final_br() {
         if r.truncated && (sps - sr / st.final_br).abs() > 1e-9 {
             fails.push(format!("{tag}: sps {sps} is not sr / final_br"));
         }
-        if (st.final_br - st.tracked_br).abs() < 0.005 {
+        // (The plain mean after the pull-in against the whole run's mean with it: 0.0035 Bd.)
+        if (st.final_br - st.tracked_br).abs() < 0.002 {
             fails.push(format!(
                 "{tag}: final_br {:.4} ≈ tracked_br {:.4}: the case does not tell them apart",
                 st.final_br, st.tracked_br

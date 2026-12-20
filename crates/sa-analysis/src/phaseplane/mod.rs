@@ -64,9 +64,7 @@
 //!    independent; OQPSK: the I part on the strobes plus the Q part on the half-symbol
 //!    samples, after derotation), normalized by the AGC, driving a 2nd-order loop
 //!    (proportional + integral) on the strobe period. Without clock recovery the strobes are
-//!    at the nominal Br with the manual clock phase. After the acquisition the integral gain
-//!    of the Slow clock loop narrows without the equalizer (`SymbolSync::clock_ki`, P-13;
-//!    a sustained timing-error bias reopens it, `SymbolSync::watch_clock_bias`), and the
+//!    at the nominal Br with the manual clock phase. The
 //!    tracked `BR` is a running mean of the strobe period rather than the loop's integrator
 //!    (`SymbolSync::average_period`, see *Tracked Carrier / BR*).
 //! 4. **Carrier PLL** (P-10, P-12): decision-directed phase detector `arg(z·â*)` (â the
@@ -371,27 +369,6 @@ impl PllSpeed {
             PllSpeed::Medium => 32768.0,
             PllSpeed::Fast => 16384.0,
             PllSpeed::Hard => 8192.0,
-        }
-    }
-
-    /// Longest integral time constant `kp/ki` the clock loop narrows to after its
-    /// acquisition (P-13), symbols (`SymbolSync::clock_ki`; it grows as
-    /// [`CLOCK_TAU_GROWTH`] × the symbols since; 0: the design gain throughout). Applied
-    /// without the equalizer only. Slow 65 536: its design integrator (750 symbols)
-    /// random-walked on a low MER and moved the strobes. Without the equalizer the narrowed
-    /// integrator raised the MER of a STANAG 4285 record by up to 2.2 dB (a window of
-    /// 6.84 → 9.01 dB; a later rate change reopens the design gain,
-    /// `SymbolSync::watch_clock_bias`); with it the MER fell by 0.2…0.45 dB, so with the
-    /// equalizer Slow keeps its design gain and only the shown BR is averaged. Medium, Fast
-    /// and Hard keep their design gains: narrowing Medium's widened the carrier walks of
-    /// unlocked weak stretches of a STANAG 4285 record, and
-    /// capping Fast's / Hard's at 750 symbols (which stopped Hard's strobes slipping there
-    /// without the equalizer) broke task H goldens (QAM-64 Hard 9.4 Hz off, a QPSK burst
-    /// after noise not re-acquired at Fast). The proportional gain is always kept.
-    pub fn clock_ki_tau_max(self) -> f64 {
-        match self {
-            PllSpeed::Slow => 65536.0,
-            PllSpeed::Medium | PllSpeed::Fast | PllSpeed::Hard => 0.0,
         }
     }
 
@@ -1593,37 +1570,21 @@ pub fn loop_gains(bn: f64) -> (f64, f64) {
 /// Length of the clock loop's acquisition, in design integral time constants
 /// `kp/ki = ζ/(B_n·T/(ζ + 1/(4ζ)))` (Slow 750, Medium 188, Fast 75, Hard 38 symbols): Slow
 /// 12 000, Medium 3 000, Fast 1 200, Hard 600 symbols after the clock's last restart (P-13).
-/// Until then the loop keeps its design integral gain (`SymbolSync::clock_ki`) and the
-/// tracked `BR` is its integrator; afterwards the tracked `BR` is a running mean of the
-/// strobe period (`SymbolSync::average_period`). Slow's pull-in from an entered Br 0.1 % off
+/// Until then the tracked `BR` is the loop's integrator; afterwards it is a running mean of
+/// the strobe period (`SymbolSync::average_period`). Slow's pull-in from an entered Br 0.1 % off
 /// takes about that long (≈ 12 000 symbols to within 0.5 Bd at 2400 Bd).
 pub const CLOCK_ACQ_TAUS: f64 = 16.0;
 
 /// Growth per symbol after the clock loop's acquisition ([`CLOCK_ACQ_TAUS`], P-13) of the
 /// tracked `BR`'s averaging time constant (`SymbolSync::average_period`; at least the
-/// loop's design integral time constant, at most [`PllSpeed::clock_track_tau`]) and of the
-/// loop's integral time constant (`SymbolSync::clock_ki`, at most
-/// [`PllSpeed::clock_ki_tau_max`]): `τ = 0.5·n`. The value the mean starts from is
-/// forgotten as `1/n²`; a timing excursion of the channel by `D` symbols weighs ≈ `2·D/n`.
-pub const CLOCK_TAU_GROWTH: f64 = 0.5;
-
-/// Running means of the timing error (Gardner output, normalized) that reopen Slow's
-/// narrowed clock integral gain (P-13, `SymbolSync::watch_clock_bias`): `(length in design
-/// integral time constants, least mean)`. Slow: 188 symbols and 0.07 (a period offset of
-/// `0.07·kp` ≈ 9e-5 held by the proportional path), 6 000 symbols and 0.02 (2.7e-5). On
-/// generated 8-PSK through a fading two-path channel (delay 2.4 symbols, 0.5 Hz Doppler) a
-/// 3 000-symbol long mean followed the channel's delay motion and moved the shown BR more
-/// (0.11 Bd from the truth from 20 s on, 0.07 with 6 000).
-pub const CLOCK_BIAS_WINDOWS: [(f64, f64); 2] = [(0.25, 0.07), (8.0, 0.02)];
-
-/// A running mean of [`CLOCK_BIAS_WINDOWS`] must also exceed this many times its noise to
-/// reopen Slow's narrowed clock integral gain (P-13, `SymbolSync::watch_clock_bias`; at 3
-/// the short mean fired 13 times on a STANAG 4285 record and the shown BR moved more).
-pub const CLOCK_BIAS_SIGMAS: f64 = 5.0;
-
-/// Design integral time constants after a reopening (`SymbolSync::watch_clock_bias`) before
-/// the clock integral gain narrows again (P-13).
-pub const CLOCK_REOPEN_TAUS: f64 = 4.0;
+/// loop's design integral time constant, at most [`PllSpeed::clock_track_tau`]):
+/// `τ = n`, i.e. until the cap the plain mean of the strobe period since the acquisition
+/// (the value it starts from and a timing excursion of the channel by `D` symbols weigh
+/// `1/n` and `D/n`). A rate step `n₀` symbols after the acquisition shows half at `2·n₀`
+/// (90 % at `10·n₀`) while the window grows, then within `ln 10 ·` cap. On a STANAG 4285
+/// record (MER 7…9 dB) from 10 s on Slow's shown BR stayed within ±0.15 Hz of its mean
+/// (±0.26 Hz with `τ = 0.5·n`, ±0.19 Hz with `0.75·n`).
+pub const CLOCK_TAU_GROWTH: f64 = 1.0;
 
 /// Gardner detector gain (normalized output per symbol of timing error) used to scale the
 /// clock loop (measured on RRC α = 0.35 QPSK; the loop is robust to ±2× errors).
@@ -1777,15 +1738,6 @@ pub struct SymbolSync {
     /// Running mean of the strobe period correction after the clock's acquisition (P-13,
     /// [`Self::average_period`]); `None` during it.
     period_avg: Option<f64>,
-    /// Start of the narrowing of Slow's clock integral gain (P-13, [`Self::clock_ki`]):
-    /// [`Self::clock_from`] or a later reopening by [`Self::watch_clock_bias`].
-    ki_from: usize,
-    /// Running means of the timing error after Slow's clock acquisition without the
-    /// equalizer ([`CLOCK_BIAS_WINDOWS`], [`Self::watch_clock_bias`]).
-    clock_bias: [f64; 2],
-    /// Mean square timing error over 4 design integral time constants (the noise of
-    /// [`Self::clock_bias`]).
-    clock_e2: f64,
     err_s: Ema,
     err_w: Ema,
     /// Carrier-dominated signals (low-index PSK, DCF77 ±15°): mean of the strobes (re, im)
@@ -1924,9 +1876,6 @@ impl SymbolSync {
             acq_from: 0,
             clock_from: 0,
             period_avg: None,
-            ki_from: 0,
-            clock_bias: [0.0; 2],
-            clock_e2: 0.0,
             power: Ema::new(POWER_WATCH_SYMBOLS as f64),
             power_n: 0,
             err_s: Ema::new(256.0),
@@ -2304,8 +2253,7 @@ impl SymbolSync {
     ///
     /// P-13: the clock loop starts its acquisition over on such a burst too (also with the
     /// AFC off or the carrier PLL off): the tracked `BR`'s running mean would take tens of
-    /// seconds to forget the noise ahead of it, and Slow's narrowed integral gain to pull in
-    /// a rate it wandered from there.
+    /// seconds to forget the noise ahead of it.
     fn watch_rise(&mut self, p: f32) {
         let br = self.p.br;
         let binds = |s: PllSpeed| s.carrier_bn_at(br) < s.acquisition_bn_at(br);
@@ -3491,10 +3439,7 @@ impl SymbolSync {
             } else {
                 0.0
             };
-            if !silent {
-                self.watch_clock_bias(e_t);
-            }
-            self.integ += self.clock_ki() * e_t;
+            self.integ += self.kt.1 * e_t;
             self.integ = self.integ.clamp(-0.05, 0.05);
             v = (self.kt.0 * e_t + self.integ).clamp(-0.25, 0.25);
             self.average_period(v);
@@ -3511,70 +3456,6 @@ impl SymbolSync {
         (n - CLOCK_ACQ_TAUS * tau0, tau0)
     }
 
-    /// Integral gain of the clock loop at the current symbol (P-13): the design gain (of the
-    /// speed or of the P-44 gear shift) during the acquisition, then at most `kp/τ` with `τ`
-    /// growing as [`CLOCK_TAU_GROWTH`] × the symbols since, up to
-    /// [`PllSpeed::clock_ki_tau_max`] — without the equalizer only.
-    fn clock_ki(&self) -> f64 {
-        let (kp, ki) = self.kt;
-        let tau = self.clock_ki_tau();
-        if tau * ki <= kp { ki } else { kp / tau }
-    }
-
-    /// Integral time constant the clock loop narrows to at the current symbol (P-13; 0 or
-    /// under the design one: the design gain): [`CLOCK_TAU_GROWTH`] × the symbols since
-    /// the acquisition (from [`Self::ki_from`]), at most [`PllSpeed::clock_ki_tau_max`].
-    fn clock_ki_tau(&self) -> f64 {
-        // With the equalizer the design gain throughout (its MER on STANAG 4285 dropped by
-        // up to 0.45 dB with the narrowed integrator).
-        if self.eq.is_some() {
-            return 0.0;
-        }
-        let (kp0, ki0) = clock_gains(self.p.pll);
-        let n = self.count.saturating_sub(self.ki_from) as f64 - CLOCK_ACQ_TAUS * kp0 / ki0;
-        (CLOCK_TAU_GROWTH * n).min(self.p.pll.clock_ki_tau_max())
-    }
-
-    /// Sustained-bias detector of Slow's narrowed clock loop (P-13). A symbol-rate change
-    /// after the acquisition (a step, a drift) leaves the narrowed integrator behind, and
-    /// the proportional path holds the period offset `δ` with a timing error of `δ/kp`
-    /// (Slow: 0.375 for a 0.05 % step, a fifth of a symbol: the strobes slipped and the MER
-    /// fell 19.5 → 9.7 dB at Es/N0 20 dB; a drift of 1e-5/s: 20 → 10 dB).
-    ///
-    /// Two running means of the timing error ([`CLOCK_BIAS_WINDOWS`]: a short one for steps,
-    /// a long one for small steps and drifts) are compared with their floors and with
-    /// [`CLOCK_BIAS_SIGMAS`] times their noise. When one exceeds them, the proportional
-    /// path's mean correction `kp·mean` moves into the integrator, and the integral gain
-    /// goes back to the design one and narrows again [`CLOCK_REOPEN_TAUS`] design time
-    /// constants later (from the start of the narrowing, as after the acquisition). The
-    /// detector runs from the end of the acquisition on (also while the gain is the design
-    /// one again: a large step is handed over in several moves), without the equalizer and
-    /// at Slow only ([`PllSpeed::clock_ki_tau_max`]); the tracked `BR`'s running mean is
-    /// kept. On a STANAG 4285 record (MER 7…9 dB, HF multipath) the long mean fired twice
-    /// per 100 s window, the short one never (MER 9.01 / 7.95 dB, 0.14.0 6.84 / 7.82).
-    fn watch_clock_bias(&mut self, e_t: f64) {
-        let (kp0, ki0) = clock_gains(self.p.pll);
-        let tau0 = kp0 / ki0;
-        self.clock_e2 += (e_t * e_t - self.clock_e2) / (4.0 * tau0);
-        if self.eq.is_some() || self.p.pll.clock_ki_tau_max() <= 0.0 || self.clock_age().0 < 0.0 {
-            self.clock_bias = [0.0; 2];
-            return;
-        }
-        for (i, (w, floor)) in CLOCK_BIAS_WINDOWS.into_iter().enumerate() {
-            let len = w * tau0;
-            // The mean's noise is σ/√(2·len) (σ² the mean square error, the bias included).
-            let thr = floor.max(CLOCK_BIAS_SIGMAS * (self.clock_e2 / (2.0 * len)).sqrt());
-            self.clock_bias[i] += (e_t - self.clock_bias[i]) / len;
-            if self.clock_bias[i].abs() > thr {
-                self.integ += kp0 * self.clock_bias[i];
-                self.clock_bias = [0.0; 2];
-                let back = (CLOCK_ACQ_TAUS - CLOCK_REOPEN_TAUS) * tau0;
-                self.ki_from = self.count.saturating_sub(back as usize);
-                break;
-            }
-        }
-    }
-
     /// Update the tracked `BR` (P-11, P-13) with the applied period correction `v`
     /// (proportional + integral): after the clock's acquisition a running mean of `v`, i.e.
     /// of the strobe period itself, starting from the integrator.
@@ -3583,14 +3464,15 @@ impl SymbolSync {
     ///
     /// On HF multipath the channel's delay moves the best timing by symbols within a
     /// second. The loop must follow it (a loop narrowed as a whole lost 1.4 dB of MER on
-    /// STANAG 4285, and narrowing only its integral gain at Medium made the carrier walks of
-    /// unlocked weak stretches wider), but its integrator takes the motion for a symbol-rate
+    /// STANAG 4285; narrowing only Slow's integral gain without the equalizer raised its MER
+    /// there but slipped for good on rate changes and some fading channels, so the loop
+    /// gains are those of 0.14.0), but its integrator takes the motion for a symbol-rate
     /// change: shown as the BR it wandered ±1…2.5 Hz at Medium on that record (±0.7…1 /
     /// ±2…5 / ±4…28 Hz at Slow / Fast / Hard, SA ±0.1 Hz). The mean strobe period over
-    /// tens of seconds holds still: from 10 s on ±0.12…0.21 Hz at Medium (Slow ±0.05…0.12 Hz
-    /// without the equalizer, ±0.13…0.27 Hz with it, where its loop keeps the design gain;
-    /// ±0.14…0.19 / ±0.28…0.31 Hz at Fast / Hard with the equalizer; without it their loops
-    /// slip on a MER of 3…7 dB and the mean moves by up to ±1 / ±16 Hz).
+    /// tens of seconds holds still: from 10 s on ±0.08…0.15 Hz at Slow, ±0.10…0.12 Hz at
+    /// Medium with and without the equalizer, ±0.17…0.19 / ±0.31 Hz at Fast / Hard with the
+    /// equalizer (without it their loops slip on a MER of 3…7 dB and the mean moves by up to
+    /// ±0.6 / ±10 Hz).
     fn average_period(&mut self, v: f64) {
         let (n, tau0) = self.clock_age();
         if n < 0.0 {
@@ -3611,8 +3493,6 @@ impl SymbolSync {
     /// noise).
     fn restart_clock(&mut self) {
         self.clock_from = self.count;
-        self.ki_from = self.count;
-        self.clock_bias = [0.0; 2];
         self.period_avg = None;
     }
 

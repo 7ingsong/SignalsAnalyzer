@@ -6,7 +6,8 @@
 //!   mid record ([`RateLaw`]); the sent indices and the symbol times are kept.
 //! - [`model_track`]: the tracked BR the requirement describes, computed from the true rate:
 //!   the loop's integrator during the acquisition (16 design integral time constants), then
-//!   a running mean of the strobe period with a time constant `clamp(0.5·n, τ₀, cap)`. The
+//!   a running mean of the strobe period with a time constant
+//!   `clamp(CLOCK_TAU_GROWTH·n, τ₀, cap)` (`τ = n`: the plain mean until the cap). The
 //!   loop's applied period correction is taken as the true one (its proportional path
 //!   follows a rate change within `1/kp` symbols), so the model is the averaging alone.
 //! - Step response (`frac_crossing`) and deviation measures on [`DemodResult::track`].
@@ -296,11 +297,16 @@ pub fn p2p_in(r: &DemodResult, from: usize, to: usize) -> f64 {
     if v.is_empty() { 0.0 } else { hi - lo }
 }
 
-/// Measured 90 % point of the step must come within this factor of the model's (plus the
-/// loop's own settling, a few design integral time constants, and the track grid).
+/// Measured [`STEP_FRAC`] point of the step must come within this factor of the model's
+/// (plus the loop's own settling, a few design integral time constants, and the track grid).
 pub const LAG_FACTOR: f64 = 1.15;
 
-/// Checks one demodulation of a record whose rate steps by `rel` at `step_t` s: the 90 % point of the shown BR against the
+/// Share of a rate step whose crossing [`check_step`] times: half (with the plain mean of
+/// P-13 at `2·n₀` for a step `n₀` symbols after the acquisition; 90 % would take `10·n₀`,
+/// longer than the records).
+pub const STEP_FRAC: f64 = 0.5;
+
+/// Checks one demodulation of a record whose rate steps by `rel` at `step_t` s: the [`STEP_FRAC`] point of the shown BR against the
 /// model ([`LAG_FACTOR`]), the final value, and the bits through the step (no strobe
 /// lost or doubled, no clock slip, at most `max_cycle_slips` carrier slips, BER at most
 /// `ber_max`). Returns failure texts.
@@ -319,15 +325,15 @@ pub fn check_step(
     let b1 = b0 * (1.0 + rel);
     let n = r.symbols.len();
     let model = model_track(pll, r.params.br, |k| rec.rate_at(k), n);
-    let m90 = frac_crossing(model.iter().copied().enumerate(), ks, b0, b1, 0.9);
+    let m90 = frac_crossing(model.iter().copied().enumerate(), ks, b0, b1, STEP_FRAC);
     let got = track_pts(r);
-    let g90 = frac_crossing(got.iter().copied(), ks, b0, b1, 0.9);
+    let g90 = frac_crossing(got.iter().copied(), ks, b0, b1, STEP_FRAC);
     let fin = r.tracked_final().br;
     // Bits from symbol 2000 to the end (through the step), per block of 1000: a clock slip
     // at the step shows as a change of the alignment.
     let ber = measure_ber(r, &rec.idx, 2000, 1000);
     println!(
-        "{tag:28} 90 % after {:>7?} symbols (model {:>7?}), final {fin:.4} (want {b1:.4}), MER \
+        "{tag:28} 50 % after {:>7?} symbols (model {:>7?}), final {fin:.4} (want {b1:.4}), MER \
          {:.2}, BER {:.2e}, slips {} / clock {}, symbols {n} of {}",
         g90.map(|g| g - ks),
         m90.map(|m| m - ks),
@@ -343,7 +349,7 @@ pub fn check_step(
             let limit = ks as f64 + LAG_FACTOR * (m - ks) as f64 + slack;
             if g as f64 > limit {
                 fails.push(format!(
-                    "{tag}: 90 % after {} symbols, limit {:.0}",
+                    "{tag}: 50 % after {} symbols, limit {:.0}",
                     g - ks,
                     limit - ks as f64
                 ));
@@ -351,14 +357,14 @@ pub fn check_step(
             // Not shown much earlier than the window allows either (the doc's lag is real).
             if ((g - ks) as f64) < 0.5 * (m - ks) as f64 {
                 fails.push(format!(
-                    "{tag}: 90 % after only {} symbols (model {})",
+                    "{tag}: 50 % after only {} symbols (model {})",
                     g - ks,
                     m - ks
                 ));
             }
         }
-        (None, Some(_)) => fails.push(format!("{tag}: the shown BR never reached 90 %")),
-        (_, None) => fails.push(format!("{tag}: record too short for the model's 90 %")),
+        (None, Some(_)) => fails.push(format!("{tag}: the shown BR never reached 50 %")),
+        (_, None) => fails.push(format!("{tag}: record too short for the model's 50 %")),
     }
     let mlast = *model.last().unwrap();
     if (fin - mlast).abs() > 0.15 * (b1 - b0).abs() + 0.01 {

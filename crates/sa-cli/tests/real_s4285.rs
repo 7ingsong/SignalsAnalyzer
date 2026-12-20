@@ -349,17 +349,15 @@ fn restarts_hold_the_carrier() {
 
 /// P-13 / P-11: the tracked BR holds still. Windows 100:200 and 300:400 (MER 7…9 dB without
 /// the equalizer) from the entered 2400 Bd, with and without the equalizer: from 10 s on the
-/// tracked Br stays within ±0.15 Hz (Slow without the equalizer), ±0.35 Hz (Slow with it,
-/// whose loop keeps the design integral gain), ±0.25 Hz (Medium) of its mean, Fast within
-/// ±0.3 Hz and Hard within ±0.5 Hz with the equalizer (measured ±0.05…0.12, ±0.13…0.27,
-/// ±0.12…0.21, ±0.18…0.19, ±0.31 Hz). Without the equalizer the loops of Fast and Hard
-/// slip at times (MER 7 dB, ISI): printed, Fast held to ±1 Hz (measured 0.6), Hard not
-/// checked (up to ±10 Hz). Shown as the clock loop's integrator with the design gain the BR
-/// wandered ±0.7…1 / ±1.2…2.5 / ±1.9…5 / ±4…20 Hz (SA stays within about ±0.1 Hz).
+/// tracked Br stays within ±0.2 Hz (Slow), ±0.15 Hz (Medium) of its mean, Fast within
+/// ±0.25 Hz and Hard within ±0.4 Hz with the equalizer (measured ±0.08…0.15, ±0.10…0.12,
+/// ±0.17…0.19, ±0.31 Hz). Without the equalizer the loops of Fast and Hard slip at times
+/// (MER 7 dB, ISI): printed, Fast held to ±1 Hz (measured 0.6), Hard not checked (up to
+/// ±10 Hz). Shown as the clock loop's integrator the BR wandered ±0.7…1 / ±1.2…2.5 /
+/// ±1.9…5 / ±4…20 Hz (SA stays within about ±0.1 Hz).
 ///
-/// Slow's MER: without the equalizer its narrowed integral gain raised it (100:200 6.84 →
-/// 9.01 dB, 300:400 7.82 → 7.95 dB; held to the old value − 0.5 dB); with the equalizer the
-/// loop is the old one (11.49, 13.18 dB, held to them).
+/// Slow's MER: the loops are 0.14.0's (100:200 6.84 / 11.49 dB without / with the
+/// equalizer, 300:400 7.82 / 13.18 dB; held to them).
 #[test]
 #[ignore = "needs SA_TEST_S4285 (a local recording)"]
 fn tracked_br_holds_still() {
@@ -389,12 +387,11 @@ fn tracked_br_holds_still() {
                 let mean = pts.iter().sum::<f64>() / pts.len() as f64;
                 let dev = pts.iter().map(|b| (b - mean).abs()).fold(0.0, f64::max);
                 let lim = match pll {
-                    PllSpeed::Slow if eq => 0.35,
-                    PllSpeed::Slow => 0.15,
-                    PllSpeed::Medium => 0.25,
-                    PllSpeed::Fast if eq => 0.3,
+                    PllSpeed::Slow => 0.2,
+                    PllSpeed::Medium => 0.15,
+                    PllSpeed::Fast if eq => 0.25,
                     PllSpeed::Fast => 1.0,
-                    PllSpeed::Hard if eq => 0.5,
+                    PllSpeed::Hard if eq => 0.4,
                     PllSpeed::Hard => f64::INFINITY,
                 };
                 println!(
@@ -416,11 +413,7 @@ fn tracked_br_holds_still() {
                     _ => 13.18,
                 };
                 let mer = r.stats.mer_db;
-                let mer_ok = if eq {
-                    (mer - old_mer).abs() < 0.01
-                } else {
-                    mer >= old_mer - 0.5
-                };
+                let mer_ok = (mer - old_mer).abs() < 0.01;
                 if pll == PllSpeed::Slow && !mer_ok {
                     fails.push(format!(
                         "{a}:{b} Slow eq {eq}: MER {mer:.2} (was {old_mer})"

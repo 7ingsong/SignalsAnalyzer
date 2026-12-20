@@ -46,18 +46,16 @@ fn br_settle(r: &DemodResult, from: usize, tol: f64, truth: f64) -> Option<usize
 
 /// P-13 limits of the tracked Br's distance from the truth at 2400 Bd on the fading channel:
 /// `(from 10 s on, from 20 s on)`. Measured worst of the three seeds (10 s / 20 s), with
-/// the equalizer: Slow 0.47 / 0.36 (its loop keeps the design integral gain with the
-/// equalizer: the running mean averages strobes that really wander), Medium 0.20 / 0.20,
-/// Fast 0.35 / 0.35, Hard 3.3 / 3.3 Bd on seed 1 (its loop, an integral time constant of
-/// 38 symbols, slips on this channel; the other seeds 0.94 and 0.29); Slow without the
-/// equalizer (its narrowed integral gain) 0.19 / 0.03. The loop's integrator with the
-/// design gain throughout (the tracked Br before P-13): Slow 1.4, Medium 4.0, Fast 6.3,
-/// Hard 42 Bd. Slow's acquisition lasts 12 000 symbols (5 s), so its first seconds after
+/// the equalizer: Slow 0.33 / 0.29 (the running mean averages strobes that really wander),
+/// Medium 0.17 / 0.17, Fast 0.35 / 0.35, Hard 3.3 / 3.3 Bd on seed 1 (its loop, an integral
+/// time constant of 38 symbols, slips on this channel; the other seeds 0.94 and 0.29); Slow
+/// without the equalizer 0.31 / 0.20 (on seeds 101…108 at Es/N0 12 / 16 / 20 dB up to
+/// 0.40 / 0.38, `slow_p13_fading_seeds.rs`). The loop's integrator (the tracked Br before
+/// P-13): Slow 1.4, Medium 4.0, Fast 6.3, Hard 42 Bd. Slow's acquisition lasts 12 000 symbols (5 s), so its first seconds after
 /// it still carry its wander.
-fn wander_limit(pll: PllSpeed, eq: bool, seed: u64) -> (f64, f64) {
+fn wander_limit(pll: PllSpeed, seed: u64) -> (f64, f64) {
     match pll {
-        PllSpeed::Slow if eq => (0.6, 0.45),
-        PllSpeed::Slow => (0.3, 0.1),
+        PllSpeed::Slow => (0.5, 0.4),
         PllSpeed::Medium => (0.3, 0.3),
         PllSpeed::Fast => (0.5, 0.5),
         PllSpeed::Hard if seed == 1 => (4.0, 4.0),
@@ -66,7 +64,7 @@ fn wander_limit(pll: PllSpeed, eq: bool, seed: u64) -> (f64, f64) {
 }
 
 /// 8-PSK through the fading two-path channel at a MER of 5…7 dB (equalizer on; Slow also
-/// without it, 4…4.5 dB): the tracked Br holds still at every speed after the acquisition.
+/// without it, 3.3…4.3 dB): the tracked Br holds still at every speed after the acquisition.
 #[test]
 fn fading_8psk_br_holds_still() {
     let mut fails = Vec::new();
@@ -92,11 +90,11 @@ fn fading_8psk_br_holds_still() {
             let tag = format!("{esn0} dB seed {seed} {} eq {eq}", pll.name());
             println!("{tag:22} MER {:5.2}  {d10:6.3} {d20:6.3}", r.stats.mer_db);
             // Without the equalizer the two-path ISI costs about 1…2 dB.
-            let mer_min = if eq { 4.5 } else { 3.5 };
+            let mer_min = if eq { 4.5 } else { 3.0 };
             if !(mer_min..=9.0).contains(&r.stats.mer_db) {
                 fails.push(format!("{tag}: MER {:.2}", r.stats.mer_db));
             }
-            let (l10, l20) = wander_limit(pll, eq, seed);
+            let (l10, l20) = wander_limit(pll, seed);
             if d10 > l10 || d20 > l20 {
                 fails.push(format!("{tag}: Br dev {d10:.3} / {d20:.3}"));
             }
