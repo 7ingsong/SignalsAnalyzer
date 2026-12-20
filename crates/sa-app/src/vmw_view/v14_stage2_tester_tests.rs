@@ -505,14 +505,15 @@ fn limits_and_bad_values() {
         0.3,
         "start more than a row before the record refused"
     );
-    st.x_view = Some((7.5, 3.0));
+    // A view past the line (or wider than it, as saved before GitHub #39) opens clamped.
+    st.x_view = Some((7.5, 0.5));
     st.y_zoom = Some(1e9);
     st.row_markers = Some((2.0, 1.0));
     st.start_s = -0.5 * ts;
     q.restore_session(&st);
     let (a, w) = q.x_view();
     assert!(
-        (a + w - X_MAX_LINES).abs() < 1e-12 && (w - 3.0).abs() < 1e-12,
+        (a + w - X_MAX_LINES).abs() < 1e-12 && (w - 0.5).abs() < 1e-12,
         "{a} {w}"
     );
     assert_eq!(q.yzoom, Y_MAX_PX);

@@ -822,37 +822,6 @@ fn v15t_edges_of_a_zoomed_x_view() {
     assert_tri(&tri, &[rect.left(), rect.right()], "zoomed");
 }
 
-/// The X view zoomed out to two lines (0, 2): the right edge is a line's end, so the ▼
-/// dragged there lands one line after the other's line start (dT = TS), drawn in the middle
-/// and on the right edge; the earlier ▼ at the left edge and in the middle.
-#[test]
-fn v15t_edges_of_a_two_line_view() {
-    let start = 0.5;
-    let s = start * SR_B;
-    let e = ((start + 0.3 * TS_B) * SR_B).round();
-    let mut r = Rig::baudot(start, marks_at(s, e, None));
-    r.p.set_x_view(0.0, 2.0);
-    r.settle();
-    let rect = r.rect();
-    let band = r.band();
-    // The copy of the later ▼ in the second line (u = 1.3).
-    let xb = r.xu(1.0 + r.col(e));
-    r.drag(pos2(xb, band), pos2(rect.right() - 2.0, band));
-    let (a, b) = r.span();
-    assert_eq!(a, s);
-    assert!(
-        ((b - a) / SR_B - TS_B).abs() < 1e-9,
-        "dT {}",
-        (b - a) / SR_B
-    );
-    let mid = rect.left() + rect.width() / 2.0;
-    assert_tri(
-        &r.triangles(),
-        &[rect.left(), mid, mid, rect.right()],
-        "two lines",
-    );
-}
-
 /// Row markers (V-12) and the cursor read-out (V-13) are untouched by a ▼ snapped to the edges;
 /// the read-out's offset at the right edge is one TS (the line's end).
 #[test]

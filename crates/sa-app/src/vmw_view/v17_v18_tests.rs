@@ -495,41 +495,17 @@ fn v18_dt_equal_ts_is_not_grabbed() {
     assert!(b2 - a2 < 0.5 * TS * SR, "a new short pair: {a2}..{b2}");
 }
 
-/// V-18 with V-11: in a view of two lines (several copies of each ▼) a drag between a pair of
-/// copies moves both by the drag's share of the view; dragged right, the pair stops when the
-/// rightmost copy of the later ▼ reaches the right edge (a line boundary there), dT kept.
-/// Zoomed in, the earlier ▼ stops on the left edge's column.
+/// V-18 with V-11: zoomed in (the view is one line at most, GitHub #39), the earlier ▼
+/// stops on the left edge's column; a later ▼ off the view leaves no grab between.
 #[test]
 fn v18_zoomed_views() {
     let start = 0.5;
-    let mut r = Rig::in_row0(start, 0.3, 0.6, false);
-    r.p.set_x_view(0.0, 2.0);
-    r.settle();
-    let (a, b) = r.span();
-    let band = r.band();
-    let w = f64::from(r.rect().width());
-    // Copies: earlier at 0.15 W and 0.65 W, later at 0.3 W and 0.8 W.
-    let x = |c: f64, r: &Rig| r.rect().left() + (c * w) as f32;
-    assert_eq!(r.hover(pos2(x(0.72, &r), band)), CursorIcon::Grab);
-    assert_eq!(r.hover(pos2(x(0.22, &r), band)), CursorIcon::Grab);
-    let p0 = pos2(x(0.72, &r), band);
-    r.drag(p0, p0 + vec2((0.1 * w) as f32, 0.0));
-    let (a2, b2) = r.span();
-    assert_eq!(b2 - a2, b - a, "dT kept");
-    let want = 0.2 * TS * SR;
-    assert!((a2 - a - want).abs() <= 1.0, "moved {} vs {want}", a2 - a);
-    // Far right: the copy at 0.9 W stops on the right edge (column 0 of a line).
-    let p0 = pos2(x(0.85, &r), band);
-    r.drag(p0, p0 + vec2((0.5 * w) as f32, 0.0));
-    let (a3, b3) = r.span();
-    assert!(((b3 - a3) - (b - a)).abs() / SR < 1e-9, "dT kept");
-    let cb = marker_column(b3 / SR, start, TS);
-    assert!(cb.min(1.0 - cb) < 1e-9, "later ▼ on a line boundary: {cb}");
     // Zoomed in: columns 0.25…0.75 shown.
     let mut r = Rig::in_row0(start, 0.3, 0.6, false);
     r.p.set_x_view(0.25, 0.5);
     r.settle();
     let (a, b) = r.span();
+    let band = r.band();
     let w = f64::from(r.rect().width());
     let p0 = pos2(r.rect().left() + (0.4 * w) as f32, band);
     assert_eq!(r.hover(p0), CursorIcon::Grab);

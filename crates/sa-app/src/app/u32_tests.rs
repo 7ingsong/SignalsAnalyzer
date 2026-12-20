@@ -210,3 +210,26 @@ fn settings_take_the_filter_row_after_the_pointer_is_released() {
     frame_with(&mut a, Vec::new());
     assert_eq!(a.settings.wf_filter, Some(m), "written after the release");
 }
+
+/// W-10 (GitHub #42): the `Sum` state set in a WF window is written to the settings, and the
+/// settings read at start give it to the new WaveForm windows.
+#[test]
+fn wf_sum_goes_to_the_settings_and_back() {
+    let mut a = app();
+    frames(&mut a, 1);
+    assert!(!a.settings.wf_sum);
+    crate::wave_view::remember_wf_sum(&a.ctx, true);
+    frames(&mut a, 1);
+    assert!(a.settings.wf_sum, "kept in the settings");
+    // A restart with Sum on: the next phase-detector WaveForm opens with it.
+    let mut b = app();
+    b.settings.wf_sum = true;
+    b.apply_remembered_filters();
+    assert!(crate::wave_view::remembered_wf_sum(&b.ctx));
+    let doc = open(&mut b, &fsk_wav("w10.wav"));
+    let pd = phase_detector(&mut b, doc);
+    b.show_wave(pd, false);
+    frames(&mut b, 3);
+    assert!(b.views[&pd].wave.as_ref().unwrap().sum);
+    assert!(b.errors.is_empty(), "{:?}", b.errors);
+}

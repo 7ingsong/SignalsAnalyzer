@@ -150,6 +150,20 @@ pub fn remember_wf_filter(ctx: &egui::Context, m: Option<WfFilterMemory>) {
     ctx.data_mut(|d| d.insert_temp(wf_filter_id(), m));
 }
 
+fn wf_sum_id() -> egui::Id {
+    egui::Id::unique("sa_wf_sum_memory")
+}
+
+/// The remembered state of the `Sum` checkbox (W-10, GitHub #42; off until set).
+pub fn remembered_wf_sum(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp(wf_sum_id())).unwrap_or(false)
+}
+
+/// Remember the state of the `Sum` checkbox (the app sets it from `settings.json` at start).
+pub fn remember_wf_sum(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(wf_sum_id(), on));
+}
+
 /// What the window shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaveMode {
@@ -403,6 +417,9 @@ pub struct WaveView {
     /// The remembered filter row ([`WfFilterMemory`]) was applied (first frame) or a session
     /// gave the values.
     filter_seen: bool,
+    /// The remembered `Sum` state (W-10) was taken (first frame) or a session / the
+    /// screenshot mode gave one.
+    sum_seen: bool,
     /// VMW mode (spec §4.6) and its state.
     vmw_mode: bool,
     vmw: Option<VmwPanel>,
@@ -585,6 +602,7 @@ impl WaveView {
             br: DEFAULT_BR,
             params_seen: false,
             filter_seen: false,
+            sum_seen: false,
             vmw_mode: false,
             vmw: None,
             back: false,
@@ -691,6 +709,8 @@ impl WaveView {
             .collect();
         self.refined_key = None;
         self.sum = st.sum && self.mode == WaveMode::Signal;
+        // A session's own `Sum` wins over the remembered one (W-10) and does not change it.
+        self.sum_seen = true;
         self.hist.set_markers(st.hist_markers);
         self.hist.set_fixed_value(st.hist_fixed);
         self.info = st.info;
@@ -760,6 +780,17 @@ impl WaveView {
         }
         if let Some(m) = remembered_wf_filter(ctx) {
             self.apply_filter_memory(&m);
+        }
+    }
+
+    /// First frame: start with the remembered `Sum` state (W-10, GitHub #42), unless a
+    /// session or the screenshot mode gave one. Signal mode only (an ACF has no `Sum`).
+    fn take_remembered_sum(&mut self, ctx: &egui::Context) {
+        if std::mem::replace(&mut self.sum_seen, true) {
+            return;
+        }
+        if self.mode == WaveMode::Signal {
+            self.sum = remembered_wf_sum(ctx);
         }
     }
 
@@ -1374,6 +1405,7 @@ impl WaveView {
     /// Screenshot mode: show the histogram with markers and run Count freqs.
     pub fn startup_hist(&mut self, signal: &Signal, sel: &Selection, lo: f64, hi: f64) {
         self.sum = true;
+        self.sum_seen = true;
         self.hist.markers = [Some(lo), Some(hi)];
         let r = sel.time_clamped(self.len).unwrap_or((0, self.len));
         self.hist.start_count(signal, r, self.primary());
@@ -1542,6 +1574,7 @@ impl WaveView {
     ) -> Vec<ViewAction> {
         self.poll();
         self.take_remembered_filter(ui.ctx());
+        self.take_remembered_sum(ui.ctx());
         self.check_curve(signal);
         self.prune_refined(sel);
         self.restore_lock_after_undo(sel);
@@ -1839,8 +1872,13 @@ impl WaveView {
             }
             let r = ui.checkbox(&mut self.sum, "Sum").on_hover_text(
                 "Histogram of the visible part (W-8): yellow when the values are in Hz (phase \
-                 detector), green otherwise. Right-drag sets the H markers; popup → Count freqs",
+                 detector), green otherwise. Right-drag sets the H markers; popup → Count freqs. \
+                 New WaveForm windows open with the state last set here",
             );
+            if r.changed() {
+                // New WaveForm windows open with it (W-10, GitHub #42).
+                remember_wf_sum(ui.ctx(), self.sum);
+            }
             crate::tour::anchor(ui, "tool:Sum", r.rect);
             ui.checkbox(&mut self.info, "Info");
         });
@@ -5108,6 +5146,72 @@ mod tests {
         w5.set_doc_params(&p, &sh);
         settle(&mut h, &mut w5, &mut sel2, &s);
         assert_eq!((w5.lpf_fc, w5.rrc_br, w5.rrc_alpha), (1200.0, 1200.0, 0.5));
+    }
+
+    // ---- W-10 (GitHub #42): `Sum` stays checked until unchecked by hand ----
+
+    /// A click on `Sum` is remembered; a new WaveForm window opens with it (checked and
+    /// unchecked); a session restores its own state without changing the memory; an ACF
+    /// window never takes it; the screenshot mode's histogram stays on.
+    #[test]
+    fn w10_new_windows_take_the_last_sum_state() {
+        let s = Signal::new(vec![0.0f32; 16_000].into(), 8000.0, "t");
+        let mut h = crate::ui_kit::harness::Harness::new();
+        crate::tour::set_active(&h.ctx, true);
+        assert!(!remembered_wf_sum(&h.ctx), "off until set");
+        let mut w = WaveView::new(1, &s, WaveMode::Signal);
+        let mut sel = Selection::default();
+        settle(&mut h, &mut w, &mut sel, &s);
+        assert!(!w.sum);
+        let click =
+            |h: &mut crate::ui_kit::harness::Harness, w: &mut WaveView, sel: &mut Selection| {
+                let b = crate::tour::find_anchor(&h.ctx, "tool:Sum", None).expect("Sum");
+                let mut f = |ui: &mut egui::Ui| {
+                    let _ = w.ui(ui, sel, &s);
+                };
+                h.click(b.center(), PointerButton::Primary, &mut f);
+                h.frame(Vec::new(), &mut f);
+            };
+        click(&mut h, &mut w, &mut sel);
+        assert!(w.sum, "checked by the click");
+        assert!(remembered_wf_sum(&h.ctx), "remembered");
+        // The next WaveForm window (another phase-detector run / document) opens with it.
+        let mut w2 = WaveView::new(2, &s, WaveMode::Signal);
+        settle(&mut h, &mut w2, &mut sel, &s);
+        assert!(w2.sum, "a new window opens with Sum checked");
+        // Unchecked by hand in any window: new windows open without it; open ones keep theirs.
+        click(&mut h, &mut w2, &mut sel);
+        assert!(!w2.sum && !remembered_wf_sum(&h.ctx));
+        assert!(w.sum, "the other open window keeps its state");
+        let mut w3 = WaveView::new(3, &s, WaveMode::Signal);
+        settle(&mut h, &mut w3, &mut sel, &s);
+        assert!(!w3.sum);
+        // A session restores its own state and leaves the memory alone.
+        let st = w.session_state();
+        assert!(st.sum);
+        let mut w4 = WaveView::new(4, &s, WaveMode::Signal);
+        w4.restore_session(&st, &s, &sel);
+        settle(&mut h, &mut w4, &mut sel, &s);
+        assert!(w4.sum, "the session's Sum");
+        assert!(!remembered_wf_sum(&h.ctx), "memory unchanged by a session");
+        remember_wf_sum(&h.ctx, true);
+        let st = w3.session_state();
+        assert!(!st.sum);
+        let mut w5 = WaveView::new(5, &s, WaveMode::Signal);
+        w5.restore_session(&st, &s, &sel);
+        settle(&mut h, &mut w5, &mut sel, &s);
+        assert!(!w5.sum, "a session saved without Sum opens without it");
+        assert!(remembered_wf_sum(&h.ctx));
+        // An ACF (lag) window has no Sum.
+        let mut acf = WaveView::new(6, &s, WaveMode::Lag);
+        settle(&mut h, &mut acf, &mut sel, &s);
+        assert!(!acf.sum);
+        // Screenshot mode: its histogram stays on whatever the memory.
+        remember_wf_sum(&h.ctx, false);
+        let mut w7 = WaveView::new(7, &s, WaveMode::Signal);
+        w7.startup_hist(&s, &sel, -0.5, 0.5);
+        settle(&mut h, &mut w7, &mut sel, &s);
+        assert!(w7.sum);
     }
 }
 

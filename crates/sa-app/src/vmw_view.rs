@@ -40,10 +40,11 @@
 //!
 //! Stage 2 (#14, not in SA except the scales' look):
 //! * **Scales** (V-10, the U-21 code of [`crate::scales`], Options ▸ Show scales): X = the
-//!   offset within the line, 0…TS (`ms`), with `TS`, `2 TS` … labels where the view runs past
-//!   the line's end; Y = the absolute file time of each row.
+//!   offset within the line, 0…TS (`ms`), with the `TS` label at the line's end; Y = the
+//!   absolute file time of each row.
 //! * **Zoom / pan** (V-11, the rule of every plot): pinch or ⌘/Ctrl + wheel zooms X around the
-//!   pointer (a window of the line, or up to [`X_MAX_LINES`] lines), Alt + wheel zooms Y
+//!   pointer (a window of the line, out to the whole line [`X_MAX_LINES`] = TS, as in SA;
+//!   GitHub #39), Alt + wheel zooms Y
 //!   (pixels per row; below 1 px several rows merge into one pixel row — their mean, or
 //!   min / max with `Peak` — nothing is dropped). Vertical scroll pans the rows in whole rows
 //!   over the whole record (the phase of row 0 stays), horizontal scroll (Shift + wheel) pans
@@ -119,8 +120,8 @@ const LOCKED: Color32 = Color32::from_rgb(235, 50, 50);
 const BACKGROUND: Color32 = Color32::from_rgb(0, 0, 40);
 /// Bins of the raster histogram (V-6).
 const HIST_BINS: usize = 400;
-/// Widest X view (V-11), in lines (TS).
-pub const X_MAX_LINES: f64 = 8.0;
+/// Widest X view (V-11, GitHub #39), in lines: one line (TS), as in SA.
+pub const X_MAX_LINES: f64 = 1.0;
 /// Fewest samples the X view spans (V-11).
 const X_MIN_SAMPLES: f64 = 8.0;
 /// Largest Y zoom (V-11), pixels per row.
@@ -418,6 +419,13 @@ pub struct VmwPanel {
     job: Option<JobHandle<Raster>>,
     /// What the running raster job computes (a stale one is cancelled, V-11).
     job_key: Option<(RasterView, f32)>,
+    /// A cancelled raster job that has not ended yet: no new raster job starts before it
+    /// ends, the latest view waits (it is computed then). Each job's rows run on rayon's
+    /// global pool; a worker waiting in a `join` of one job steals and runs the others'
+    /// tasks on its own stack, so a burst of view changes that piled up jobs (one per frame)
+    /// nested them until a worker's stack overflowed. At most one runs now, plus this one
+    /// draining (it stops at its next row).
+    stale_job: Option<JobHandle<Raster>>,
     raster: Option<Raster>,
     tex: Option<TextureHandle>,
     tex_key: Option<(RasterView, u32, u32, Palette)>,
@@ -688,6 +696,7 @@ impl VmwPanel {
             strip_key: None,
             job: None,
             job_key: None,
+            stale_job: None,
             raster: None,
             tex: None,
             tex_key: None,
@@ -1097,6 +1106,7 @@ impl VmwPanel {
         self.poll();
         self.src_job.is_none()
             && self.job.is_none()
+            && self.stale_job.is_none()
             && self.align_job.is_none()
             && self.raster.is_some()
     }
@@ -1158,6 +1168,9 @@ impl VmwPanel {
                     self.auto_align();
                 }
             }
+        }
+        if self.stale_job.as_ref().is_some_and(|h| h.is_finished()) {
+            self.stale_job = None;
         }
         if let Some(h) = &mut self.job
             && let Some(o) = h.take_result()
@@ -1321,7 +1334,12 @@ impl VmwPanel {
             if r.clicked() {
                 self.more_open = !self.more_open;
             }
-            if self.job.is_some() || self.align_job.is_some() || self.src_job.is_some() {
+            if self.job.is_some()
+                || self.stale_job.is_some()
+                || self.align_job.is_some()
+                || self.src_job.is_some()
+            {
+                // The spinner also keeps frames coming until the jobs end.
                 ui.spinner();
             }
         });
@@ -2342,9 +2360,15 @@ impl VmwPanel {
         self.view_key = Some(key);
         let rh = self.row_h();
         // A job for an older view is cancelled: the view changed while it ran (V-11).
+        if self.stale_job.as_ref().is_some_and(|h| h.is_finished()) {
+            self.stale_job = None;
+        }
         if self.job.is_some() && self.job_key != Some((key, rh)) {
             if let Some(h) = self.job.take() {
                 h.cancel();
+                // Kept until it ends ([`Self::stale_job`]); a second stale one cannot exist
+                // (no job starts while one drains).
+                self.stale_job = Some(h);
             }
             self.job_key = None;
         }
@@ -2353,6 +2377,7 @@ impl VmwPanel {
             .as_ref()
             .is_none_or(|r| r.key != key || r.row_h != rh)
             && self.job.is_none()
+            && self.stale_job.is_none()
             && let Some(x) = self.x.clone()
         {
             let sr = self.sr;
@@ -3735,3 +3760,5 @@ mod s9t_tester_tests;
 mod u34o_tester_tests;
 #[cfg(test)]
 mod u34t_tester_tests;
+#[cfg(test)]
+mod v11_39_tester_tests;

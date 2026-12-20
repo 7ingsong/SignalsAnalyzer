@@ -467,47 +467,50 @@ fn v15_wrap_when_the_pair_is_longer_than_ts() {
     assert_eq!((cs, ce, edge), (0.0, 0.0, false));
     let (_, (ce, edge)) = pair_columns(0.5, 0.5 + 0.4 * TS, 0.5, TS);
     assert!((ce - 0.4).abs() < 1e-12 && !edge);
-    // Zoomed out to two lines: s at 0 → x = 0 and 1/2 of the width, e = s + TS → 1/2 and the
-    // right edge.
+    // Asked for two lines: one line at most (GitHub #39), s at the left edge, e = s + TS at
+    // the right edge.
     r.marks = marks_at(at(0.0), at(1.0), None);
     r.p.set_x_view(0.0, 2.0);
     r.frames_settle();
-    let w = [r.x(0.0), r.x(0.5), r.x(0.5), r.x(1.0)];
-    assert_tri(&r.triangles(), &w, "two lines");
+    let w = [r.x(0.0), r.x(1.0)];
+    assert_tri(&r.triangles(), &w, "one line");
 }
 
-/// V-15 (tester): a view one line wide but shifted, (0.5, 1.0) — its left and right edges
-/// are the same column 0.5. The later ▼ snapped to the right edge (column 0.5, 0.2 line after
-/// the earlier) is drawn on the right edge, not on the left one, and is grabbed there.
+/// V-15 with the one-line X limit (GitHub #39): a zoomed view (0.5, 0.5) ends on the line
+/// boundary. The later ▼ snapped to the right edge lands on the boundary (the next line's
+/// start, column 1 = 0 of the next row), is drawn on the right edge and grabbed there, not on
+/// the left edge.
 #[test]
-fn v15_right_edge_of_a_shifted_one_line_view() {
+fn v15_right_edge_of_a_zoomed_view_is_the_line_boundary() {
     let start = 0.5;
-    let s = ((start + 0.3 * TS) * SR).round();
-    let e = ((start + 0.4 * TS) * SR).round();
+    let s = ((start + 0.6 * TS) * SR).round();
+    let e = ((start + 0.8 * TS) * SR).round();
     let mut r = Rig::new(start, marks_at(s, e, None));
-    r.p.set_x_view(0.5, 1.0);
+    r.p.set_x_view(0.5, 0.5);
+    assert_eq!(r.p.x_view(), (0.5, 0.5));
     r.frames_settle();
     let rect = r.rect();
     let band = r.band();
-    // View offsets: s at u = 1.3, e at u = 1.4 (x = 0.8 and 0.9 of the width).
-    let xe = r.x(marker_column(e / SR, start, TS) + 0.5);
+    // View columns 0.5…1: s at x = 0.2, e at x = 0.6 of the width.
+    let xv = |r: &Rig, c: f64| r.x((c - 0.5) / 0.5);
+    let xe = xv(&r, marker_column(e / SR, start, TS));
     r.drag(pos2(xe, band), pos2(rect.right() - 2.0, band));
     let (a, b) = r.span();
     assert_eq!(a, s);
     assert!(
-        (b / SR - (start + 0.5 * TS)).abs() < 1e-12,
-        "right edge = column 0.5: {}",
+        (b / SR - (start + TS)).abs() < 1e-12,
+        "right edge = the line boundary: {}",
         b / SR
     );
-    let xs = r.x(marker_column(s / SR, start, TS) + 0.5);
-    assert_tri(&r.triangles(), &[xs, rect.right()], "shifted one-line view");
+    let xs = xv(&r, marker_column(s / SR, start, TS));
+    assert_tri(&r.triangles(), &[xs, rect.right()], "zoomed view");
     let hit =
         r.p.hit_marker(pos2(rect.right() - 1.0, band), rect, r.marks);
     assert_eq!(hit, Some((1, false)), "grabbed on the right edge");
-    // Not on the left edge.
     assert_eq!(
         r.p.hit_marker(pos2(rect.left() + 1.0, band), rect, r.marks),
-        None
+        None,
+        "not on the left edge"
     );
 }
 

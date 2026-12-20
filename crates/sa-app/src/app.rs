@@ -164,6 +164,8 @@ mod v16_tests;
 mod v16t_tests;
 #[cfg(test)]
 mod v17_v18_tester_tests;
+#[cfg(test)]
+mod w10_tester_tests;
 
 /// A window to open on the target document in screenshot mode (`--open`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4195,6 +4197,7 @@ impl SaApp {
     pub(crate) fn apply_remembered_filters(&self) {
         crate::wave_view::remember_wf_filter(&self.ctx, self.settings.wf_filter);
         crate::fsk_view::remember_fsk_filter(&self.ctx, self.settings.fsk_filter);
+        crate::wave_view::remember_wf_sum(&self.ctx, self.settings.wf_sum);
     }
 
     /// The last used filter rows changed in a window (U-32): remember them in the settings
@@ -4202,13 +4205,20 @@ impl SaApp {
     pub(crate) fn sync_remembered_filters(&mut self, ctx: &egui::Context) {
         let wf = crate::wave_view::remembered_wf_filter(ctx);
         let fsk = crate::fsk_view::remembered_fsk_filter(ctx);
-        if (wf, fsk) == (self.settings.wf_filter, self.settings.fsk_filter)
+        let sum = crate::wave_view::remembered_wf_sum(ctx);
+        if (wf, fsk, sum)
+            == (
+                self.settings.wf_filter,
+                self.settings.fsk_filter,
+                self.settings.wf_sum,
+            )
             || ctx.input(|i| i.pointer.any_down())
         {
             return;
         }
         self.settings.wf_filter = wf;
         self.settings.fsk_filter = fsk;
+        self.settings.wf_sum = sum;
         if self.persist_settings {
             self.settings.save();
         }

@@ -4,6 +4,13 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+### Added
+- **Open file: Drives ▾ menu and a This PC level** (U-37, GitHub issue #41). A `Drives ▾` menu next to ⬅ ⬆ lists the drives and volumes of the computer (Windows: the drive letters; macOS: `/` and `/Volumes/…`; Linux: `/`, `/media/$USER/…`, `/run/media/$USER/…`, `/mnt/…`) and the home folder; ⬆ at the root of a drive goes to `This PC`, which lists the same volumes (double-click or Enter opens one). Handy for external SSDs and pen drives. Volumes are read in the background, so an ejected drive or a dead network share never freezes the window.
+
+### Changed
+- **VMW: Ctrl + wheel / pinch zooms X out to one line (TS) at most, as in SA** (V-11, GitHub issue #39). The X view went out to 8 lines; it now stops at 0…TS. Pan, sessions and the screenshot `xview` stay within the line; a session saved with a wider view opens clamped.
+- **WaveForm: `Sum` stays checked until you uncheck it** (W-10, GitHub issue #42). New WaveForm windows (the next phase-detector output, another document, one opened from the FSK dem) open with Sum as last set by hand in any WF window, also after a restart (settings.json `wf_sum`); sessions restore their own state.
+
 ## [0.13.1] - 2026-12-18
 
 ### Fixed
