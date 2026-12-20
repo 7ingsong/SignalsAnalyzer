@@ -1172,6 +1172,13 @@ in More ▾) and is re-drawn as soon as **Mode**, **N** or **Blocks** change, wi
   from N·Carrier (a carrier more than Fs / (2N) off) wraps around, so start from a rough
   carrier.
 
+The trace sits on the **noise floor at the bottom** of the graph (the floor of the visible
+frequency range), and the **scroll bar at the right is the vertical gain**: drag it up to
+stretch the trace upwards (lines rise, a strong line may go off the top and is clipped),
+down to flatten it. At the middle position the strongest line of the view reaches about
+85 % of the height. This applies to the AM, X^N and corrector spectra and to the signal's
+spectrum (not to the Angles histogram).
+
 The **scroll bar under the graph moves the window through the record** (time, within the V
 markers), so you can look for a place with a clean line. Zoom and pan the frequency axis with
 the usual gestures (pinch or ⌘ + wheel, wheel or trackpad scroll; ✕ in the corner returns to

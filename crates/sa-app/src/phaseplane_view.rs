@@ -294,7 +294,8 @@ pub struct PhasePlaneWin {
     pub vectors: bool,
     /// Image scale of the constellation (its scroll bar).
     scale_pos: f64,
-    /// Upper graph: dB scale position (its vertical bar).
+    /// Upper graph: vertical gain position (its vertical bar, [`GraphScale`]): 0 (thumb at
+    /// the top) is the largest gain, [`SP_SCALE_MAX`] the smallest. Not stored by sessions.
     sp_scale: f64,
     /// Frequency view of the upper graph per source ([`Upper::slot`]); `None`: the full
     /// view. The live X^N view is relative to the centre `N·Carrier`.
@@ -661,7 +662,7 @@ impl PhasePlaneWin {
             swap_iq: false,
             vectors: false,
             scale_pos: 0.45,
-            sp_scale: 0.45,
+            sp_scale: SP_SCALE_DEFAULT,
             fviews: [None; 4],
             preview: None,
             pv_computing: false,
@@ -1545,7 +1546,7 @@ impl PhasePlaneWin {
             ),
             false,
             &mut self.sp_scale,
-            0.1,
+            1.0 - SP_SCALE_MAX,
             1.0,
         );
         self.graph_rect = rect;
@@ -1664,18 +1665,12 @@ impl PhasePlaneWin {
         let (fa, fb) = (view.0 + shift, view.1 + shift);
         let x_of = |f: f64| rect.left() + ((f - fa) / (fb - fa)) as f32 * rect.width();
         let f_of = |x: f32| fa + f64::from(x - rect.left()) / f64::from(rect.width()) * (fb - fa);
-        // dB range: top = max of the view, the scroll bar sets the dynamic range 20…120 dB.
+        // dB scale (GitHub #44, as in SA): the noise floor of the view at the bottom, the
+        // scroll bar is the vertical gain that stretches the trace upwards.
         let k0 = (((fa - s0) / s.df).floor().max(0.0) as usize).min(n.saturating_sub(1));
         let k1 = (((fb - s0) / s.df).ceil().max(0.0) as usize).clamp(k0 + 1, n.max(k0 + 1));
-        let top = s.db[k0..k1.min(n)]
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite())
-            .fold(f32::NEG_INFINITY, f32::max);
-        let range = 20.0 + (1.0 - self.sp_scale / 0.9) as f32 * 100.0;
-        let y_of = |db: f32| {
-            rect.top() + 4.0 + ((top - db) / range).clamp(0.0, 1.0) * (rect.height() - 6.0)
-        };
+        let scale = GraphScale::new(&s.db[k0..k1.min(n)], self.sp_scale);
+        let y_of = |db: f32| scale.y(db, rect.top(), rect.bottom());
         let w = rect.width() as usize;
         let pts = crate::plot_util::max_pool(&s.db, s0, s.df, (fa, fb), w.max(16), &|v| v);
         let line: Vec<Pos2> = pts
@@ -3362,6 +3357,81 @@ fn mer_text(mer_db: f64, mer_floor: bool) -> String {
     }
 }
 
+/// Default position of the upper graph's gain bar ([`GraphScale`]): the gain 1, the
+/// strongest line of the view at [`GraphScale::TOP_FRAC`] of the height.
+const SP_SCALE_DEFAULT: f64 = 0.45;
+/// Largest position of the gain bar (thumb at the bottom: the smallest gain).
+const SP_SCALE_MAX: f64 = 0.9;
+
+/// Vertical scale of an upper-graph spectrum (AM, X^N, the corrector's; GitHub #44, as in
+/// SA): the noise floor of the view sits at the bottom edge and the gain bar stretches the
+/// trace upwards from it.
+///
+/// * Floor: the 10th percentile of the finite dB values of the view (robust: a deep null or
+///   `-inf` bin does not pull it down, the lines do not lift it).
+/// * Height: at gain 1 (the default position) the maximum of the view is at
+///   [`Self::TOP_FRAC`] of the height. The gain is `4^((SP_SCALE_DEFAULT − pos) /
+///   SP_SCALE_DEFAULT)`: ×4 with the thumb at the top, ×¼ at the bottom; dragging the thumb
+///   up raises the lines, a line above the top edge is clipped there.
+/// * A flat view (max − floor under [`Self::MIN_SPAN_DB`]) uses that span: no division by
+///   zero, the trace lies at the bottom.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GraphScale {
+    /// dB at the bottom edge (the noise floor).
+    floor: f32,
+    /// dB per full plot height.
+    span: f32,
+}
+
+impl GraphScale {
+    /// Height fraction of the view's maximum at the default gain.
+    const TOP_FRAC: f32 = 0.85;
+    /// Smallest max − floor used for the scale (dB).
+    const MIN_SPAN_DB: f32 = 3.0;
+    /// Margins of the trace inside the plot (pixels): the floor sits `BOTTOM_PX` above the
+    /// bottom edge, a clipped line stops `TOP_PX` under the top.
+    const BOTTOM_PX: f32 = 3.0;
+    const TOP_PX: f32 = 2.0;
+
+    /// The scale of the visible dB values `db` at the gain bar position `pos`.
+    fn new(db: &[f32], pos: f64) -> Self {
+        let mut v: Vec<f32> = db.iter().copied().filter(|x| x.is_finite()).collect();
+        if v.is_empty() {
+            return Self {
+                floor: 0.0,
+                span: Self::MIN_SPAN_DB / Self::TOP_FRAC,
+            };
+        }
+        let max = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let k = (v.len() - 1) / 10;
+        let (_, floor, _) = v.select_nth_unstable_by(k, f32::total_cmp);
+        let floor = *floor;
+        let pos = if pos.is_finite() {
+            pos.clamp(0.0, SP_SCALE_MAX)
+        } else {
+            SP_SCALE_DEFAULT
+        };
+        let gain = 4f64.powf((SP_SCALE_DEFAULT - pos) / SP_SCALE_DEFAULT) as f32;
+        let span = (max - floor).max(Self::MIN_SPAN_DB) / Self::TOP_FRAC / gain;
+        Self { floor, span }
+    }
+
+    /// Height fraction of `db` above the floor, clipped to 0…1 (NaN and `-inf`: 0).
+    fn frac(&self, db: f32) -> f32 {
+        if db.is_nan() {
+            return 0.0;
+        }
+        ((db - self.floor) / self.span).clamp(0.0, 1.0)
+    }
+
+    /// Screen y of `db` in a plot from `top` to `bottom`.
+    fn y(&self, db: f32, top: f32, bottom: f32) -> f32 {
+        let base = bottom - Self::BOTTOM_PX;
+        let h = (base - top - Self::TOP_PX).max(0.0);
+        base - self.frac(db) * h
+    }
+}
+
 mod eq_ui;
 mod run_ctl;
 use run_ctl::run_step;
@@ -3382,6 +3452,8 @@ mod pp27c_tester_tests;
 mod pp40_tester_tests;
 #[cfg(test)]
 mod pp40_tests;
+#[cfg(test)]
+mod pp44_tests;
 #[cfg(test)]
 mod pp46_tests;
 #[cfg(test)]
