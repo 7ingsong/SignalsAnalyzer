@@ -690,7 +690,7 @@ fn v16t_full_reset_at_extreme_zoom() {
     assert_eq!(keep(&mut r), k0, "TS, start, step, As time kept");
     assert_eq!(r.marks(id), shown, "markers kept");
     assert_eq!(r.depth(), n, "no Undo step");
-    // Widest X (8 lines), rows merged (1e-4 px per row), markers hidden.
+    // Widest X (one line, TS; GitHub #39), rows merged (1e-4 px per row), markers hidden.
     let c = r.centre(id);
     r.double_click(c);
     assert_eq!(r.marks(id), HIDDEN);
@@ -698,7 +698,7 @@ fn v16t_full_reset_at_extreme_zoom() {
     r.vmw(id).set_x_view(0.0, 100.0);
     r.vmw(id).apply_kv("yzoom", "0.0001");
     r.settle_vmw(id);
-    assert_eq!(r.vmw(id).x_view(), (0.0, 8.0), "X max: 8 lines");
+    assert_eq!(r.vmw(id).x_view(), (0.0, 1.0), "X max: one line (TS)");
     assert!(r.vmw(id).merge() > 1, "merged: {}", r.vmw(id).merge());
     let b = r.reset_button();
     r.click(b);

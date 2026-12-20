@@ -218,7 +218,7 @@ fn v16_zoom_reset_button_restores_x_and_the_y_preset() {
     }
     r.settle();
     assert!(r.p.merge() > 1, "rows merged");
-    r.p.set_x_view(1.5, 4.0);
+    r.p.set_x_view(0.4, 0.3);
     r.click(r.reset_button());
     r.settle();
     assert_eq!(r.p.merge(), 1);

@@ -158,17 +158,18 @@ fn v10_scale_labels_and_row_times() {
         assert!((k.pos - y).abs() < 0.01, "{k:?}");
     }
     r.p.apply_kv("step", "1");
-    // Two lines wide: `TS` in the middle, `2 TS` at the right edge.
+    // Asked for two lines: one line at most (GitHub #39), `TS` at the right edge, no `2 TS`.
     r.p.set_x_view(0.0, 2.0);
+    assert_eq!(r.p.x_view(), (0.0, 1.0));
     r.settle();
     let xt = r.p.scale_ticks()[0].clone();
     let at = |l: &str| xt.iter().find(|k| k.label == l).map(|k| k.pos);
     assert!(
-        (at("TS").unwrap() - rect.center().x).abs() < 0.5,
+        (at("TS").unwrap() - rect.right()).abs() < 0.5,
         "{:?}",
         labels(&xt)
     );
-    assert!((at("2 TS").unwrap() - rect.right()).abs() < 0.5);
+    assert!(at("2 TS").is_none());
     // Zoomed in to the middle half of the line: no TS label, offsets 12.5…37.5 ms.
     r.p.set_x_view(0.25, 0.5);
     r.settle();
@@ -188,7 +189,8 @@ fn v10_scale_labels_and_row_times() {
     assert!((r.rect().bottom() - rect.bottom() - crate::scales::AXIS_H).abs() < 0.5);
 }
 
-/// V-11: the gesture rule split by axis; X zoom / pan limits (8 samples … 8 lines); Y zoom
+/// V-11: the gesture rule split by axis; X zoom / pan limits (8 samples … one line, TS;
+/// GitHub #39); Y zoom
 /// limits (40 px per row … the whole record); vertical pan in whole rows over the whole
 /// record, the phase of row 0 kept; the Y scale preset resets the zoom.
 #[test]
@@ -509,12 +511,11 @@ fn v12_with_v_markers_stage1_unchanged() {
         Some((0.25, 0.5)),
         "row markers untouched"
     );
-    // Zoomed out in X to two lines, each V marker is drawn on both lines.
+    // Zoomed out in X as far as it goes (one line, GitHub #39): each V marker drawn once.
     r.p.set_x_view(0.0, 2.0);
     let xs = r.p.marker_xs(100.0, rect);
-    assert_eq!(xs.len(), 2);
-    assert!((xs[0] - (rect.left() + rect.width() * 0.125)).abs() < 0.01);
-    assert!((xs[1] - (rect.left() + rect.width() * 0.625)).abs() < 0.01);
+    assert_eq!(xs.len(), 1);
+    assert!((xs[0] - (rect.left() + rect.width() * 0.25)).abs() < 0.01);
     // Zoomed in elsewhere in the line: not drawn.
     r.p.set_x_view(0.5, 0.25);
     assert!(r.p.marker_xs(100.0, rect).is_empty());
@@ -577,11 +578,25 @@ fn v11_stale_jobs_and_images() {
     assert!(r.p.job_key.is_some(), "a job runs");
     r.p.set_x_view(0.5, 0.5);
     r.frame(Vec::new());
-    assert_eq!(
-        r.p.job_key.map(|k| k.0),
-        r.p.view_key,
-        "the running job is for the current view"
-    );
+    // The old job is cancelled; the new one starts once it has ended (never two at once).
+    assert!(r.p.job_key.is_none() || r.p.stale_job.is_none());
+    let t0 = std::time::Instant::now();
+    while r.p.job_key.is_none() && r.p.raster.as_ref().map(|x| x.key) != r.p.view_key {
+        assert!(t0.elapsed().as_secs() < 30, "the cancelled job ends");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        r.frame(Vec::new());
+    }
+    if r.p.job_key.is_some() {
+        assert_eq!(
+            r.p.job_key.map(|k| k.0),
+            r.p.view_key,
+            "the running job is for the current view"
+        );
+        assert!(
+            r.p.stale_job.is_none(),
+            "it started after the old one ended"
+        );
+    }
     r.settle();
     let ras = r.p.raster.as_ref().unwrap();
     assert_eq!(Some(ras.key), r.p.view_key);
@@ -642,4 +657,29 @@ fn v12_row_before_the_record_and_band() {
     assert!(r.p.readout_text(&ro).ends_with("value —"));
     ro.pending = true;
     assert!(r.p.readout_text(&ro).ends_with("value …"));
+}
+
+/// V-11 (tester report: a stack overflow in a rayon worker): a burst of view changes — one
+/// per frame, faster than the raster jobs — never runs two raster jobs at once: the cancelled
+/// one drains before the latest view starts, and the image ends on the last view.
+#[test]
+fn v11_burst_of_view_changes_runs_one_raster_job_at_a_time() {
+    let n = 200 * 8000;
+    let x: Vec<f32> = (0..n).map(|k| ((k / 37) % 3) as f32).collect();
+    let s = Signal::new(x.into(), SR, "burst");
+    let mut r = Rig::new(VmwPanel::new(1, &s, 0, Some(0.1), 0.0));
+    r.settle();
+    let c = r.rect().center();
+    r.p.yzoom = 1e-6;
+    for k in 0..300 {
+        let z = if (k / 10) % 2 == 0 { 1.3 } else { 0.77 };
+        let p = c + vec2(((k * 37) % 200) as f32 - 100.0, 0.0);
+        r.frame(vec![Event::PointerMoved(p), Event::Zoom(z)]);
+        assert!(
+            !(r.p.job.is_some() && r.p.stale_job.is_some()),
+            "frame {k}: a new raster job while a cancelled one still runs"
+        );
+    }
+    r.settle();
+    assert_eq!(r.p.raster.as_ref().map(|x| x.key), r.p.view_key);
 }

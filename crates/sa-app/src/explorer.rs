@@ -4,6 +4,11 @@
 //! * Directory navigation (Back, Up, Update, editable path), a file list with Name / Type /
 //!   Size / Date, fast search in the file name and a `Signals` / `All files` filter. The last
 //!   directory is remembered between sessions.
+//! * U-37 (GitHub #41): a `Drives ▾` menu next to ⬅ ⬆ with the volumes of the computer
+//!   (drive letters; `/` and `/Volumes/…`; `/` and `/media/$USER/…`, `/run/media/$USER/…`,
+//!   `/mnt/…`) and the home folder; ⬆ at a root goes to the `This PC` level, which lists the
+//!   same volumes (double-click or Enter opens one; ⬆ is disabled there). The volumes are
+//!   read by background jobs ([`volumes`]).
 //! * "Express data of file" box: the header info (`Wave tag`, `Channels`, `Freq rate`,
 //!   `Bits per sample`, `Data size`) in white for SA's standard records (PCM 16-bit mono) and
 //!   yellow for everything else; for data files the guessed format and where it came from.
@@ -38,6 +43,12 @@ use sa_io::{
     ChannelPick, DataOptions, Endianness, FileProbe, MAX_CHANNELS, RawFormat, ReadPlan, SampleType,
 };
 use sa_jobs::{Cancelled, JobContext, JobHandle, JobOutcome};
+
+pub mod volumes;
+use volumes::Volume;
+
+/// Name of the level above the roots (U-37): the explorer's folder is then an empty path.
+pub const THIS_PC: &str = "This PC";
 
 /// How long the pointer rests on a file before Hot track previews it.
 const HOVER_DWELL: Duration = Duration::from_millis(120);
@@ -404,6 +415,50 @@ pub fn filter_indices(entries: &[Entry], query: &str, signals_only: bool) -> Vec
         .collect()
 }
 
+/// The text of a folder in the path field and on the status line: `This PC` for the empty
+/// path of that level (U-37).
+pub fn dir_text(dir: &Path) -> String {
+    if dir.as_os_str().is_empty() {
+        THIS_PC.to_string()
+    } else {
+        dir.display().to_string()
+    }
+}
+
+/// A path typed in the path field, made absolute (`.`, `..` and relative paths resolved
+/// against the current directory), so ⬆ goes to its real parent and not to `This PC`
+/// (`Path::new(".").parent()` is the empty path).
+pub fn typed_path(t: &str) -> PathBuf {
+    let p = PathBuf::from(t);
+    if t.is_empty() {
+        return p;
+    }
+    let a = std::path::absolute(&p).unwrap_or(p);
+    // POSIX `absolute` keeps `..`; resolve them through the file system (Windows' already
+    // did, and its canonical form would be a `\\?\` path).
+    if cfg!(not(windows)) && a.components().any(|c| c == std::path::Component::ParentDir) {
+        std::fs::canonicalize(&a).unwrap_or(a)
+    } else {
+        a
+    }
+}
+
+/// The rows of the `This PC` level (U-37): one folder row per volume, in their order.
+pub fn volume_entries(v: &[Volume]) -> Vec<Entry> {
+    v.iter()
+        .map(|x| Entry {
+            lower: x.name.to_lowercase(),
+            name: x.name.clone(),
+            path: x.path.clone(),
+            is_dir: true,
+            size: 0,
+            modified: None,
+            kind: x.kind.label().to_string(),
+            signal: false,
+        })
+        .collect()
+}
+
 /// File where the last directory is remembered.
 fn last_dir_file() -> Option<PathBuf> {
     crate::settings::config_dir().map(|b| b.join("last_dir.txt"))
@@ -517,6 +572,11 @@ pub struct Explorer {
     options_message: Option<PathBuf>,
     /// F-12: put the keyboard focus on Data start once.
     focus_options: bool,
+    /// U-37: the volumes for the `Drives ▾` menu (read in the background) and their job.
+    volumes: Arc<Vec<Volume>>,
+    volumes_job: Option<JobHandle<Vec<Volume>>>,
+    /// U-37: the highlighted row of the `This PC` level (Enter opens it).
+    pc_selected: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for Explorer {
@@ -569,6 +629,9 @@ impl Explorer {
             segment_requested: false,
             options_message: None,
             focus_options: false,
+            volumes: Arc::new(Vec::new()),
+            volumes_job: None,
+            pc_selected: None,
         }
     }
 
@@ -576,6 +639,50 @@ impl Explorer {
     pub fn show(&mut self) {
         self.open = true;
         self.refresh();
+        self.refresh_volumes();
+    }
+
+    /// The `This PC` level (U-37) is shown: the folder is the empty path.
+    pub fn at_this_pc(&self) -> bool {
+        self.dir.as_os_str().is_empty()
+    }
+
+    /// The folder shown (empty at the `This PC` level; tests).
+    #[cfg(test)]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The volumes of the `Drives ▾` menu (U-37; tests).
+    #[cfg(test)]
+    pub fn volumes(&self) -> &[Volume] {
+        &self.volumes
+    }
+
+    /// Re-read the volumes of the `Drives ▾` menu in the background (U-37).
+    fn refresh_volumes(&mut self) {
+        if self.volumes_job.is_none() {
+            self.volumes_job = Some(sa_jobs::spawn("List volumes", |ctx| {
+                let v = volumes::list_volumes();
+                ctx.check()?;
+                Ok(v)
+            }));
+        }
+    }
+
+    /// ⬆ (U-37): the parent folder; from a root the `This PC` level, with that root
+    /// highlighted. Nothing at `This PC`.
+    fn go_up(&mut self) {
+        if self.at_this_pc() {
+            return;
+        }
+        match self.dir.parent() {
+            Some(p) => self.go(p.to_path_buf()),
+            None => {
+                self.pc_selected = Some(self.dir.clone());
+                self.go(PathBuf::new());
+            }
+        }
     }
 
     /// Open the window with `file` selected (drag-and-drop of a data file, `--show open`),
@@ -603,7 +710,13 @@ impl Explorer {
         if remember && dir != self.dir {
             self.back.push(self.dir.clone());
         }
-        self.path_text = dir.display().to_string();
+        if dir != self.dir {
+            // A file of the folder left is no longer the selection (Ok / Enter would open it,
+            // the status line would show it).
+            self.selected = None;
+            self.hover = None;
+        }
+        self.path_text = dir_text(&dir);
         self.dir = dir;
         self.search.clear();
     }
@@ -615,6 +728,14 @@ impl Explorer {
 
     /// Re-read the directory (SA's Update).
     pub fn refresh(&mut self) {
+        if self.at_this_pc() {
+            self.listing = Some(sa_jobs::spawn("List volumes", |ctx| {
+                let v = volumes::list_volumes();
+                ctx.check()?;
+                Ok(Ok(volume_entries(&v)))
+            }));
+            return;
+        }
         let dir = self.dir.clone();
         self.listing = Some(sa_jobs::spawn("List folder", move |ctx| {
             let cancel = || ctx.is_cancelled();
@@ -656,7 +777,7 @@ impl Explorer {
 
     /// `true` while the listing or a preview runs (screenshot mode waits for it).
     pub fn busy(&self) -> bool {
-        self.open && (self.listing.is_some() || self.preview.busy())
+        self.open && (self.listing.is_some() || self.volumes_job.is_some() || self.preview.busy())
     }
 
     /// The preview key the explorer wants now: the hovered file (Auto preview, after a short
@@ -748,6 +869,14 @@ impl Explorer {
                 JobOutcome::Panicked(m) => self.list_error = Some(m),
             }
         }
+        if let Some(h) = &mut self.volumes_job
+            && let Some(o) = h.take_result()
+        {
+            self.volumes_job = None;
+            if let JobOutcome::Done(v) = o {
+                self.volumes = Arc::new(v);
+            }
+        }
         self.preview.poll();
         // The options always show the selected file's format (greyed while Use options is
         // off), so switching them on starts from what the file is.
@@ -792,12 +921,13 @@ impl Explorer {
 
     /// Close the window (Ok, Cancel, Escape, the title bar's ×); the folder is remembered.
     fn close(&mut self) {
-        if self.open && self.persist {
+        if self.open && self.persist && !self.at_this_pc() {
             save_last_dir(&self.dir);
         }
         self.open = false;
         self.preview.cancel();
         self.listing = None;
+        self.volumes_job = None;
         self.hover = None;
     }
 
@@ -881,10 +1011,55 @@ impl Explorer {
                 self.set_dir(d, false);
                 self.refresh();
             }
-            if ui.button("⬆").on_hover_text("Up one folder").clicked()
-                && let Some(p) = self.dir.parent()
-            {
-                self.go(p.to_path_buf());
+            let r = ui
+                .add_enabled(!self.at_this_pc(), egui::Button::new("⬆"))
+                .on_hover_text("Up one folder; from a drive's root: This PC (the drives)");
+            crate::tour::anchor(ui, "explorer:up", r.rect);
+            if r.clicked() {
+                self.go_up();
+            }
+            // The volumes (U-37, GitHub #41).
+            let vols = Arc::clone(&self.volumes);
+            let reading = self.volumes_job.is_some();
+            let mut to = None;
+            let r = ui.menu_button("Drives ▾", |ui| {
+                if vols.is_empty() {
+                    ui.weak(if reading {
+                        "Reading…"
+                    } else {
+                        "No drives found"
+                    });
+                }
+                for v in vols.iter() {
+                    let icon = match v.kind {
+                        volumes::VolumeKind::Home => "🏠",
+                        _ => "💽",
+                    };
+                    if ui
+                        .button(format!("{icon} {}", v.name))
+                        .on_hover_text(v.path.display().to_string())
+                        .clicked()
+                    {
+                        to = Some(v.path.clone());
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui.button(format!("💻 {THIS_PC}")).clicked() {
+                    to = Some(PathBuf::new());
+                    ui.close();
+                }
+            });
+            crate::tour::anchor(ui, "explorer:drives", r.response.rect);
+            if r.response.clicked() {
+                // Opened: read them again (a pen drive plugged in meanwhile).
+                self.refresh_volumes();
+            }
+            r.response.on_hover_text(
+                "The drives / volumes of the computer and the home folder; This PC lists them",
+            );
+            if let Some(d) = to {
+                self.go(d);
             }
             if ui
                 .button("⟳")
@@ -908,13 +1083,18 @@ impl Explorer {
                 egui::TextEdit::singleline(&mut self.path_text).desired_width(ui.available_width()),
             );
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                let p = PathBuf::from(self.path_text.trim());
-                if p.is_dir() {
+                // This Enter is the path field's: the file list must not see it (it would
+                // open the selection).
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                let p = typed_path(self.path_text.trim());
+                if self.path_text.trim().eq_ignore_ascii_case(THIS_PC) {
+                    self.go(PathBuf::new());
+                } else if p.is_dir() {
                     self.go(p);
                 } else if p.is_file() {
                     self.show_file(&p, None);
                 } else {
-                    self.path_text = self.dir.display().to_string();
+                    self.path_text = dir_text(&self.dir);
                 }
             }
         });
@@ -984,7 +1164,7 @@ impl Explorer {
             .hover_path()
             .or(self.selected.clone())
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| self.dir.display().to_string());
+            .unwrap_or_else(|| dir_text(&self.dir));
         let line = match self.preview.shown() {
             Some((k, Ok(d))) => {
                 let mut s = match (&k.format, &d.format) {
@@ -1084,9 +1264,14 @@ impl Explorer {
                 sa = sa.vertical_scroll_offset((i as f32 * row_h - 3.0 * row_h).max(0.0));
                 self.scroll_to_selected = false;
             }
+            let at_pc = self.at_this_pc();
             sa.show_rows(ui, row_h, rows.len(), |ui, range| {
                 for e in &rows[range] {
-                    let sel = Some(&e.path) == self.selected.as_ref();
+                    let sel = if at_pc {
+                        Some(&e.path) == self.pc_selected.as_ref()
+                    } else {
+                        Some(&e.path) == self.selected.as_ref()
+                    };
                     let (rect, resp) = ui.allocate_exact_size(
                         Vec2::new(ui.available_width(), row_h),
                         Sense::click(),
@@ -1141,7 +1326,9 @@ impl Explorer {
                         hovered_now = Some(e.path.clone());
                     }
                     if resp.clicked() {
-                        if e.is_dir {
+                        if at_pc {
+                            self.pc_selected = Some(e.path.clone());
+                        } else if e.is_dir {
                             self.selected = None;
                         } else {
                             self.select(e.path.clone());
@@ -1191,6 +1378,32 @@ impl Explorer {
                 i.key_pressed(egui::Key::Enter),
             )
         });
+        if self.at_this_pc() {
+            // U-37: the arrows move among the volumes, Enter opens the highlighted one.
+            if ui.ctx().egui_wants_keyboard_input() {
+                return action;
+            }
+            let cur = rows
+                .iter()
+                .position(|e| Some(&e.path) == self.pc_selected.as_ref());
+            let next = match (cur, up, down) {
+                (_, false, false) => None,
+                (None, _, _) => Some(0),
+                (Some(i), true, _) => i.checked_sub(1),
+                (Some(i), false, true) => (i + 1 < rows.len()).then_some(i + 1),
+            };
+            if let Some(n) = next.and_then(|n| rows.get(n)) {
+                self.pc_selected = Some(n.path.clone());
+            }
+            // Not before the volumes are listed (an Enter in the path field that led here).
+            if enter
+                && self.listing.is_none()
+                && let Some(p) = self.pc_selected.clone()
+            {
+                self.go(p);
+            }
+            return action;
+        }
         if (up || down) && !ui.ctx().egui_wants_keyboard_input() {
             let files: Vec<&Entry> = rows.iter().copied().filter(|e| !e.is_dir).collect();
             let cur = files
@@ -2277,9 +2490,136 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// U-37 (GitHub #41): ⬆ at a root goes to `This PC`, which lists the volumes (the root
+    /// highlighted); ⬆ is disabled there; Enter / Back / the path field; the `Drives ▾` menu's
+    /// volumes are read in the background.
+    #[test]
+    fn u37_this_pc_level_and_drives() {
+        let root = std::env::temp_dir()
+            .ancestors()
+            .last()
+            .unwrap()
+            .to_path_buf();
+        let mut ex = Explorer::new(false);
+        let mut h = crate::ui_kit::harness::Harness::new();
+        crate::tour::set_active(&h.ctx, true);
+        ex.show();
+        ex.go(root.clone());
+        let settle = |h: &mut crate::ui_kit::harness::Harness, ex: &mut Explorer| {
+            let t0 = Instant::now();
+            loop {
+                h.frame(Vec::new(), &mut |ui| {
+                    let _ = ex.ui(ui.ctx());
+                });
+                if !ex.busy() {
+                    break;
+                }
+                assert!(t0.elapsed() < Duration::from_secs(20), "listing");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        settle(&mut h, &mut ex);
+        assert!(!ex.volumes().is_empty(), "the Drives menu's volumes");
+        assert!(ex.volumes().iter().any(|v| v.path == root));
+        // ⬆ at the root: This PC.
+        let up = crate::tour::find_anchor(&h.ctx, "explorer:up", None).expect("up");
+        h.click(up.center(), egui::PointerButton::Primary, &mut |ui| {
+            let _ = ex.ui(ui.ctx());
+        });
+        settle(&mut h, &mut ex);
+        assert!(ex.at_this_pc());
+        assert_eq!(ex.path_text, THIS_PC);
+        assert_eq!(
+            ex.pc_selected.as_ref(),
+            Some(&root),
+            "the root is highlighted"
+        );
+        let want: Vec<PathBuf> = volumes::list_volumes()
+            .into_iter()
+            .map(|v| v.path)
+            .collect();
+        let got: Vec<PathBuf> = ex.entries.iter().map(|e| e.path.clone()).collect();
+        assert_eq!(got, want);
+        assert!(ex.entries.iter().all(|e| e.is_dir && !e.kind.is_empty()));
+        // ⬆ disabled there: a click does nothing.
+        h.click(up.center(), egui::PointerButton::Primary, &mut |ui| {
+            let _ = ex.ui(ui.ctx());
+        });
+        ex.go_up();
+        assert!(ex.at_this_pc());
+        // Enter opens the highlighted volume.
+        h.key(egui::Key::Enter, &mut |ui| {
+            let _ = ex.ui(ui.ctx());
+        });
+        settle(&mut h, &mut ex);
+        assert_eq!(ex.dir(), root.as_path());
+        assert!(!ex.entries.is_empty());
+        // Back returns to This PC and lists the volumes again.
+        let b = ex.back.pop().unwrap();
+        ex.set_dir(b, false);
+        ex.refresh();
+        settle(&mut h, &mut ex);
+        assert!(ex.at_this_pc());
+        assert_eq!(ex.entries.len(), want.len());
+        // The arrows move the highlight.
+        let i = want.iter().position(|p| Some(p) == ex.pc_selected.as_ref());
+        if let Some(i) = i.filter(|i| i + 1 < want.len()) {
+            h.key(egui::Key::ArrowDown, &mut |ui| {
+                let _ = ex.ui(ui.ctx());
+            });
+            assert_eq!(ex.pc_selected.as_ref(), Some(&want[i + 1]));
+        }
+        // The path field: a folder leaves This PC, "This PC" comes back.
+        ex.go(root.clone());
+        assert!(!ex.at_this_pc());
+        ex.go(PathBuf::new());
+        assert_eq!(ex.path_text, THIS_PC);
+        assert_eq!(ex.status_lines().1, THIS_PC, "the status line's path");
+        assert_eq!(dir_text(&root), root.display().to_string());
+        // The window closes at This PC without trouble (nothing remembered there).
+        ex.close();
+        assert!(!ex.open && ex.volumes_job.is_none());
+    }
+
+    /// Typed paths are absolute: `.` / `..` / a relative folder, then ⬆ goes to the real
+    /// parent (not to This PC); a change of folder drops the selected file.
+    #[test]
+    fn typed_paths_are_absolute_and_a_new_folder_drops_the_selection() {
+        let cwd = std::env::current_dir().unwrap();
+        let dot = typed_path(".");
+        assert!(dot.is_absolute());
+        assert_eq!(dot.canonicalize().unwrap(), cwd.canonicalize().unwrap());
+        let up = typed_path("..");
+        assert!(
+            up.is_absolute()
+                && !up
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+        );
+        assert_eq!(
+            up.canonicalize().unwrap(),
+            cwd.parent().unwrap().canonicalize().unwrap()
+        );
+        assert_eq!(typed_path(""), PathBuf::new());
+        let mut ex = Explorer::new(false);
+        ex.go(dot.clone());
+        ex.go_up();
+        assert!(!ex.at_this_pc(), "⬆ from `.` is its parent");
+        assert_eq!(
+            ex.dir().canonicalize().unwrap(),
+            cwd.parent().unwrap().canonicalize().unwrap()
+        );
+        ex.select(cwd.join("x.wav"));
+        ex.go(PathBuf::new());
+        assert_eq!(ex.selected, None, "This PC: no file selected");
+    }
+
     #[test]
     fn dates() {
         let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         assert_eq!(date_text(t), "2023-11-14 22:13");
     }
 }
+
+#[cfg(test)]
+mod u37_tester_tests;

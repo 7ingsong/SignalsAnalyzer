@@ -95,6 +95,11 @@ pub struct Settings {
     /// The last input filter group of the FSK dem set by hand (U-32); `None` until one is set.
     #[serde(deserialize_with = "lenient")]
     pub fsk_filter: Option<crate::fsk_view::FskFilterMemory>,
+    /// The last state of the WF window's `Sum` checkbox (W-10, GitHub #42): new WaveForm
+    /// windows open with it. Off by default, also for a file written before this option or
+    /// with a value that is not a boolean.
+    #[serde(deserialize_with = "lenient")]
+    pub wf_sum: bool,
     /// File ▸ Open Recent (U-31): the last files and sessions opened, most recent first.
     #[serde(deserialize_with = "lenient")]
     pub recent: crate::recent::RecentFiles,
@@ -128,6 +133,7 @@ impl Default for Settings {
             busy: crate::busy::BusyOptions::default(),
             wf_filter: None,
             fsk_filter: None,
+            wf_sum: false,
             recent: crate::recent::RecentFiles::default(),
         }
     }
@@ -278,6 +284,7 @@ mod tests {
                 value: Some(600.0),
                 alpha: 0.25,
             }),
+            wf_sum: true,
             recent: crate::recent::RecentFiles::from_paths([
                 PathBuf::from("/nowhere/b.wav"),
                 PathBuf::from("/nowhere/a.sasession"),
@@ -515,6 +522,32 @@ mod tests {
         std::fs::write(&f, r#"{"show_scales": false, "show_tooltips": "yes"}"#).unwrap();
         let bad = Settings::load_from(&f);
         assert!(!bad.show_tooltips && !bad.show_scales);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// W-10 (GitHub #42): the WF `Sum` state round-trips; off for a fresh install, a file
+    /// written before the option and a bad value (which keeps the other options).
+    #[test]
+    fn wf_sum_round_trip_default_off() {
+        let dir = std::env::temp_dir().join(format!("sa-settings-w10-{}", std::process::id()));
+        let f = dir.join("settings.json");
+        assert!(!Settings::default().wf_sum);
+        for on in [true, false] {
+            let s = Settings {
+                wf_sum: on,
+                ..Settings::default()
+            };
+            s.save_to(&f).unwrap();
+            assert_eq!(Settings::load_from(&f), s);
+            let text = std::fs::read_to_string(&f).unwrap();
+            assert!(text.contains(&format!(r#""wf_sum": {on}"#)), "{text}");
+        }
+        std::fs::write(&f, r#"{"show_scales": false}"#).unwrap();
+        let old = Settings::load_from(&f);
+        assert!(!old.wf_sum && !old.show_scales);
+        std::fs::write(&f, r#"{"show_scales": false, "wf_sum": "on"}"#).unwrap();
+        let bad = Settings::load_from(&f);
+        assert!(!bad.wf_sum && !bad.show_scales);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -60,6 +60,16 @@ Shortcuts are written for macOS. On Linux and Windows, ⌘ is Ctrl and ⌥ is Al
 The preview runs in a cancellable job and reads at most 16 MiB in strided chunks, so
 multi-gigabyte recordings preview at once. The last folder is remembered.
 
+**Drives ▾** (next to ⬅ ⬆, GitHub #41) lists the drives and volumes of the computer — on
+Windows the drive letters, on macOS `/` (by its name, e.g. *Macintosh HD*) and the volumes in
+`/Volumes` (external SSDs, pen drives, disk images, network shares), on Linux `/` and the
+volumes in `/media/$USER`, `/run/media/$USER` and `/mnt` — and your home folder; a click opens
+one. **⬆** at the root of a drive goes one level higher, to **This PC**, a list of the same
+volumes (double-click or Enter opens one, the arrows move the highlight; ⬆ is disabled
+there; typing `This PC` in the path field goes there too). Volumes are read in the background
+and the list is read again each time the menu opens, so a pen drive plugged in meanwhile
+appears and a dead network share never freezes the window.
+
 **Use options** reads the file as raw data:
 
 * **Bits**: 8u / 8s / 16 / 16u / 24 / 32 / 32u / float 32 / float 64, with presets cf32,
@@ -1336,7 +1346,11 @@ earlier versions, where the phase detector opened a WaveForm directly, restore a
   too, a marker is moved by its ▶ triangle at the left edge; right-click a marker's triangle
   to fix it, one at a time; kept when Sum is turned off), Hz/px zoom 0.5…0.01 and a pan
   slider. In Sum a left-drag rectangle in the plot (or any new pair) replaces the H pair and
-  clears the Count freqs result, which was fitted between the old markers.
+  clears the Count freqs result, which was fitted between the old markers. **Sum stays
+  checked until you uncheck it** (GitHub #42): every new WaveForm window — the next phase
+  detector output, another operation or document, a WaveForm opened from the FSK dem —
+  opens with Sum as you last set it in any WF window, also after a restart (settings.json).
+  Windows already open keep their own state; a session restores the state it saved.
 * **Count freqs** gives the grid size N (4…400) and Δf, draws the fitted grid and allows −/+
   correction. When another grid fits about as well it says **Ambiguous** and lists the
   alternatives (more lines or a longer fragment are needed). "Weak lines between channels: N
@@ -1542,14 +1556,12 @@ that marker). Typing TS, clicking its digits, the slant line or Auto align switc
 off.
 
 **Scales.** With **Options ▸ Show scales** on, the raster has an X scale under it — the offset
-within the line, 0…TS in ms, with `TS` at the end of the line (and `2 TS`, `3 TS` … with a
-faint line where the view runs past it) — and a Y scale at its left with the absolute time of
+within the line, 0…TS in ms, with `TS` at the end of the line — and a Y scale at its left with the absolute time of
 the rows in the file (a row's start time is at its top edge; with a strobe step k the rows are
 k·TS apart).
 
 **Zoom and pan.** As in the other plots: pinch or ⌘/Ctrl + wheel zooms X around the pointer
-(down to 8 samples, out to 8 lines: the samples after the line's end follow it in the same
-row, and the V markers are drawn on every line shown); ⌥/Alt + wheel zooms Y (up to 40 pixels
+(down to 8 samples, out to one line, 0…TS, as in SA; GitHub #39); ⌥/Alt + wheel zooms Y (up to 40 pixels
 per row; below 1 pixel per row several rows are merged into one pixel row, down to the whole
 record in the raster). Nothing is dropped when zoomed out: a pixel shows the mean of all the
 rows and samples it covers, or with **More ▾ › Zoomed out: Peak** their minimum or maximum
