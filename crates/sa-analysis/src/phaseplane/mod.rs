@@ -383,7 +383,8 @@ impl PllSpeed {
     /// 6.84 → 9.01 dB; a later rate change reopens the design gain,
     /// `SymbolSync::watch_clock_bias`); with it the MER fell by 0.2…0.45 dB, so with the
     /// equalizer Slow keeps its design gain and only the shown BR is averaged. Medium, Fast
-    /// and Hard keep their design gains: narrowing Medium's widened the carrier walks of unlocked weak stretches of a STANAG 4285 record, and
+    /// and Hard keep their design gains: narrowing Medium's widened the carrier walks of
+    /// unlocked weak stretches of a STANAG 4285 record, and
     /// capping Fast's / Hard's at 750 symbols (which stopped Hard's strobes slipping there
     /// without the equalizer) broke task H goldens (QAM-64 Hard 9.4 Hz off, a QPSK burst
     /// after noise not re-acquired at Fast). The proportional gain is always kept.
