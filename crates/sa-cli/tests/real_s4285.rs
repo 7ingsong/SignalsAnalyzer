@@ -346,3 +346,64 @@ fn restarts_hold_the_carrier() {
     }
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
+
+/// P-13 / P-11: the tracked BR holds still. Windows 100:200 and 300:400 (MER 7…9 dB without
+/// the equalizer) from the entered 2400 Bd, with and without the equalizer: from 10 s on the
+/// tracked Br stays within ±0.15 Hz (Slow), ±0.25 Hz (Medium) of its mean, Fast within
+/// ±0.3 Hz and Hard within ±0.5 Hz with the equalizer (measured ±0.05…0.12, ±0.12…0.21,
+/// ±0.17…0.19, ±0.28…0.31 Hz). Without the equalizer the loops of Fast and Hard slip at
+/// times (MER 7 dB, ISI): printed, Fast held to ±1 Hz (measured 0.6), Hard not checked
+/// (up to ±10 Hz). Shown as the clock loop's integrator with the design gain the BR
+/// wandered ±0.7…1 / ±1.2…2.5 / ±1.9…5 / ±4…20 Hz (SA stays within about ±0.1 Hz).
+#[test]
+#[ignore = "needs SA_TEST_S4285 (a local recording)"]
+fn tracked_br_holds_still() {
+    let Some(all) = load(100.0, 400.0) else {
+        return;
+    };
+    let sr = all.info.sample_rate;
+    let mut fails = Vec::new();
+    println!("window   speed   eq     mean Br   ±Hz    MER");
+    for (a, b) in [(100.0, 200.0), (300.0, 400.0)] {
+        let sel = Selection::default()
+            .with_time(((a - 100.0) * sr) as usize, ((b - 100.0) * sr) as usize);
+        for pll in PllSpeed::ALL {
+            for eq in [false, true] {
+                let mut p = params(pll);
+                p.carrier = 1817.0;
+                p.br = 2400.0;
+                p.eq.enabled = eq;
+                let r =
+                    phaseplane::demodulate(&all, &sel, &p, &sa_dsp::no_progress).expect("demod");
+                // The running points from 10 s on (the last one is the statistics' mean).
+                let pts: Vec<f64> = r.track[..r.track.len() - 1]
+                    .iter()
+                    .filter(|t| t.symbol >= 24_000)
+                    .map(|t| t.br)
+                    .collect();
+                let mean = pts.iter().sum::<f64>() / pts.len() as f64;
+                let dev = pts.iter().map(|b| (b - mean).abs()).fold(0.0, f64::max);
+                let lim = match pll {
+                    PllSpeed::Slow => 0.15,
+                    PllSpeed::Medium => 0.25,
+                    PllSpeed::Fast if eq => 0.3,
+                    PllSpeed::Fast => 1.0,
+                    PllSpeed::Hard if eq => 0.5,
+                    PllSpeed::Hard => f64::INFINITY,
+                };
+                println!(
+                    "{a:.0}:{b:<4.0} {:<7} {eq:<5} {mean:9.3} {dev:6.3} {:6.2}",
+                    pll.name(),
+                    r.stats.mer_db
+                );
+                if dev > lim || (lim.is_finite() && (mean - 2399.98).abs() > 0.1) {
+                    fails.push(format!(
+                        "{a}:{b} {} eq {eq}: mean {mean:.3}, ±{dev:.3}",
+                        pll.name()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}

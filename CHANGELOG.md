@@ -4,6 +4,9 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+### Fixed
+- **PhasePlane: the tracked BR holds still on HF fading** (P-13, P-11). On a STANAG 4285 record (8-PSK, 2400 Bd, MER 5…9 dB) the BR field of a running PhasePlane wandered by about ±1.5 Hz at Medium (±0.7…1 Hz at Slow, ±2…5 Hz at Quick, up to ±28 Hz at Hard), where SA stays within about ±0.1 Hz. Cause: the field showed the clock loop's integrator, which runs at the loop's full width and took the multipath channel's moving delay (it shifts the best timing by whole symbols within a second, and the loop must follow it) for a symbol-rate change; not the equalizer (the timing runs before it; the probe training changed nothing). After the loop's pull-in (Slow 12 000, Medium 3 000, Quick 1 200, Hard 600 symbols) the field now shows the mean symbol rate of the strobes over a window growing up to 65 536 / 32 768 / 16 384 / 8 192 symbols. Slow's loop also narrows its integral gain after the pull-in (its integrator random-walked on a weak signal and moved the strobes; the proportional gain, the timing's bandwidth, is kept); Medium, Quick and Hard demodulate exactly as before, and the MER is unchanged at every speed. On the record, from 10 s on: Slow ±0.05…0.12 Hz, Medium ±0.12…0.21 Hz (±0.10…0.13 from 20 s on), Quick ±0.14…0.19 Hz, Hard ±0.28…0.31 Hz around the mean; without the equalizer at a MER of 3…7 dB the wide loops of Quick and Hard slip at times and their mean rate moves by up to ±1 / ±16 Hz (use Slow or Medium for a BR reading there). The pull-in from a BR 0.1 % off is as fast as before (Medium 384 symbols to within 0.5 Bd, Slow ≈ 12 000); the window starts over on a reset, an equalizer restart and a burst 10 dB over a noise lead-in (now also with the AFC or the carrier PLL off). `sa demod psk|qam` uses the same loop.
+
 ## [0.14.0] - 2026-12-20
 
 ### Added

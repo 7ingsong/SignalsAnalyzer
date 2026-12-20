@@ -1091,6 +1091,22 @@ warning says when (1 + α)·Br is wider than Fd (the band edges overlap). A **re
 keeps the limit Fd/2: its band 0…Fd/2 cannot hold more, and converting it to I/Q does not
 widen it ("Br … is above half the sample rate … of this real record").
 
+**Tracked BR.** With the clock recovery on, the BR field of a running PhasePlane follows
+the clock loop. While the loop pulls in (from a BR 0.1 % off: about 400 symbols at Medium,
+12 000 at Slow) it shows the loop's own estimate; then it shows the mean symbol rate of the
+strobes over a window that grows to 65 536 (Slow), 32 768 (Medium), 16 384 (Quick) or 8 192
+(Hard) symbols, while the timing itself keeps following the signal. On HF multipath the
+channel's delay moves the timing by whole symbols within a second, which the loop's
+estimate took for a rate change: on a STANAG 4285 record (2400 Bd) the BR now stays within
+about ±0.1 Hz at Slow, ±0.2 Hz at Medium and Quick and ±0.3 Hz at Hard after the first
+10 s, where it swung by ±1…5 Hz (Hard up to ±28 Hz) before. Use Slow or Medium for a BR
+reading: on a weak or distorted signal (MER under about 7 dB without the equalizer) the
+wide clock loops of Quick and Hard slip symbols now and then, and the mean rate shows it
+(up to ±1 Hz at Quick, ±16 Hz at Hard on that record). The window starts over at Start, at a
+NonStop pass, when the equalizer restarts and on a burst 10 dB over a noise lead-in. A BR
+that really changes within a record is shown late (the window's length): Break and Start
+again on it.
+
 **PLL speeds.** As in SA, the four buttons only change the bandwidth of the second-order
 carrier loop (and here also of the clock loop and the AGC): carrier `B_n·T` 0.002 (Slow),
 0.01 (Medium), 0.04 (Quick), 0.16 (**Hard**, 4× Quick as in SA). Hard follows a fast
