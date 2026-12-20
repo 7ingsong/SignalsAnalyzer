@@ -20,7 +20,7 @@
 //!
 //! TODO: thread pool / rayon integration and a result cache when jobs become numerous (M1+).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -121,6 +121,7 @@ pub enum JobOutcome<T> {
 /// Handle to a running job. Dropping the handle cancels the job.
 #[derive(Debug)]
 pub struct JobHandle<T> {
+    id: u64,
     name: String,
     ctx: JobContext,
     result: Arc<Mutex<Option<JobOutcome<T>>>>,
@@ -134,6 +135,8 @@ where
     T: Send + 'static,
     F: FnOnce(&JobContext) -> Result<T, Cancelled> + Send + 'static,
 {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let name = name.into();
     let ctx = JobContext {
         cancel: CancelToken::new(),
@@ -168,6 +171,7 @@ where
             .expect("failed to spawn job thread")
     };
     JobHandle {
+        id,
         name,
         ctx,
         result,
@@ -177,6 +181,12 @@ where
 }
 
 impl<T> JobHandle<T> {
+    /// Identifier of this job, unique within the process (never 0): lets the UI follow a job
+    /// from frame to frame (U-38 busy indicator).
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Job name given at spawn.
     pub fn name(&self) -> &str {
         &self.name
@@ -311,6 +321,15 @@ mod tests {
             Ok(ctx.progress.get())
         });
         assert!(matches!(h.join(), Some(JobOutcome::Done(0.5))));
+    }
+
+    #[test]
+    fn ids_are_unique_and_nonzero() {
+        let a = spawn("a", |_| Ok(()));
+        let b = spawn("b", |_| Ok(()));
+        assert_ne!(a.id(), 0);
+        assert_ne!(a.id(), b.id());
+        let _ = (a.join(), b.join());
     }
 
     #[test]

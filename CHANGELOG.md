@@ -4,6 +4,9 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+### Added
+- **Busy indicator** (U-38, GitHub issue #38; not in SA). A long operation was shown only by a small progress bar at the right of the status bar, hard to see from another desk. Two new options, both **off by default** and remembered in settings.json (`busy`): **Options ▸ Busy indicator** gives an operation running longer than a second a large floating panel at the top of the main window: its name, a wide progress bar with the percentage, elapsed time, a smoothed **ETA** (`—` until it is reliable: 3 s and 2 % of progress) and a large **Stop**; several operations are listed (three, then "and N more"). The panel is non-modal, can be dragged and collapsed to one line (remembered), and takes no clicks while a dialog is open. An operation that ran 10 s or more writes `Done: … in 1 m 23 s` (or Failed, or Cancelled when the user stopped it) on the status bar, and with the indicator on keeps it as a notice in the panel until clicked. **Options ▸ Sound when a long job finishes** plays a short chime for such an operation that finished or failed (one per moment) and asks the OS for attention when the window is not active (taskbar flash / Dock bounce); jobs that finish while the window is minimized are noticed at once. Screenshot mode `--show busy` shows the panel with sample jobs.
+
 ## [0.13.1] - 2026-12-18
 
 ### Fixed

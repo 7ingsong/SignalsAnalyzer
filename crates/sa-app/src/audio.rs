@@ -171,6 +171,52 @@ impl Player {
     }
 }
 
+/// The "long job finished" chime (U-38): two soft tones, 880 Hz then 1320 Hz, 0.18 s each
+/// with 10 ms raised-cosine fades, peak 0.3, at `rate` Hz (mono).
+pub fn chime(rate: f64) -> Vec<f32> {
+    let rate = if rate.is_finite() && rate >= 8000.0 {
+        rate
+    } else {
+        48_000.0
+    };
+    let n = (0.18 * rate).round() as usize;
+    let fade = ((0.010 * rate).round() as usize).max(1);
+    let mut v = Vec::with_capacity(2 * n);
+    for f in [880.0f64, 1320.0] {
+        for i in 0..n {
+            let edge = i.min(n - 1 - i);
+            let g = if edge < fade {
+                0.5 - 0.5 * (std::f64::consts::PI * edge as f64 / fade as f64).cos()
+            } else {
+                1.0
+            };
+            let x = (2.0 * std::f64::consts::PI * f * i as f64 / rate).sin();
+            v.push((0.3 * g * x) as f32);
+        }
+    }
+    v
+}
+
+/// Play [`chime`] on the default output device from a short-lived background thread (the
+/// device query and the stream stay off the UI thread; a stream is created and dropped on
+/// the same thread). Errors (no device…) are ignored: the visible notice remains.
+pub fn play_chime() {
+    let _ = std::thread::Builder::new().name("chime".into()).spawn(|| {
+        let Ok(dev) = device_config() else {
+            return;
+        };
+        let Ok(p) = Player::start(chime(dev.rate()), &dev) else {
+            return;
+        };
+        let t0 = std::time::Instant::now();
+        while !p.is_finished() && t0.elapsed() < std::time::Duration::from_secs(2) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // Let the device drain its last buffer before the stream is dropped.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    });
+}
+
 fn build<T>(
     device: &cpal::Device,
     config: &StreamConfig,
@@ -210,6 +256,19 @@ mod tests {
     use super::*;
     use sa_core::Complex32;
     use sa_dsp::no_progress;
+
+    #[test]
+    fn chime_shape() {
+        let v = chime(48_000.0);
+        assert_eq!(v.len(), 2 * 8640);
+        let peak = v.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(peak <= 0.3 + 1e-6 && peak > 0.29, "{peak}");
+        // Faded in and out: silent ends, no click.
+        assert!(v[0].abs() < 1e-6 && v[v.len() - 1].abs() < 0.01);
+        assert!(v[8639].abs() < 0.01 && v[8640].abs() < 1e-6);
+        // A bad rate falls back to 48 kHz.
+        assert_eq!(chime(f64::NAN).len(), v.len());
+    }
 
     #[test]
     fn prepare_resamples_and_normalizes() {
