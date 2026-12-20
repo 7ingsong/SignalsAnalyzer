@@ -123,7 +123,8 @@ fn drift_matrix() {
 /// Slow without the equalizer (P-13 narrows its clock integral gain after the acquisition)
 /// against Slow with it (the design gain, as 0.14.0) on 8-PSK (Es/N0 20 dB, 60 s) whose
 /// rate steps by 0.01, 0.02, 0.03, 0.05 or 0.1 % at 10, 20 or 40 s: no strobe lost (the
-/// count of demodulated symbols within 2 of the sent) and MER at most 0.5 dB under the
+/// count of demodulated symbols within 2 of the sent; at 0.1 %, where the design loop
+/// itself loses 8…10, no more than the equalizer's run) and MER at most 0.5 dB under the
 /// equalizer's run.
 #[test]
 fn slow_without_eq_rate_step_sweep() {
@@ -157,7 +158,9 @@ fn slow_without_eq_rate_step_sweep() {
                 rel * 100.0,
                 2400.0 * (1.0 + rel)
             );
-            if l0.abs() > 2 || m0 < m1 - 0.5 {
+            // A 0.1 % step is beyond Slow's design loop (with the equalizer, as 0.14.0
+            // without it: 8 strobes lost at 20 s): no more lost than there.
+            if l0.abs() > l1.abs().max(2) || m0 < m1 - 0.5 {
                 fails.push(format!(
                     "step {rel:e} at {at} s: no eq MER {m0:.2} (eq {m1:.2}), lost {l0} (eq {l1})"
                 ));

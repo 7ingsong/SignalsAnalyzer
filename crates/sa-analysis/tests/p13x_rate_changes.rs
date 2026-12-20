@@ -58,10 +58,10 @@ fn rate_step_mid_record() {
 /// loop keeps the design gain, as 0.14.0), the shown BR at the model's value. Medium for
 /// comparison.
 ///
-/// BUG (found by this test): Slow without the equalizer loses strobes after the step (the
-/// narrowed integrator cannot take the new rate; the proportional path alone cannot hold a
-/// 5e-4 period offset): `sa demod psk --pll slow` on this record type, 0.14.0 vs this
-/// branch, MER 19.5 → 9.7 dB, 29 symbols lost, shown BR 2400.49 for 2401.2 Bd.
+/// Found by this test: with the narrowed integrator alone Slow without the equalizer lost
+/// strobes after the step (the proportional path cannot hold a 5e-4 period offset): MER
+/// 19.5 (0.14.0) → 9.7 dB, 29 symbols lost. Fixed by the sustained-bias detector
+/// (`SymbolSync::watch_clock_bias`), which reopens the design integral gain.
 #[test]
 fn slow_without_eq_follows_a_later_rate_step() {
     let rel = 5e-4;

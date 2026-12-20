@@ -358,7 +358,7 @@ fn restarts_hold_the_carrier() {
 /// wandered ±0.7…1 / ±1.2…2.5 / ±1.9…5 / ±4…20 Hz (SA stays within about ±0.1 Hz).
 ///
 /// Slow's MER: without the equalizer its narrowed integral gain raised it (100:200 6.84 →
-/// 9.01 dB, 300:400 7.82 → 8.17 dB; held to the old value − 0.5 dB); with the equalizer the
+/// 9.01 dB, 300:400 7.82 → 7.95 dB; held to the old value − 0.5 dB); with the equalizer the
 /// loop is the old one (11.49, 13.18 dB, held to them).
 #[test]
 #[ignore = "needs SA_TEST_S4285 (a local recording)"]
