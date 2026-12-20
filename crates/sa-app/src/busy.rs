@@ -1,4 +1,4 @@
-//! Busy indicator (U-38, GitHub #38; not in SA): a large floating panel while long background
+//! Busy indicator (U-38, GitHub #38; not in SA): a floating panel while long background
 //! jobs run, and a notice (with a short sound) when a long job finishes.
 //!
 //! The model ([`BusyTracker`]) follows the main window's jobs (the status bar's list) by
@@ -39,9 +39,9 @@ pub const MAX_NOTICES: usize = 5;
 /// Jobs listed under the main one before "and N more".
 const MAX_EXTRA_ROWS: usize = 3;
 /// Width of the expanded panel, points (less in a narrow window).
-const PANEL_W: f32 = 460.0;
+const PANEL_W: f32 = 320.0;
 /// Width of the collapsed panel, points.
-const COLLAPSED_W: f32 = 340.0;
+const COLLAPSED_W: f32 = 280.0;
 
 /// Panel width for a central area `area_w` points wide: the nominal width, at most the area
 /// less 40 points (never under 120).
@@ -456,19 +456,18 @@ fn collapsed_body(
 ) {
     if let Some(j) = jobs.first() {
         ui.horizontal(|ui| {
-            busy_mark(ui, 18.0);
+            busy_mark(ui, 14.0);
             ui.label(
                 RichText::new(format!(
                     "{:.0} %  ETA {}",
                     j.progress * 100.0,
                     eta_text(j.eta)
                 ))
-                .size(18.0)
                 .strong(),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .button(RichText::new("▾").size(18.0))
+                    .button(RichText::new("▾"))
                     .on_hover_text("Show details")
                     .clicked()
                 {
@@ -494,7 +493,7 @@ fn collapsed_body(
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .button(RichText::new("▾").size(18.0))
+                    .button(RichText::new("▾"))
                     .on_hover_text("Show details")
                     .clicked()
                 {
@@ -504,7 +503,7 @@ fn collapsed_body(
         });
     }
     for n in notices {
-        notice_row(ui, n, actions, dark, 15.0);
+        notice_row(ui, n, actions, dark);
     }
 }
 
@@ -517,14 +516,14 @@ fn expanded_body(
 ) {
     ui.horizontal(|ui| {
         if jobs.is_empty() {
-            ui.label(RichText::new("Finished").size(20.0).strong());
+            ui.label(RichText::new("Finished").strong());
         } else {
-            busy_mark(ui, 22.0);
-            ui.label(RichText::new("Working…").size(20.0).strong());
+            busy_mark(ui, 14.0);
+            ui.label(RichText::new("Working…").strong());
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .button(RichText::new("▴").size(18.0))
+                .button(RichText::new("▴"))
                 .on_hover_text("Collapse to one line")
                 .clicked()
             {
@@ -534,20 +533,22 @@ fn expanded_body(
     });
     if let Some(j) = jobs.first() {
         ui.add_space(4.0);
-        ui.add(egui::Label::new(RichText::new(&j.label).size(22.0).strong()).truncate());
+        ui.add(egui::Label::new(RichText::new(&j.label).strong()).truncate());
         ui.add(
             egui::ProgressBar::new(j.progress)
-                .desired_height(30.0)
+                .desired_height(18.0)
                 .desired_width(ui.available_width())
-                .text(RichText::new(format!("{:.0} %", j.progress * 100.0)).size(20.0)),
+                .text(RichText::new(format!("{:.0} %", j.progress * 100.0))),
         );
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("Elapsed {}", fmt_duration(j.elapsed))).size(18.0));
-            ui.add_space(16.0);
-            ui.label(RichText::new(format!("ETA {}", eta_text(j.eta))).size(18.0));
+            ui.label(RichText::new(format!(
+                "Elapsed {}",
+                fmt_duration(j.elapsed)
+            )));
+            ui.add_space(12.0);
+            ui.label(RichText::new(format!("ETA {}", eta_text(j.eta))));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let stop = egui::Button::new(RichText::new("Stop").size(18.0))
-                    .min_size(egui::vec2(90.0, 30.0));
+                let stop = egui::Button::new("Stop");
                 if ui.add(stop).clicked() {
                     actions.push(BusyAction::Stop(j.id));
                 }
@@ -566,20 +567,20 @@ fn expanded_body(
                         actions.push(BusyAction::Stop(o.id));
                     }
                     ui.label(format!("ETA {}", eta_text(o.eta)));
-                    ui.add(egui::Label::new(RichText::new(&o.label).size(15.0)).truncate());
+                    ui.add(egui::Label::new(RichText::new(&o.label)).truncate());
                 });
             });
         }
         let more = jobs.len().saturating_sub(1 + MAX_EXTRA_ROWS);
         if more > 0 {
-            ui.label(RichText::new(format!("and {more} more")).size(15.0).weak());
+            ui.label(RichText::new(format!("and {more} more")).weak());
         }
     }
     if !notices.is_empty() {
         ui.add_space(6.0);
     }
     for n in notices {
-        notice_row(ui, n, actions, dark, 18.0);
+        notice_row(ui, n, actions, dark);
     }
 }
 
@@ -604,7 +605,7 @@ fn busy_mark(ui: &mut egui::Ui, size: f32) {
 
 /// One finish notice: its text or × dismisses it (the full text on hover, also with the
 /// tooltips off: a long error is cut).
-fn notice_row(ui: &mut egui::Ui, n: &Notice, actions: &mut Vec<BusyAction>, dark: bool, size: f32) {
+fn notice_row(ui: &mut egui::Ui, n: &Notice, actions: &mut Vec<BusyAction>, dark: bool) {
     let (fill, mark) = notice_colors(&n.finish, dark);
     egui::Frame::new()
         .fill(fill)
@@ -619,7 +620,7 @@ fn notice_row(ui: &mut egui::Ui, n: &Notice, actions: &mut Vec<BusyAction>, dark
                     }
                     let text = format!("{mark} {}", n.text());
                     let r = ui.add(
-                        egui::Label::new(RichText::new(&text).size(size).strong())
+                        egui::Label::new(RichText::new(&text).strong())
                             .truncate()
                             .sense(egui::Sense::click()),
                     );
@@ -792,7 +793,7 @@ mod tests {
     fn panel_width_fits_narrow_windows() {
         assert_eq!(panel_width(false, 1280.0), PANEL_W);
         assert_eq!(panel_width(true, 1280.0), COLLAPSED_W);
-        assert_eq!(panel_width(false, 400.0), 360.0);
+        assert_eq!(panel_width(false, 330.0), 290.0);
         assert_eq!(panel_width(true, 300.0), 260.0);
         assert_eq!(panel_width(false, 50.0), 120.0);
     }

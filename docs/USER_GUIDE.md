@@ -36,7 +36,7 @@ Shortcuts are written for macOS. On Linux and Windows, ⌘ is Ctrl and ⌥ is Al
   its window.
 * **Long operations run in the background.** The status bar shows progress and a **Stop**
   button (with **Options ▸ Busy indicator** on, an operation that runs longer than a
-  second also gets a large [busy indicator](#busy-indicator)); the interface stays
+  second also gets a [busy indicator](#busy-indicator)); the interface stays
   responsive.
 * **Markers are the input.** The V markers (time) and H markers (frequency) of the active
   window are the input of every function. Buttons that need markers are disabled until you
@@ -580,10 +580,10 @@ other open files. **Options ▸ Colour windows by file** turns the colours off.
 default, remembered between runs) make long operations easy to follow from another desk.
 
 With **Busy indicator** on, an operation that runs in the background for more than a second
-(I/Q → Real, Resample, a phase detector, ISD corrector, opening a large file…) gets a large
-panel floating over the windows, centred at the top of the main window and readable from
-across the room: the operation's name, a wide progress bar with the percentage, the
-**Elapsed** time, the **ETA** and a large **Stop** button. The ETA is the remaining time at
+(I/Q → Real, Resample, a phase detector, ISD corrector, opening a large file…) gets a
+panel floating over the windows, centred at the top of the main window, in the normal font size:
+the operation's name, a wide progress bar with the percentage, the
+**Elapsed** time, the **ETA** and a **Stop** button. The ETA is the remaining time at
 the average speed so far, smoothed so it does not jump; it shows `—` during the first 3
 seconds and while the operation has not yet made 2 % of progress. Several operations at once
 are listed under the main one (up to three, then "and N more"), each with its own Stop. The
