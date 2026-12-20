@@ -3106,7 +3106,7 @@ impl PhasePlaneWin {
                 let mut t = format!(
                     "Br = {:.4} Bd\n{}, EVM {:.2} %, S/N {:.2} dB\ncarrier {} \
                      ({:.2})\nclock {} ({:.1} dB)\nsymbols {}",
-                    st.final_br,
+                    st.tracked_br,
                     mer_text(st.mer_db, st.mer_floor),
                     st.evm_pct,
                     st.snr_db,
@@ -3469,6 +3469,8 @@ mod isd_e_tests;
 mod p11x_tester_tests;
 #[cfg(test)]
 mod p12t_pll_tests;
+#[cfg(test)]
+mod p13x_tester_tests;
 #[cfg(test)]
 mod p49t_tester_tests;
 #[cfg(test)]

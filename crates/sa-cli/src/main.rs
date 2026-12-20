@@ -312,7 +312,10 @@ struct DemodArgs {
     /// Write the learned probe (--learn-probe) as JSON, for --probe FILE.
     #[arg(long = "save-probe", value_name = "FILE", requires = "learn_probe")]
     save_probe: Option<PathBuf>,
-    /// Print the result as JSON.
+    /// Print the result as JSON. Br: "final … Br" (`stats.final_br`) is the mean strobe
+    /// rate of the whole run (the time mapping and the ISD use it); "tracked: … BR"
+    /// (`tracked.br`, `stats.tracked_br`) is the value the app's BR field shows after the
+    /// run, the clock's running mean after its pull-in.
     #[arg(long)]
     json: bool,
 }
@@ -2098,7 +2101,6 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
             "truncated": r.truncated,
             "warnings": warnings,
             "hint": if a.isd.is_empty() { phaseplane::isd_hint(&r, true) } else { None },
-            // SA's tracked Carrier / BR fields: entered → final values of the loops.
             "equalizer": r.eq.as_ref().map(eq_json),
             "learned_probe": learned.map(|l| serde_json::json!({
                 "symbols": l.probe.known(),
@@ -2109,13 +2111,16 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
                 "dropped": l.dropped,
                 "probe": l.probe,
             })),
+            // SA's tracked Carrier / BR fields: entered → the values left after the run (the
+            // BR the clock's running mean, as the app's field: `stats.tracked_br`; the whole
+            // run's mean strobe rate is `stats.final_br`).
             "tracked": {
                 "entered_carrier_hz": dp.carrier,
                 "entered_br": dp.br,
                 "carrier_hz": st.final_carrier_hz,
-                "br": st.final_br,
+                "br": st.tracked_br,
                 "carrier_delta_hz": st.final_carrier_hz - dp.carrier,
-                "br_delta_ppm": (st.final_br / dp.br - 1.0) * 1e6,
+                "br_delta_ppm": (st.tracked_br / dp.br - 1.0) * 1e6,
             },
         });
         writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
@@ -2179,6 +2184,8 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
         st.clock_lock_db,
         dp.pll.name()
     )?;
+    // Br: the whole run's mean strobe rate (the time mapping, the ISD); the "tracked" line
+    // below shows the app's BR field (the clock's running mean after its pull-in).
     writeln!(
         out,
         "  final Fc {:.4} Hz{}, Br {:.6} Bd",
@@ -2195,8 +2202,8 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
         st.final_carrier_hz,
         st.final_carrier_hz - dp.carrier,
         dp.br,
-        st.final_br,
-        (st.final_br / dp.br - 1.0) * 1e6
+        st.tracked_br,
+        (st.tracked_br / dp.br - 1.0) * 1e6
     )?;
     // The PhasePlane's hint: the clock is known here (--br is entered).
     if let Some(h) = phaseplane::isd_hint(&r, true)

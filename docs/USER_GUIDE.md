@@ -1091,6 +1091,29 @@ warning says when (1 + α)·Br is wider than Fd (the band edges overlap). A **re
 keeps the limit Fd/2: its band 0…Fd/2 cannot hold more, and converting it to I/Q does not
 widen it ("Br … is above half the sample rate … of this real record").
 
+**Tracked BR.** With the clock recovery on, the BR field of a running PhasePlane follows
+the clock loop. While the loop pulls in (from a BR 0.1 % off: about 400 symbols at Medium,
+12 000 at Slow) it shows the loop's own estimate; then it shows the mean symbol rate of the
+strobes since then, over at most the last 65 536 (Slow), 32 768 (Medium), 16 384 (Quick) or
+8 192 (Hard) symbols, while the timing itself keeps following the signal (the loops are
+unchanged; only the shown value is averaged). In time, at Slow: about
+27 s at 2400 Bd, 3.6 min at 300 Bd, 22 min at 50 Bd (Medium half of it, Quick a quarter,
+Hard an eighth; the pull-in before it at Slow: 5 s, 40 s, 4 min). On HF multipath the
+channel's delay moves the timing by whole symbols within a second, which the loop's
+estimate took for a rate change: on a STANAG 4285 record (2400 Bd) the BR now stays within
+about ±0.15 Hz at Slow and Medium, ±0.2 Hz at Quick and ±0.3 Hz at Hard after the first
+10 s, where it swung by ±1…5 Hz (Hard up to ±28 Hz) before. Use Slow or Medium for a BR
+reading: on a weak or distorted signal (MER under about 7 dB without the equalizer) the
+wide clock loops of Quick and Hard slip symbols now and then, and the mean rate shows it
+(up to ±0.6 Hz at Quick, ±10 Hz at Hard on that record). The window starts over at Start, at a
+NonStop pass, when the equalizer restarts and on a burst 10 dB over a noise lead-in. A BR
+that really changes within a record is shown late (half of a step once as much time has
+passed since the step as from the pull-in to it, at most about 0.7 × the window): Break and
+Start again on it. After the run the field keeps the window's last value. `sa demod psk|qam` prints
+the same value in its `tracked: … BR a -> b` line (JSON `tracked.br`, `stats.tracked_br`);
+its `final … Br` line (`stats.final_br`) is the mean symbol rate of the whole run, pull-in
+included, which the time mapping and the ISD corrector use.
+
 **PLL speeds.** As in SA, the four buttons only change the bandwidth of the second-order
 carrier loop (and here also of the clock loop and the AGC): carrier `B_n·T` 0.002 (Slow),
 0.01 (Medium), 0.04 (Quick), 0.16 (**Hard**, 4× Quick as in SA). Hard follows a fast
