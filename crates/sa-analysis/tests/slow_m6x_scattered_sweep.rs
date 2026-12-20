@@ -9,9 +9,11 @@
 //!   QPSK, noise, 20 / 150 channels without pilots at 0 / 10 / 30 dB;
 //! - a gap of data-only carriers in the pilot span, 20 seeds: never marked;
 //! - a short noisy record like ANgazu's HF modem record (285 symbols, 0 dB): the pilot
-//!   carriers inside the reported span kept (≤ 6 dropped over 20 records × 36 carriers;
+//!   carriers inside the reported span kept (≤ 2 dropped over 20 records × 36 carriers;
 //!   before the lattice bins left out of the channels by the occupancy test were tried, 18
-//!   were dropped, all of them such bins).
+//!   were dropped, all of them such bins; 3 seeds in `m6x_scattered_lattices.rs`);
+//! - gaps of one and two data-only lattice carriers, 20 seeds × 285 symbols / 0 dB and
+//!   600 symbols / 15 dB × with and without partly coherent data: never marked.
 
 #[path = "m6x_scattered_common/mod.rs"]
 mod common;
@@ -244,24 +246,35 @@ fn slow_short_noisy_record_keeps_in_span_carriers() {
     let mut dropped = Vec::new();
     let mut detected = 0;
     for seed in 0..20u64 {
-        let mut c = Case::hf(285, 700 + seed);
-        c.snr = 0.0;
-        let ch = c.analyse();
-        let Some(s) = ch.scattered.as_ref() else {
-            continue;
-        };
-        detected += 1;
-        let lo = s.carriers.iter().map(|x| x.0).min().unwrap();
-        let hi = s.carriers.iter().map(|x| x.0).max().unwrap();
-        let f = false_carriers(&c, &ch);
-        assert!(f.is_empty(), "seed {seed}: false carriers {f:?}");
-        for b in c.pilot_carriers() {
-            if b > lo && b < hi && !s.carriers.iter().any(|x| x.0 == b) {
-                dropped.push((seed, b));
-            }
+        if let Some(d) = short_noisy_dropped(seed).unwrap() {
+            detected += 1;
+            dropped.extend(d.into_iter().map(|b| (seed, b)));
         }
     }
     eprintln!("detected {detected}/20, in-span carriers dropped {dropped:?}");
     assert!(detected >= 19, "detected {detected}/20");
-    assert!(dropped.len() <= 6, "{} dropped: {dropped:?}", dropped.len());
+    assert!(dropped.len() <= 2, "{} dropped: {dropped:?}", dropped.len());
+}
+
+/// Gaps of one and two data-only lattice carriers between pilot carriers (the bridging
+/// marks a single weak carrier between two marked ones): never marked, at 285 symbols /
+/// 0 dB and 600 symbols / 15 dB, with and without partly coherent data.
+#[test]
+fn slow_narrow_gap_sweep() {
+    let mut fails = Vec::new();
+    for gap in [vec![45i64], vec![43, 45]] {
+        for (symbols, snr) in [(285usize, 0.0), (600, 15.0)] {
+            for bias in [0.0, 1.3] {
+                for seed in 0..20u64 {
+                    let m = gap_marks(symbols, snr, bias, &gap, 800 + seed);
+                    if !m.is_empty() {
+                        fails.push(format!(
+                            "gap {gap:?} {symbols} sym {snr} dB bias {bias} seed {seed}: {m:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{} records: {fails:#?}", fails.len());
 }

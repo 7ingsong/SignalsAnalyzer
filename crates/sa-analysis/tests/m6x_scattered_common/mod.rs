@@ -416,3 +416,46 @@ pub fn false_carriers(case: &Case, ch: &ChannelAnalysis) -> Vec<(i64, usize)> {
         })
         .collect()
 }
+
+/// A short noisy record like ANgazu's HF modem record (the HF layout, 285 symbols, 0 dB),
+/// noise and data seed `700 + seed`: `None` when the pattern is not found, else the
+/// transmitted pilot carriers inside the reported span that are not reported; `Err` with
+/// any reported carrier that is not a transmitted pilot carrier at its phase.
+pub fn short_noisy_dropped(seed: u64) -> Result<Option<Vec<i64>>, String> {
+    let mut c = Case::hf(285, 700 + seed);
+    c.snr = 0.0;
+    let ch = c.analyse();
+    let Some(s) = ch.scattered.as_ref() else {
+        return Ok(None);
+    };
+    let f = false_carriers(&c, &ch);
+    if !f.is_empty() {
+        return Err(format!("seed {seed}: false carriers {f:?}"));
+    }
+    let lo = s.carriers.iter().map(|x| x.0).min().unwrap_or(0);
+    let hi = s.carriers.iter().map(|x| x.0).max().unwrap_or(0);
+    Ok(Some(
+        c.pilot_carriers()
+            .into_iter()
+            .filter(|&b| b > lo && b < hi && !s.carriers.iter().any(|x| x.0 == b))
+            .collect(),
+    ))
+}
+
+/// The HF layout with data-only carriers `gap` in the pilot span (`symbols`, `snr` dB, data
+/// bias `bias` after the pilots, seed `seed`): the reported carriers in the gap.
+pub fn gap_marks(symbols: usize, snr: f64, bias: f64, gap: &[i64], seed: u64) -> Vec<(i64, usize)> {
+    let mut c = Case::hf(symbols, seed);
+    c.gap = gap.to_vec();
+    c.snr = snr;
+    c.bias = bias;
+    c.analyse()
+        .scattered
+        .map(|s| {
+            s.carriers
+                .into_iter()
+                .filter(|x| gap.contains(&x.0))
+                .collect()
+        })
+        .unwrap_or_default()
+}

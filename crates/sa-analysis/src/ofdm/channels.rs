@@ -2044,23 +2044,14 @@ impl ChannelAnalysis {
         }
         // O-43: bins between the first and the last channel that the occupancy test left out
         // (a weak pilot carrier of a noisy record): marked as lattice carriers inside the
-        // pilots' span when they pass the same tests, never used to find the lattice.
-        let holes: Vec<(i64, Vec<C64>)> =
-            match (self.channel_bins.first(), self.channel_bins.last()) {
-                (Some(&lo), Some(&hi)) => (lo..=hi)
-                    .filter(|b| !self.channel_bins.contains(b) && !skip.contains(b))
-                    .map(|b| {
-                        (
-                            b,
-                            self.channel(b)
-                                .into_iter()
-                                .map(|v| unit_pow(v, 1))
-                                .collect(),
-                        )
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
+        // pilots' span when they pass the floor test, never used to find the lattice. Only
+        // the bins here; their values are read once a bin is in the span on the lattice.
+        let holes: Vec<i64> = match (self.channel_bins.first(), self.channel_bins.last()) {
+            (Some(&lo), Some(&hi)) => (lo..=hi)
+                .filter(|b| !self.channel_bins.contains(b) && !skip.contains(b))
+                .collect(),
+            _ => Vec::new(),
+        };
         for p in 2..=MAX_SCATTER_CYCLE {
             let n = self.nsym / p;
             if n < SCATTER_MIN_SYMBOLS {
@@ -2101,7 +2092,20 @@ impl ChannelAnalysis {
                 let mut phs: Vec<usize> = Vec::new();
                 // Lattice bins of the span that the occupancy test left out of the channels
                 // (a weak pilot carrier of a noisy record) are tried as well.
-                let mut span: Vec<&(i64, Vec<C64>)> = cand.iter().chain(&holes).collect();
+                let hole_vals: Vec<(i64, Vec<C64>)> = holes
+                    .iter()
+                    .filter(|&&b| b > lo && b < hi && l.phase_of(b, p).is_some())
+                    .map(|&b| {
+                        (
+                            b,
+                            self.channel(b)
+                                .into_iter()
+                                .map(|v| unit_pow(v, 1))
+                                .collect(),
+                        )
+                    })
+                    .collect();
+                let mut span: Vec<&(i64, Vec<C64>)> = cand.iter().chain(&hole_vals).collect();
                 span.sort_by_key(|c| c.0);
                 for (b, w) in span {
                     if *b < lo || *b > hi {

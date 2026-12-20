@@ -22,7 +22,12 @@
 //! coherent one (≥ 0.35) by more than 3σ₀ ([`bridge_weak`]: a faded pilot carrier of a short
 //! noisy record); lattice bins of the span that the occupancy test left out of the channels
 //! are marked when they pass the max(3σ₀, 0.2) test (never bridged, never used to find or
-//! accept the lattice). The
+//! accept the lattice). Such holes pass on that floor test alone, so their false-mark rate
+//! grows with the number of empty lattice bins in the span (none in 1920 empty gap bins of
+//! the HF layout at 285 / 600 symbols, 0 / 15 dB). A marked carrier must have its most
+//! coherent phase at the lattice's, and a lattice carrier coherent in every phase (≥ 0.35)
+//! and from symbol to symbol (≥ 0.5) is not marked (a continuous pilot too noisy for the
+//! fixed-pilot test below). The
 //! best lattice is accepted when it marks at least max(4, 10 % of the channels) carriers and,
 //! over its span, the mean pilot coherence is ≥ 0.35, ≥ 70 % of them have their highest coherence
 //! at the lattice's phase, the mean contrast is ≥ 0.15 and both the mean pilot coherence over
@@ -50,7 +55,7 @@ use serde::Serialize;
 
 use super::{
     ChannelAnalysis, MAX_SCATTER_CYCLE, Pilot, SCATTER_MIN_SYMBOLS, ScatteredPilots, c64,
-    coherence, lag_coherence,
+    coherence, lag_coherence, unit_pow,
 };
 
 /// Largest carrier step (bins between pilot carriers) of the pooled lattice search.
@@ -158,6 +163,23 @@ pub(super) fn bridge_weak(members: &[(i64, f64, bool)], step: i64, tau: f64, mar
         }
         i = j;
     }
+}
+
+/// A lattice carrier of a pooled lattice's span (or a hole in it) in [`bridge_weak`]'s
+/// marking.
+struct SpanCarrier {
+    bin: i64,
+    /// Coherence of the lattice phase over the mean of the other phases.
+    contrast: f64,
+    /// The lattice phase is the most coherent one.
+    top: bool,
+    phase: usize,
+    /// Coherence of the lattice phase.
+    coherence: f64,
+    /// Index in the candidates; `None` for a bin the occupancy test left out of the channels.
+    idx: Option<usize>,
+    /// Every phase ≥ [`LATTICE_MIN_COHERENCE`] and lag-1 coherence ≥ [`LATTICE_FIXED_LAG1`].
+    fixed_like: bool,
 }
 
 /// Inverse of `a` modulo `p` (`None` when not coprime).
@@ -324,7 +346,7 @@ impl ChannelAnalysis {
     pub(super) fn search_lattice(
         &self,
         cand: &[(i64, Vec<C64>)],
-        holes: &[(i64, Vec<C64>)],
+        holes: &[i64],
         need: usize,
     ) -> Option<(ScatteredPilots, Vec<Pilot>)> {
         if cand.len() < need.max(2) {
@@ -415,64 +437,74 @@ impl ChannelAnalysis {
             // carriers that stand out (a data carrier in a gap of the pilots is not marked).
             let members = &all[ta..tb];
             let floor = mark_floor(n);
-            // (bin, contrast, most coherent at the lattice phase, phase, coherence, member
-            // index or None for a hole), in bin order.
-            let contrast = |c: &[f64], s: usize| {
-                (
-                    c[s] - (c.iter().sum::<f64>() - c[s]) / (p - 1) as f64,
-                    (0..p).all(|t| t == s || c[t] < c[s]),
-                )
+            // The lattice carriers of the span and the holes in it, in bin order.
+            let lag_p = |w: &[C64]| -> Vec<f64> {
+                (0..p)
+                    .map(|t| {
+                        let sub: Vec<C64> = w.iter().skip(t).step_by(p).copied().collect();
+                        lag_coherence(&sub, 1).0
+                    })
+                    .collect()
             };
-            let mut span: Vec<(i64, f64, bool, usize, f64, Option<usize>)> = members
+            let span_carrier = |bin: i64, c: &[f64], w: &[C64], s: usize, idx: Option<usize>| {
+                SpanCarrier {
+                    bin,
+                    contrast: c[s] - (c.iter().sum::<f64>() - c[s]) / (p - 1) as f64,
+                    top: (0..p).all(|t| t == s || c[t] < c[s]),
+                    phase: s,
+                    coherence: c[s],
+                    idx,
+                    // Coherent in every phase and from symbol to symbol: a continuous pilot
+                    // (one too noisy for the fixed-pilot test below), not a scattered one.
+                    fixed_like: c.iter().all(|&v| v >= LATTICE_MIN_COHERENCE)
+                        && lag_coherence(w, 1).0 >= LATTICE_FIXED_LAG1,
+                }
+            };
+            let mut span: Vec<SpanCarrier> = members
                 .iter()
-                .map(|&(i, s)| {
-                    let (x, top) = contrast(&cs[i], s);
-                    (cand[i].0, x, top, s, cs[i][s], Some(i))
-                })
+                .map(|&(i, s)| span_carrier(cand[i].0, &cs[i], &cand[i].1, s, Some(i)))
                 .collect();
             if let (Some(&(ia, _)), Some(&(ib, _))) = (members.first(), members.last()) {
-                for (b, w) in holes {
-                    if *b <= cand[ia].0 || *b >= cand[ib].0 || (b - r).rem_euclid(g) != 0 {
+                for &b in holes {
+                    if b <= cand[ia].0 || b >= cand[ib].0 || (b - r).rem_euclid(g) != 0 {
                         continue;
                     }
-                    let s = (s0 + sigma * (b - r).div_euclid(g)).rem_euclid(pi) as usize;
-                    let c: Vec<f64> = (0..p)
-                        .map(|t| {
-                            let sub: Vec<C64> = w.iter().skip(t).step_by(p).copied().collect();
-                            lag_coherence(&sub, 1).0
-                        })
+                    let w: Vec<C64> = self
+                        .channel(b)
+                        .into_iter()
+                        .map(|v| unit_pow(v, 1))
                         .collect();
-                    let (x, top) = contrast(&c, s);
-                    span.push((*b, x, top, s, c[s], None));
+                    let s = (s0 + sigma * (b - r).div_euclid(g)).rem_euclid(pi) as usize;
+                    span.push(span_carrier(b, &lag_p(&w), &w, s, None));
                 }
-                span.sort_by_key(|m| m.0);
+                span.sort_by_key(|m| m.bin);
             }
             let mut mk: Vec<bool> = span
                 .iter()
-                .map(|m| (m.5.is_some() || m.2) && m.1 > floor)
+                .map(|m| m.top && !m.fixed_like && m.contrast > floor)
                 .collect();
             // Bridged only channels whose lattice phase is coherent enough for a pilot.
             let info: Vec<(i64, f64, bool)> = span
                 .iter()
                 .map(|m| {
-                    (
-                        m.0,
-                        m.1,
-                        m.2 && m.5.is_some() && m.4 >= BRIDGE_MIN_COHERENCE,
-                    )
+                    let eligible = m.top
+                        && !m.fixed_like
+                        && m.idx.is_some()
+                        && m.coherence >= BRIDGE_MIN_COHERENCE;
+                    (m.bin, m.contrast, eligible)
                 })
                 .collect();
             bridge_weak(&info, g, tau, &mut mk);
             let marked: Vec<usize> = span
                 .iter()
                 .zip(&mk)
-                .filter_map(|(m, k)| if *k { m.5 } else { None })
+                .filter_map(|(m, k)| if *k { m.idx } else { None })
                 .collect();
             let marked_holes: Vec<(i64, usize, f64)> = span
                 .iter()
                 .zip(&mk)
-                .filter(|(m, k)| **k && m.5.is_none())
-                .map(|(m, _)| (m.0, m.3, m.4))
+                .filter(|(m, k)| **k && m.idx.is_none())
+                .map(|(m, _)| (m.bin, m.phase, m.coherence))
                 .collect();
             let nm = members.len();
             if marked.len() < need.max(LATTICE_MIN_CARRIERS) {
