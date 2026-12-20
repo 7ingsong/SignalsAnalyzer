@@ -751,7 +751,8 @@ and |z| for I/Q signals) with:
   its Hz scale. The RRC is 16 symbols long, 4/α symbols for α below 0.2 (a small α has long
   tails: the filter is slower and its transients at the ends of the record longer). It needs
   at most 4096 samples per symbol: a lower Br is refused ("Br too low for this sample rate:
-  resample (decimate) first"). The filter type, α and both values are kept in sessions;
+  resample (decimate) first"). Its Br goes up to Fd/2 on a real record and up to 0.8·Fd on an
+  I/Q record (the complex band −Fd/2…Fd/2 holds the filter's ±(1 + α)·Br/2; when (1 + α)·Br is wider than Fd the filter folds: `⚠ band > Fd` appears next to the row, and `sa op rrc` warns). The filter type, α and both values are kept in sessions;
 * the **back** icon (↩) next to ▶LPF / ▶RRC: *Back to the signal before the filter* — raises
   the window of the signal before the WF processing (LPF / RRC / HPF / Copy made here; every
   filter opened a new window, nothing is undone). While a CCF is drawn over the signal the
@@ -1076,6 +1077,19 @@ PLL Slow / Medium / Quick / Hard; RRC α; clock sync and a manual clock phase; e
 Offset off / OQPSK / auto (with confidence); AFC; **NonStop** (continuous: loop the display, demodulate in two passes) with **AutoReset** (reset the generators and PLL before each pass).
 A new window opens as in SA: NonStop on, RRC off (α 0.5 when switched on), Points 2000,
 n-Ary 2 unless the document's parameters give one, Contrast 80; a session keeps its own values.
+
+**Br above half the sample rate (I/Q records).** On an I/Q (complex) record the signal may
+take the whole band −Fd/2…Fd/2, so its Br may be above Fd/2: PhasePlane (and the ISD
+corrector, the quality curve, `sa demod psk|qam`) accepts Br up to **0.8·Fd** there (38 400 Bd
+at 48 kHz): the occupied band (1 + α)·Br fits in Fd up to α = 0.25. Below 2 samples per
+symbol the matched filter runs on a copy upsampled by an integer factor (×3 at 24 000 Bd,
+×4 at 38 400 Bd), so the loops see at least 4 samples per symbol; the times, markers, bits,
+MER, Br and carrier stay those of the record, and the result is that of the same signal at
+twice the rate (synthetic BPSK / QPSK / OQPSK at 24 000…34 000 Bd, 48 kHz: the MER within
+0.12 dB of 96 kHz, the same bits). No need to convert I/Q → Real first. With RRC on, a
+warning says when (1 + α)·Br is wider than Fd (the band edges overlap). A **real** record
+keeps the limit Fd/2: its band 0…Fd/2 cannot hold more, and converting it to I/Q does not
+widen it ("Br … is above half the sample rate … of this real record").
 
 **PLL speeds.** As in SA, the four buttons only change the bandwidth of the second-order
 carrier loop (and here also of the clock loop and the AGC): carrier `B_n·T` 0.002 (Slow),

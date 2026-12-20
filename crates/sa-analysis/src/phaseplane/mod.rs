@@ -7,7 +7,9 @@
 //!    every 4096 samples), filtered by the matched **RRC** filter (P-14, roll-off α, 16
 //!    symbols, unit DC gain) — or, with RRC off, a Kaiser low-pass of ±1.15·Br — with the
 //!    zero-phase FFT overlap-save FIR of `sa-dsp`, and decimated by an integer `D` so that
-//!    8…16 samples per symbol remain (fewer if the record has fewer). Real input needs no
+//!    8…16 samples per symbol remain (fewer if the record has fewer; an I/Q record with
+//!    fewer than 2, Br above Fd/2 up to 0.8·Fd, is upsampled by an integer `L` inside the
+//!    filter to at least 4 — [`upsampling`], P-11). Real input needs no
 //!    analytic signal: the image at −2·Fc is in the stopband as long as the band does not
 //!    touch 0 Hz. The fragment is processed in chunks of 2²⁰ input samples, so memory does
 //!    not grow with the record.
@@ -490,6 +492,18 @@ impl DemodParams {
                 (1.0 + a) * self.br / 2.0
             ));
         }
+        let sr = sig.info.sample_rate;
+        if let Some(a) = self.rrc
+            && sig.info.kind == sa_core::SignalKind::Complex
+            && (1.0 + a) * self.br > sr
+        {
+            w.push(format!(
+                "the occupied band (1+α)·Br = {:.1} Hz is wider than the sample rate \
+                 ({:.1} Hz): the band edges of this I/Q record overlap (aliased)",
+                (1.0 + a) * self.br,
+                sr
+            ));
+        }
         if let Some(why) = self.eq_unavailable() {
             w.push(format!("Equalizer off: {why}"));
         } else if self.eq.enabled
@@ -522,11 +536,25 @@ impl DemodParams {
         if !(self.br.is_finite() && self.br > 0.0) {
             return Err("set Br (symbol rate) first".into());
         }
-        if self.br > sr / 2.0 {
+        if sig.info.kind == sa_core::SignalKind::Real {
+            if self.br > sr / 2.0 {
+                return Err(format!(
+                    "Br {} Bd is above half the sample rate ({} Hz) of this real record: its \
+                     band 0…{} Hz cannot hold the signal (converting it to I/Q does not \
+                     widen it; record at a higher rate, or open the original I/Q record)",
+                    self.br,
+                    sr / 2.0,
+                    sr / 2.0
+                ));
+            }
+        } else if self.br > MAX_BR_IQ * sr {
             return Err(format!(
-                "Br {} Bd is above half the sample rate ({} Hz)",
+                "Br {} Bd is above {} Bd, the limit for an I/Q record at {} Hz ({}·Fd: the \
+                 occupied band (1 + α)·Br must fit in the sample rate)",
                 self.br,
-                sr / 2.0
+                MAX_BR_IQ * sr,
+                sr,
+                MAX_BR_IQ
             ));
         }
         if !self.carrier.is_finite() {
@@ -681,6 +709,34 @@ pub struct Symbol {
     pub freq_hz: f32,
 }
 
+/// Highest symbol rate PhasePlane accepts on an I/Q (complex) input, as a fraction of the
+/// sample rate (P-11). The complex band −Fd/2…Fd/2 holds a signal whose occupied band
+/// `(1 + α)·Br` is at most Fd: Br up to Fd/(1 + α), 0.8·Fd for α = 0.25 (0.74·Fd for
+/// α = 0.35); the loops and the matched filter run on an upsampled copy
+/// ([`FrontEnd::for_input`]). A real input keeps the limit Fd/2 (its band 0…Fd/2 cannot hold
+/// more; converting it to I/Q does not widen it).
+pub const MAX_BR_IQ: f64 = 0.8;
+
+/// An I/Q input with fewer samples per symbol than this is upsampled by the front-end
+/// ([`upsampling`]).
+pub const UPSAMPLE_BELOW_SPS: f64 = 2.0;
+
+/// Samples per symbol the upsampled front-end gives at least ([`upsampling`]).
+pub const UPSAMPLED_MIN_SPS: f64 = 4.0;
+
+/// Integer upsampling factor of the front-end for sample rate `sr`, symbol rate `br` and a
+/// `real` or I/Q input: 1 for a real input or at least [`UPSAMPLE_BELOW_SPS`] samples per
+/// symbol, else the smallest `L` with `L·sr/br ≥` [`UPSAMPLED_MIN_SPS`] (Br = 0.8·Fd → 4,
+/// 5 samples per symbol; Br = Fd/2 + ε → 3).
+pub fn upsampling(sr: f64, br: f64, real: bool) -> usize {
+    let sps = sr / br;
+    if real || !(sps.is_finite() && sps > 0.0) || sps >= UPSAMPLE_BELOW_SPS {
+        1
+    } else {
+        ((UPSAMPLED_MIN_SPS / sps).ceil() as usize).clamp(1, 16)
+    }
+}
+
 /// Matched filter, mixer and decimator (see the module docs).
 #[derive(Debug)]
 pub struct FrontEnd {
@@ -688,6 +744,9 @@ pub struct FrontEnd {
     sr: f64,
     carrier: f64,
     decim: usize,
+    /// Integer upsampling factor `L` ahead of the filter (1 unless an I/Q input has fewer
+    /// than [`UPSAMPLE_BELOW_SPS`] samples per symbol, see [`upsampling`]).
+    up: usize,
     br: f64,
 }
 
@@ -700,19 +759,37 @@ impl FrontEnd {
 
     /// [`FrontEnd::new`] for a real (`real = true`) or complex input. With RRC off a real
     /// input's wide low-pass stays below its image at −2·Fc ([`wide_lowpass_taps_real`]).
+    ///
+    /// An I/Q input with fewer than [`UPSAMPLE_BELOW_SPS`] samples per symbol (Br above
+    /// Fd/2 up to [`MAX_BR_IQ`]·Fd, P-11) is upsampled by the integer [`upsampling`] factor
+    /// `L` inside the filter (zero-stuffing, the filter at `L·Fd` both interpolates and
+    /// matches): the synchronizer then sees at least 4 samples per symbol. The factor depends
+    /// only on `sr`, `br` and `real`, so the wide front-end of the AFC's cyclic check stays
+    /// aligned with the matched one.
     pub fn for_input(sr: f64, carrier: f64, br: f64, rrc: Option<f64>, real: bool) -> FrontEnd {
-        let sps_in = sr / br;
+        let up = upsampling(sr, br, real);
+        let fr = sr * up as f64;
+        let sps_in = fr / br;
         let decim = ((sps_in / 8.0).floor() as usize).max(1);
         let taps = match rrc {
             Some(a) => fir::rrc_taps(sps_in, a, RRC_SPAN),
             None if real => wide_lowpass_taps_real(sr, br, carrier),
+            None if up > 1 => {
+                // The images of the zero-stuffing start beyond ±Fd/2: the wide low-pass
+                // (±2.5·Br, wider than the record's band here) is cut to ±0.45·Fd with its
+                // stop band from ±Fd/2 — the whole I/Q band but its edges passes.
+                lowpass_odd((2.5 * br).min(0.45 * sr), (0.1 * sr).min(br), fr)
+            }
             None => wide_lowpass_taps(sr, br),
         };
+        // Zero-stuffing leaves the in-band amplitude at 1/L: the taps' DC gain L restores it.
+        let taps: Vec<f64> = taps.iter().map(|t| t * up as f64).collect();
         FrontEnd {
             fir: Fir::from_real(&taps),
             sr,
             carrier,
             decim,
+            up,
             br,
         }
     }
@@ -722,9 +799,14 @@ impl FrontEnd {
         self.decim
     }
 
+    /// Upsampling factor ahead of the filter (1: none).
+    pub fn upsampling(&self) -> usize {
+        self.up
+    }
+
     /// Output sample rate.
     pub fn out_rate(&self) -> f64 {
-        self.sr / self.decim as f64
+        self.sr * self.up as f64 / self.decim as f64
     }
 
     /// Output samples per symbol.
@@ -732,7 +814,8 @@ impl FrontEnd {
         self.out_rate() / self.br
     }
 
-    /// Baseband samples for the input indices `a + j·D` in `[a + j0·D, min(b, a + j1·D))`.
+    /// Baseband samples for the input positions `a + j·D/L` in `[a + j0·D/L, min(b, a + j1·D/L))`
+    /// (`L` the [upsampling](Self::upsampling) factor, 1 for most inputs).
     pub fn block(
         &self,
         x: &Samples,
@@ -740,28 +823,43 @@ impl FrontEnd {
         (j0, j1): (usize, usize),
         progress: Progress<'_>,
     ) -> Result<Vec<Complex32>, OpError> {
-        let d = self.decim;
-        let n0 = a + j0 * d;
-        let n1 = (a + j1 * d).min(b);
-        if n1 <= n0 {
+        let (d, up) = (self.decim, self.up);
+        // Indices on the filter's grid (`L·Fd`, relative to `a`).
+        let m0 = j0 * d;
+        let m1 = (j1 * d).min(b.saturating_sub(a) * up);
+        if m1 <= m0 {
             return Ok(Vec::new());
         }
         let delay = self.fir.delay();
-        // Mixed input over [n0 − delay, n1 + delay), zero outside [a, b).
-        let lo = n0 as isize - delay as isize;
-        let len = n1 - n0 + 2 * delay;
+        // Mixed (zero-stuffed) input over [m0 − delay, m1 + delay), zero outside [a, b).
+        let lo = m0 as isize - delay as isize;
+        let len = m1 - m0 + 2 * delay;
         let mut u = vec![Complex32::new(0.0, 0.0); len];
         let w = -TAU * self.carrier / self.sr;
         let step = C64::from_polar(1.0, w);
         let mut ph = C64::new(0.0, 0.0);
+        // The input sample the recursive oscillator `ph` is at, and samples since anchoring.
+        let mut ph_at = usize::MAX;
+        let mut since = 0usize;
         for (i, o) in u.iter_mut().enumerate() {
-            let n = lo + i as isize;
-            if n < a as isize || n >= b as isize {
+            let m = lo + i as isize;
+            if m < 0 || !(m as usize).is_multiple_of(up) {
                 continue;
             }
-            let n = n as usize;
-            if i % 4096 == 0 || ph.re == 0.0 && ph.im == 0.0 {
+            let n = a + m as usize / up;
+            if n >= b {
+                continue;
+            }
+            // L = 1: the anchor of before (every 4096 buffer positions), bit-identical; with
+            // upsampling every 4096 input samples and after any gap.
+            let anchor = if up == 1 {
+                i % 4096 == 0 || ph.re == 0.0 && ph.im == 0.0
+            } else {
+                n != ph_at || since >= 4096
+            };
+            if anchor {
                 ph = sa_dsp::spectral::phasor(n, -self.carrier, self.sr);
+                since = 0;
             }
             let v = match x {
                 Samples::Real(r) => C64::new(f64::from(r[n]), 0.0),
@@ -769,8 +867,10 @@ impl FrontEnd {
             } * ph;
             *o = Complex32::new(v.re as f32, v.im as f32);
             ph *= step;
+            ph_at = n + 1;
+            since += 1;
         }
-        let mut full = vec![Complex32::new(0.0, 0.0); n1 - n0];
+        let mut full = vec![Complex32::new(0.0, 0.0); m1 - m0];
         self.fir.process(
             Input::Complex(&u),
             &mut full,
@@ -787,7 +887,7 @@ impl FrontEnd {
 
     /// Number of output samples for the input range `[a, b)`.
     pub fn out_len(&self, (a, b): (usize, usize)) -> usize {
-        (b.saturating_sub(a)).div_ceil(self.decim)
+        (b.saturating_sub(a) * self.up).div_ceil(self.decim)
     }
 }
 
@@ -4130,7 +4230,7 @@ pub(crate) fn run_sync_with(
         sync.halves_limit = usize::MAX;
     }
     let total = fe.out_len(range);
-    let per_chunk = (CHUNK / fe.decimation()).max(1024);
+    let per_chunk = (CHUNK * fe.upsampling() / fe.decimation()).max(1024);
     let passes = p.passes.max(1) as usize;
     let est_symbols = (total as f64 / fe.sps()) as usize;
     sync.set_stats_from(

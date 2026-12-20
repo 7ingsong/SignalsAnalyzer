@@ -2416,6 +2416,16 @@ fn run_op(a: &OpArgs, out: &mut impl Write) -> Result<()> {
     let mut d = op
         .apply(&sig, &sel, &params, &sa_dsp::no_progress)
         .map_err(|e| op_err(e, op.kind))?;
+    // P-14: an RRC wider than the I/Q band folds (accepted, but said).
+    if op.kind == sa_analysis::OpKind::Rrc
+        && let (Some(br), Some(alpha)) = (
+            d.record.params["br"].as_f64(),
+            d.record.params["rrc"].as_f64(),
+        )
+        && let Some(w) = sa_analysis::ops::rrc_fold_warning(sr, br, alpha)
+    {
+        eprintln!("warning: {w}");
+    }
     if let Some((t0, t1)) = cut {
         if let Some(o) = d.record.params.as_object_mut() {
             o.insert("time".into(), serde_json::json!([t0, t1]));
