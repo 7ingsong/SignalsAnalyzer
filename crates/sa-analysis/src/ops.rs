@@ -980,13 +980,24 @@ impl Operation {
                 }
             },
             OpKind::Rrc => {
+                let complex = sig.info.kind == SignalKind::Complex;
+                let max = rrc_max_br(sr, complex);
                 if let Some(br) = self.params.br
-                    && !(br.is_finite() && br > 0.0 && br <= sr / 2.0)
+                    && !(br.is_finite() && br > 0.0 && br <= max)
                 {
-                    return Err(format!(
-                        "enter a Br between 0 and {} Bd (at least 2 samples per symbol)",
-                        num(sr / 2.0, 3)
-                    ));
+                    return Err(if complex {
+                        format!(
+                            "enter a Br between 0 and {} Bd ({}·Fd, the limit for I/Q)",
+                            num(max, 3),
+                            crate::phaseplane::MAX_BR_IQ
+                        )
+                    } else {
+                        format!(
+                            "enter a Br between 0 and {} Bd (at least 2 samples per symbol \
+                             on a real record)",
+                            num(max, 3)
+                        )
+                    });
                 }
                 if let Some(br) = self.params.br {
                     rrc_rate_ok(sr, br)?;
@@ -1402,7 +1413,11 @@ impl Operation {
             OpKind::Rrc => {
                 let br =
                     p.br.or(parent.baud_rate.map(|b| b.value))
-                        .filter(|b| b.is_finite() && *b > 0.0 && *b <= sr / 2.0)
+                        .filter(|b| {
+                            b.is_finite()
+                                && *b > 0.0
+                                && *b <= rrc_max_br(sr, matches!(x, sa_core::Samples::Complex(_)))
+                        })
                         .ok_or_else(|| OpError::Invalid("set Br first (br=…)".into()))?;
                 rrc_rate_ok(sr, br).map_err(OpError::Invalid)?;
                 let alpha = p.rrc.unwrap_or(0.5).clamp(0.05, 1.0);
@@ -1710,6 +1725,18 @@ impl Operation {
 
 /// The WF RRC filter needs at least 16 symbols within its longest length
 /// ([`sa_dsp::fir::rrc_fits`]): a Br too low for the sample rate is refused.
+/// Highest Br of the RRC filter op (P-14): Fd/2 on a real record (at least 2 samples per
+/// symbol), [`crate::phaseplane::MAX_BR_IQ`]·Fd on an I/Q record (its band −Fd/2…Fd/2 holds
+/// the filter's pass band ±(1 + α)·Br/2 up to Br = Fd/(1 + α); the taps are the RRC sampled
+/// at the record's rate, exact while that band fits).
+pub(crate) fn rrc_max_br(sr: f64, complex: bool) -> f64 {
+    if complex {
+        crate::phaseplane::MAX_BR_IQ * sr
+    } else {
+        sr / 2.0
+    }
+}
+
 pub(crate) fn rrc_rate_ok(sr: f64, br: f64) -> Result<(), String> {
     if sa_dsp::fir::rrc_fits(sr / br) {
         Ok(())

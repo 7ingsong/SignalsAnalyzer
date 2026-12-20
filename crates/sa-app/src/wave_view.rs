@@ -629,7 +629,7 @@ impl WaveView {
             self.params_seen = true;
             let br = shared.br_at_open(p).unwrap_or(DEFAULT_BR);
             self.lpf_fc = br.clamp(1.0, (self.sr / 2.0 * 0.98).max(1.0));
-            self.rrc_br = br.clamp(1.0, (self.sr / 2.0).max(1.0));
+            self.rrc_br = br.clamp(1.0, self.rrc_br_max());
         }
     }
 
@@ -699,7 +699,7 @@ impl WaveView {
             self.rrc_br = st.rrc_br;
         } else if fin(st.lpf_fc) && st.lpf_fc > 0.0 {
             // An older session: the RRC's Br as the LPF value (both default to Br).
-            self.rrc_br = st.lpf_fc.min(self.sr / 2.0);
+            self.rrc_br = st.lpf_fc.min(self.rrc_br_max());
         }
         self.refined = st
             .refined
@@ -756,8 +756,20 @@ impl WaveView {
         }
     }
 
+    /// Highest Br of the RRC filter row (P-14): Fd/2 on a real record, 0.8·Fd on an I/Q one
+    /// (`sa_analysis::phaseplane::MAX_BR_IQ`, as the RRC op accepts).
+    fn rrc_br_max(&self) -> f64 {
+        let m = if self.kind == SignalKind::Complex {
+            sa_analysis::phaseplane::MAX_BR_IQ * self.sr
+        } else {
+            self.sr / 2.0
+        };
+        m.max(1.0)
+    }
+
     /// Take remembered filter row values, clamped to this signal's ranges (a value of a
-    /// faster record above Fd/2 is lowered); non-finite values are ignored.
+    /// faster record above Fd/2 — 0.8·Fd for the RRC's Br on I/Q — is lowered); non-finite
+    /// values are ignored.
     pub fn apply_filter_memory(&mut self, m: &WfFilterMemory) {
         let sr = self.sr;
         self.filter = m.filter;
@@ -766,7 +778,7 @@ impl WaveView {
         }
         self.lpf_cycles = m.lpf_cycles.clamp(1, sa_dsp::iir::MAX_CYCLES);
         if m.rrc_br.is_finite() && m.rrc_br > 0.0 {
-            self.rrc_br = m.rrc_br.clamp(1.0, (sr / 2.0).max(1.0));
+            self.rrc_br = m.rrc_br.clamp(1.0, self.rrc_br_max());
         }
         if m.rrc_alpha.is_finite() {
             self.rrc_alpha = m.rrc_alpha.clamp(0.05, 1.0);
@@ -1739,6 +1751,7 @@ impl WaveView {
                 select = Some(WfFilter::Lpf);
             }
             let mut value = if rrc { self.rrc_br } else { self.lpf_fc };
+            let rrc_max = self.rrc_br_max();
             let (br, cycles) = (self.br, &mut self.lpf_cycles);
             // One editable combo: type + Enter, or pick from the list (SA's LPF box).
             let (ch, r) = ui_kit::edit_combo(
@@ -1748,7 +1761,7 @@ impl WaveView {
                 |v| trim_num(v, 3),
                 54.0,
                 |ui, v| {
-                    if br < sr / 2.0
+                    if br < if rrc { rrc_max } else { sr / 2.0 }
                         && ui
                             .selectable_label(
                                 false,
@@ -1802,7 +1815,7 @@ impl WaveView {
             }
             if ch {
                 if rrc {
-                    self.rrc_br = value.clamp(1.0, (sr / 2.0).max(1.0));
+                    self.rrc_br = value.clamp(1.0, self.rrc_br_max());
                 } else {
                     self.lpf_fc = value.clamp(1.0, sr / 2.0 * 0.98);
                 }
@@ -3410,6 +3423,35 @@ mod u34t_tester_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P-11 / P-14: the RRC row's Br goes up to 0.8·Fd on an I/Q record (Fd/2 on a real one),
+    /// the limit of the RRC op; the LPF cut-off stays under Fd/2.
+    #[test]
+    fn rrc_br_limit_follows_the_record_kind() {
+        let sr = 48_000.0;
+        let iq = Signal::new(
+            Samples::Complex(vec![sa_core::Complex32::new(0.0, 0.0); 4800].into()),
+            sr,
+            "iq",
+        );
+        let real = Signal::new(Samples::Real(vec![0.0; 4800].into()), sr, "real");
+        let m = WfFilterMemory {
+            filter: WfFilter::Rrc,
+            lpf_fc: 30_000.0,
+            lpf_cycles: 1,
+            rrc_br: 30_000.0,
+            rrc_alpha: 0.35,
+        };
+        let mut w = WaveView::new(1, &iq, WaveMode::Signal);
+        w.apply_filter_memory(&m);
+        assert_eq!(w.rrc_br, 30_000.0);
+        assert!(w.lpf_fc < sr / 2.0);
+        w.apply_filter_memory(&WfFilterMemory { rrc_br: 1e9, ..m });
+        assert_eq!(w.rrc_br, 0.8 * sr);
+        let mut w = WaveView::new(2, &real, WaveMode::Signal);
+        w.apply_filter_memory(&m);
+        assert_eq!(w.rrc_br, sr / 2.0);
+    }
 
     /// U-34 follow-up: with Options ▸ Cursor marks ▸ Normal the WF window's bands and picks
     /// are those of before #32 (▼ band 12, `edge_zone` bands 10, V / H picks 5); Large grows
