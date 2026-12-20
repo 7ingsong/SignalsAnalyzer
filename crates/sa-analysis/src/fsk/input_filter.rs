@@ -6,7 +6,8 @@
 //!   [`sa_dsp::iir::lowpass_cycles_with`], one pass) with the combo value as cut-off,
 //!   1 Hz … 0.49·Fd (the IIR's limit, [`sa_dsp::iir::MAX_FC_RATIO`]; SA: "to Fd/2").
 //! * **RRC** (checked): the WF's zero-phase root-raised-cosine matched filter (U-24,
-//!   [`sa_dsp::fir::rrc_filter`]) with the combo value as Br (5 Hz … Fd/2; a Br for which
+//!   [`sa_dsp::fir::rrc_filter`]) with the combo value as Br (5 Hz … 0.6·Fd, the dem's own
+//!   Br limit [`super::demod::MAX_BR_RATIO`]; SA: Fd/2; a Br for which
 //!   16 symbols do not fit in 65 537 taps is refused, [`sa_dsp::fir::rrc_fits`]) and roll-off
 //!   α 0.05 … 1 (default 0.5).
 //!
@@ -79,7 +80,6 @@ impl InputFilter {
         if !(sr.is_finite() && sr > 0.0) {
             return Err("the signal has no valid sample rate".into());
         }
-        let nyq = sr / 2.0;
         match *self {
             InputFilter::Lpf { cutoff } => {
                 let hi = lpf_max(sr);
@@ -90,9 +90,10 @@ impl InputFilter {
                 }
             }
             InputFilter::Rrc { br, alpha } => {
-                if !(br.is_finite() && (RRC_MIN_BR..=nyq).contains(&br)) {
+                let hi = rrc_max_br(sr);
+                if !(br.is_finite() && (RRC_MIN_BR..=hi).contains(&br)) {
                     return Err(format!(
-                        "RRC Br must be {RRC_MIN_BR} Hz … Fd/2 ({nyq:.2} Hz)"
+                        "RRC Br must be {RRC_MIN_BR} Hz … 0.6·Fd ({hi:.2} Hz)"
                     ));
                 }
                 crate::ops::rrc_rate_ok(sr, br)?;
@@ -129,6 +130,13 @@ impl InputFilter {
 /// ([`sa_dsp::iir::MAX_FC_RATIO`]), so the label is the cut-off actually used.
 pub fn lpf_max(sr: f64) -> f64 {
     sa_dsp::iir::MAX_FC_RATIO * sr
+}
+
+/// Highest Br of the RRC input filter at sample rate `sr`: the dem's own limit, 0.6·sr
+/// ([`super::demod::MAX_BR_RATIO`]), so a dem Br just above Fd/2 (≈ 2 samples per symbol)
+/// can have its matched filter.
+pub fn rrc_max_br(sr: f64) -> f64 {
+    super::demod::MAX_BR_RATIO * sr
 }
 
 /// Filter the dem's input `signal` (a real discriminator output) with `f` over the V fragment

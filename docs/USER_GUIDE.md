@@ -1375,14 +1375,17 @@ earlier versions, where the phase detector opened a WaveForm directly, restore a
 
 ### FSK-2 / MFSK demodulator
 
-* Br (Enter), levels 2…256.
+* Br (Enter), levels 2…256. Br may be up to 0.6·Fd (about 1.7 samples per symbol), so an I/Q
+  record whose Br is about half its sample rate (e.g. 24 000.256 Bd at 48 kHz, 2 samples per
+  symbol after the phase detector) is demodulated without resampling; a higher Br is refused
+  ("Br … Bd is above 0.6 × the sample rate: resample up first").
 * **Input filter** (left group of the top bar, as in SA 6.2.1.4): the **RRC** check box, the
   value box (type and press Enter, or pick from the list; it follows the dem's Br until you
   edit it, and its `(Br)` entry makes it follow again) and, under it, α with its slider
   (greyed while RRC is unchecked; the whole group is greyed for an I/Q input). RRC
   unchecked: a zero-phase LPF (as the WaveForm's ▶LPF, one pass) with the value as cut-off,
   1 Hz … 0.49·Fd. RRC checked: the zero-phase RRC matched filter (as the WaveForm's ▶RRC)
-  with the value as Br, 5 Hz … Fd/2, and α 0.05 … 1 (default 0.5); a Br below SR/4096 is
+  with the value as Br, 5 Hz … 0.6·Fd, and α 0.05 … 1 (default 0.5); a Br below SR/4096 is
   refused ("Br too low for this sample rate: resample (decimate) first"). Switching the check
   box brings the value into the new mode's range.
   Nothing changes until you press **▶F** in the lower bar: the filter then runs on the dem's
@@ -1399,7 +1402,24 @@ earlier versions, where the phase detector opened a WaveForm directly, restore a
   use the LPF there.
 * **Auto phase sync** (default): the clock line of the transitions with a coarse Br search
   ±2 %; bursts and idle runs are timed segment by segment; "Clock line weak: check Br" when it
-  is not clear. Or a coarse phase slider, plus a fine phase. Unticking the check box keeps
+  is not clear. Below 4 samples per symbol the clock is found on a band-limited copy of the
+  fragment upsampled to at least 8 samples per symbol, and the candidate rates (the entered
+  Br, a grid over ±2 %, the mirror Fd − Br of each) are compared by the eye opening, as SA's
+  Auto does; below 3 samples per symbol the values at the instants are band-limited
+  interpolations. On a long fragment (over 200 000 symbols) the candidates are compared on two
+  windows and the winner is then timed over the whole fragment (15 minutes at 48 kHz take a
+  few seconds). Near 2 samples per symbol the mirror rate Fd − Br is a real rival only for
+  keying that is aliased at the record's rate (rectangular FSK / MFSK, C4FM: the phase
+  detector's output reaches beyond Fd/2, and the copy shows a clock line at the mirror as
+  strong as the true one) or over a fragment too short for the two timings to drift apart; a
+  band-limited signal (GMSK) is told from its mirror. When the mirror cannot be ruled out the
+  timing follows the entered Br and the text panel says "Br and its mirror Fd − Br fit alike
+  (≈ 2 samples per symbol): following the entered Br" instead of "Clock line weak" — enter
+  the Br as exactly as you can, or resample up first (I/Q → Real) if the record allows it. A
+  mirror-ambiguous result holds one fixed rate per segment (no rate tracking), so for a
+  transmitter whose clock drifts use a shorter fragment or resample up to ≥ 4 samples per
+  symbol first. Or a
+  coarse phase slider, plus a fine phase. Unticking the check box keeps
   the phase the automatic synchronization found (as `A`); then a Br change (▲▼ per digit or
   the field) keeps the symbol grid at the left edge of the level display, so a Br error shows as
   level lines that cross and open along time and the right Br makes them straight.

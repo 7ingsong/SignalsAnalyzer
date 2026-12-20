@@ -837,7 +837,8 @@ pub fn run_fsk_demod(
             "threshold": r.threshold,
             "timing": {"phase": r.timing.phase, "br_tracked": r.timing.br_tracked,
                        "line_db": r.timing.line_db, "locked": r.timing.locked,
-                       "segments": r.timing.segments},
+                       "segments": r.timing.segments,
+                       "mirror_ambiguous": r.timing.mirror_ambiguous},
             "level_stats": r.level_stats,
             "ambiguous": r.ambiguous,
             "runs": runs,
@@ -882,12 +883,24 @@ pub fn run_fsk_demod(
         )?;
     }
     if p.auto_phase && !r.timing.locked {
-        writeln!(
-            out,
-            "  warning: clock line weak ({:.1} dB): check Br",
-            r.timing.line_db
-        )?;
-        eprintln!("warning: clock line weak: check Br");
+        if r.timing.mirror_ambiguous {
+            writeln!(
+                out,
+                "  warning: Br {:.4} and its mirror Fd - Br {:.4} fit alike (about 2 samples \
+                 per symbol): following the entered Br; resample up first or enter the right \
+                 Br with A off",
+                r.timing.br_tracked,
+                sr - r.timing.br_tracked
+            )?;
+            eprintln!("warning: Br and its mirror Fd - Br fit alike: following the entered Br");
+        } else {
+            writeln!(
+                out,
+                "  warning: clock line weak ({:.1} dB): check Br",
+                r.timing.line_db
+            )?;
+            eprintln!("warning: clock line weak: check Br");
+        }
     }
     if !p.rectify {
         let (b0, b1) = fsk::suggested_band(r.lines[0], r.lines[r.lines.len() - 1], br);

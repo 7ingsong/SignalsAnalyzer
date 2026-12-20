@@ -3,7 +3,7 @@
 //!
 //! * **Top bar**, left to right: the input filter group (U-26, SA 6.2.1.4: `RRC` check box +
 //!   cut-off combo, α field + slider; unchecked = LPF with the combo value as cut-off
-//!   1 Hz … Fd/2, checked = RRC matched filter with the combo value as Br 5 Hz … Fd/2 and α
+//!   1 Hz … 0.49·Fd, checked = RRC matched filter with the combo value as Br 5 Hz … 0.6·Fd and α
 //!   0.05 … 1; the value defaults to the dem's Br) · **BR** field (type, Enter; copied from the
 //!   global Br when the window opens, spec §3.3) with columns of ▲/▼ spin buttons, one per
 //!   digit (±10, ±1 │ ±0.1 … ±0.00001 Bd) · phase tools: auto phase sync checkbox + `A`
@@ -777,11 +777,14 @@ impl FskWin {
     }
 
     /// `v` clamped to the value range of the input filter's mode: LPF cut-off 1 Hz … 0.49·Fd,
-    /// RRC Br 5 Hz … Fd/2 (U-26).
+    /// RRC Br 5 Hz … 0.6·Fd (U-26; the dem's own Br limit).
     fn clamp_filter_value(&self, v: f64) -> f64 {
         let sr = self.source.info.sample_rate;
         let (lo, hi) = if self.filter_rrc {
-            (fsk::input_filter::RRC_MIN_BR, sr / 2.0)
+            (
+                fsk::input_filter::RRC_MIN_BR,
+                fsk::input_filter::rrc_max_br(sr),
+            )
         } else {
             (
                 fsk::input_filter::LPF_MIN_HZ,
@@ -1462,7 +1465,13 @@ impl FskWin {
                     |v| crate::plot_util::trim_num(v, 3),
                     54.0,
                     |ui, v| {
-                        if br < sr / 2.0
+                        // The (Br) entry where the mode's range has it (RRC to 0.6·Fd).
+                        let br_max = if rrc {
+                            fsk::input_filter::rrc_max_br(sr)
+                        } else {
+                            fsk::input_filter::lpf_max(sr)
+                        };
+                        if br <= br_max
                             && ui
                                 .selectable_label(
                                     false,
@@ -1488,10 +1497,11 @@ impl FskWin {
                 );
                 if rrc {
                     r.on_hover_text(format!(
-                        "RRC mode: Br of the RRC matched filter, {} … Fd/2 Bd (type and press \
+                        "RRC mode: Br of the RRC matched filter, {} … 0.6·Fd Bd (type and press \
                          Enter, or pick from the list; follows the dem's Br until edited, the \
                          (Br) entry makes it follow again). ▶F runs the zero-phase root-raised \
-                         cosine, α {}, −3 dB at Br/2",
+                         cosine, α {}, −3 dB at Br/2 (its band reaches (1 + α)·Br/2: for a Br \
+                         near 0.6·Fd with a large α the part above Fd/2 is cut)",
                         fsk::input_filter::RRC_MIN_BR,
                         crate::plot_util::trim_num(self.rrc_alpha, 2)
                     ));
@@ -2222,10 +2232,15 @@ impl FskWin {
             && r.params.auto_phase
             && !r.timing.locked
         {
-            h.push_str(&format!(
-                "Clock line weak ({:.1} dB): check Br\n",
-                r.timing.line_db
-            ));
+            if r.timing.mirror_ambiguous {
+                h.push_str(fsk::MIRROR_AMBIGUOUS_MSG);
+                h.push('\n');
+            } else {
+                h.push_str(&format!(
+                    "Clock line weak ({:.1} dB): check Br\n",
+                    r.timing.line_db
+                ));
+            }
         }
         h.push_str("Data:\n");
         h
@@ -4043,6 +4058,10 @@ mod u20_tester_tests;
 #[cfg(test)]
 mod u26_tests;
 
+#[cfg(test)]
+mod d1t_tester_tests;
+#[cfg(test)]
+mod d1tx_tester_tests;
 #[cfg(test)]
 mod level_display_tester_tests;
 #[cfg(test)]

@@ -23,7 +23,8 @@ pub mod vmw;
 
 pub use aof::{AofParams, AofResult, aof};
 pub use demod::{
-    BitMapping, DemodInput, FskDemodParams, FskDemodResult, demodulate, demodulate_at,
+    BitMapping, DemodInput, FskDemodParams, FskDemodResult, MIRROR_AMBIGUOUS_MSG, demodulate,
+    demodulate_at,
 };
 pub use histogram::{CountFreqs, CountFreqsError, Histogram, count_freqs, count_freqs_values};
 pub use input_filter::{FilteredInput, InputFilter, filter_input};
