@@ -1801,9 +1801,14 @@ pub fn ofdm_adp(
         }
     };
     // The fixed pilots and the pilot track disagree (one of them is wrong): the one with a
-    // lattice candidate inside the CP value's window (k = 2) when exactly one has, else the
-    // fixed pilots; both cover each other's value already (see
-    // `ChannelAnalysis::fine_offset_with_alt`).
+    // lattice candidate inside the CP value's window when exactly one has, else the fixed
+    // pilots; both cover each other's value already (see
+    // `ChannelAnalysis::fine_offset_with_alt`). The window is the lattice's own
+    // (LATTICE_WINDOW·U, U at k = 2, see `resolve_lattice`): with U alone a track 2…3σ from
+    // the CP value lost to a fixed pilot far outside, which the lattice then refused, and the
+    // CP value stood with an uncertainty that missed the truth (120 bursts with a fading
+    // pilot turning 0.15 / 0.3 Hz, 18 dB: CP answers more than 2σ off 6 of 14 → 2 of 10;
+    // the CP value itself is 2σ-off in 7 of 120 either way).
     let mut fine_disagree: Option<String> = None;
     let fine_raw = fine_pair.map(|(o, alt)| {
         let Some(t) = alt else {
@@ -1824,7 +1829,7 @@ pub fn ofdm_adp(
                 let spread = 2.0 * (m as f64).abs() * br_ * s_k;
                 [c - step, c, c + step]
                     .iter()
-                    .any(|c| (c - d).abs() <= u0 + spread)
+                    .any(|c| (c - d).abs() <= LATTICE_WINDOW * u0 + spread)
             })
         };
         let use_track = near_cp(&t) && !near_cp(&o);

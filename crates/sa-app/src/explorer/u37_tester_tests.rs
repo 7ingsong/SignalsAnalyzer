@@ -129,8 +129,19 @@ fn u37t_up_to_this_pc_and_back_down() {
     settle(&mut h, &mut ex);
     assert!(ex.at_this_pc());
     assert_eq!(ex.path_text, THIS_PC);
-    assert_eq!(ex.pc_selected.as_ref(), Some(&root), "the root highlighted");
-    assert!(ex.entries.iter().any(|e| e.path == root));
+    // The root in the volumes' plain form (on Windows the canonical temp folder is a
+    // verbatim `\\?\C:\…` path; This PC lists `C:\`).
+    let root_row = crate::recent::plain(root.clone());
+    assert_eq!(
+        ex.pc_selected.as_ref(),
+        Some(&root_row),
+        "the root highlighted"
+    );
+    assert!(
+        ex.entries.iter().any(|e| e.path == root_row),
+        "{root_row:?} among {:?}",
+        ex.entries.iter().map(|e| &e.path).collect::<Vec<_>>()
+    );
     // ⬅ Back: the root, then each folder down to where we started.
     let mut down: Vec<PathBuf> = chain.clone();
     down.reverse();
