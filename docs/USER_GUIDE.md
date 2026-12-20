@@ -1107,7 +1107,10 @@ wide clock loops of Quick and Hard slip symbols now and then, and the mean rate 
 (up to ±1 Hz at Quick, ±16 Hz at Hard on that record). The window starts over at Start, at a
 NonStop pass, when the equalizer restarts and on a burst 10 dB over a noise lead-in. A BR
 that really changes within a record is shown late (the window's length): Break and Start
-again on it. After the run the field keeps the window's last value.
+again on it. After the run the field keeps the window's last value. `sa demod psk|qam` prints
+the same value in its `tracked: … BR a -> b` line (JSON `tracked.br`, `stats.tracked_br`);
+its `final … Br` line (`stats.final_br`) is the mean symbol rate of the whole run, pull-in
+included, which the time mapping and the ISD corrector use.
 
 **PLL speeds.** As in SA, the four buttons only change the bandwidth of the second-order
 carrier loop (and here also of the clock loop and the AGC): carrier `B_n·T` 0.002 (Slow),

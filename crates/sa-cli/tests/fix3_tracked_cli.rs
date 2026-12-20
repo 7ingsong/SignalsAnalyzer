@@ -1,6 +1,8 @@
 //! CLI parity of the PhasePlane's tracked Carrier / BR (SA: the fields follow the carrier PLL
 //! and the clock loop while the demodulator runs): `sa demod psk` reports the entered and the
-//! final tracked values, in text and in JSON.
+//! final tracked values, in text and in JSON. The tracked BR is the app's field after the run
+//! (`stats.tracked_br`, the clock's running mean after its pull-in, P-13); the "final … Br"
+//! line keeps the whole run's mean strobe rate (`stats.final_br`).
 
 use std::process::Command;
 
@@ -53,8 +55,15 @@ fn demod_reports_tracked_carrier_and_br() {
     assert!((br - 1200.0).abs() < 0.05, "{tr}");
     assert!((tr["carrier_delta_hz"].as_f64().unwrap() - (fc - 1762.7)).abs() < 1e-9);
     assert!((tr["br_delta_ppm"].as_f64().unwrap() - (br / 1203.6 - 1.0) * 1e6).abs() < 1e-6);
-    // The same values as the stats.
+    // The same values as the stats: the tracked BR, not the whole run's mean (which includes
+    // the pull-in from 0.3 % off and so differs).
     assert_eq!(v["stats"]["final_carrier_hz"].as_f64(), Some(fc));
-    assert_eq!(v["stats"]["final_br"].as_f64(), Some(br));
+    assert_eq!(v["stats"]["tracked_br"].as_f64(), Some(br));
+    let mean = v["stats"]["final_br"].as_f64().unwrap();
+    assert_ne!(mean, br, "{}", v["stats"]);
+    assert!((mean - 1200.0).abs() < 0.5, "{}", v["stats"]);
+    // Text: the tracked line shows the tracked BR, the final line the run's mean.
+    assert!(t.contains(&format!("-> {br:.2} Bd")), "{t}");
+    assert!(t.contains(&format!("Br {mean:.6} Bd")), "{t}");
     let _ = std::fs::remove_dir_all(&d);
 }
