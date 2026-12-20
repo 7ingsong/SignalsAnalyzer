@@ -752,7 +752,7 @@ and |z| for I/Q signals) with:
   tails: the filter is slower and its transients at the ends of the record longer). It needs
   at most 4096 samples per symbol: a lower Br is refused ("Br too low for this sample rate:
   resample (decimate) first"). Its Br goes up to Fd/2 on a real record and up to 0.8·Fd on an
-  I/Q record (the complex band −Fd/2…Fd/2 holds the filter's ±(1 + α)·Br/2). The filter type, α and both values are kept in sessions;
+  I/Q record (the complex band −Fd/2…Fd/2 holds the filter's ±(1 + α)·Br/2; when (1 + α)·Br is wider than Fd the filter folds: `⚠ band > Fd` appears next to the row, and `sa op rrc` warns). The filter type, α and both values are kept in sessions;
 * the **back** icon (↩) next to ▶LPF / ▶RRC: *Back to the signal before the filter* — raises
   the window of the signal before the WF processing (LPF / RRC / HPF / Copy made here; every
   filter opened a new window, nothing is undone). While a CCF is drawn over the signal the

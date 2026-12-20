@@ -767,6 +767,11 @@ impl WaveView {
         m.max(1.0)
     }
 
+    /// The RRC row's fold warning ([`sa_analysis::ops::rrc_fold_warning`]) for its Br and α.
+    fn rrc_fold_warning(&self) -> Option<String> {
+        sa_analysis::ops::rrc_fold_warning(self.sr, self.rrc_br, self.rrc_alpha)
+    }
+
     /// Take remembered filter row values, clamped to this signal's ranges (a value of a
     /// faster record above Fd/2 — 0.8·Fd for the RRC's Br on I/Q — is lowered); non-finite
     /// values are ignored.
@@ -1850,6 +1855,11 @@ impl WaveView {
             })
             .response
             .on_disabled_hover_text("RRC roll-off α: switch the filter to RRC first (<==)");
+            // P-14: an RRC wider than the I/Q band folds: accepted, with a visible note.
+            if rrc && let Some(w) = self.rrc_fold_warning() {
+                ui.label(RichText::new("⚠ band > Fd").color(ui.visuals().warn_fg_color))
+                    .on_hover_text(w);
+            }
             if toggle {
                 self.toggle_filter();
             } else if let Some(f) = select {
@@ -3448,9 +3458,13 @@ mod tests {
         assert!(w.lpf_fc < sr / 2.0);
         w.apply_filter_memory(&WfFilterMemory { rrc_br: 1e9, ..m });
         assert_eq!(w.rrc_br, 0.8 * sr);
+        assert!(w.rrc_fold_warning().is_some(), "38400 Bd, α 0.35 at 48 kHz");
+        w.apply_filter_memory(&m);
+        assert!(w.rrc_fold_warning().is_none(), "30000 Bd, α 0.35 fits");
         let mut w = WaveView::new(2, &real, WaveMode::Signal);
         w.apply_filter_memory(&m);
         assert_eq!(w.rrc_br, sr / 2.0);
+        assert!(w.rrc_fold_warning().is_none());
     }
 
     /// U-34 follow-up: with Options ▸ Cursor marks ▸ Normal the WF window's bands and picks

@@ -1723,8 +1723,6 @@ impl Operation {
     }
 }
 
-/// The WF RRC filter needs at least 16 symbols within its longest length
-/// ([`sa_dsp::fir::rrc_fits`]): a Br too low for the sample rate is refused.
 /// Highest Br of the RRC filter op (P-14): Fd/2 on a real record (at least 2 samples per
 /// symbol), [`crate::phaseplane::MAX_BR_IQ`]·Fd on an I/Q record (its band −Fd/2…Fd/2 holds
 /// the filter's pass band ±(1 + α)·Br/2 up to Br = Fd/(1 + α); the taps are the RRC sampled
@@ -1737,6 +1735,25 @@ pub(crate) fn rrc_max_br(sr: f64, complex: bool) -> f64 {
     }
 }
 
+/// Warning for the RRC filter (op and WF row, P-14) when its pass band ±(1 + α)·Br/2 is
+/// wider than the record's band (only possible on I/Q, Br above Fd/(1 + α)): the taps
+/// sampled at the record's rate fold, so the filter is no longer the RRC. `None` when it fits.
+pub fn rrc_fold_warning(sr: f64, br: f64, alpha: f64) -> Option<String> {
+    let band = (1.0 + alpha) * br;
+    (sr.is_finite() && sr > 0.0 && band.is_finite() && band > sr * (1.0 + 1e-9)).then(|| {
+        format!(
+            "the RRC band (1+α)·Br = {} Hz is wider than the sample rate ({} Hz): the filter \
+             folds (lower α to at most {} or Br to at most {} Bd)",
+            num(band, 1),
+            num(sr, 3),
+            num((sr / br - 1.0).max(0.0), 3),
+            num(sr / (1.0 + alpha), 1)
+        )
+    })
+}
+
+/// The WF RRC filter needs at least 16 symbols within its longest length
+/// ([`sa_dsp::fir::rrc_fits`]): a Br too low for the sample rate is refused.
 pub(crate) fn rrc_rate_ok(sr: f64, br: f64) -> Result<(), String> {
     if sa_dsp::fir::rrc_fits(sr / br) {
         Ok(())

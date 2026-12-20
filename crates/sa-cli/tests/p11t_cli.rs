@@ -15,10 +15,10 @@ fn sa(args: &[&str]) -> Output {
         .expect("failed to run sa")
 }
 
-fn gen_psk(path: &Path, complex: bool, baud: &str, order: &str) {
+fn gen_psk(path: &Path, complex: bool, baud: &str, order: &str, alpha: &str) {
     let mut args = vec![
         "gen", "--sr", "48000", "--baud", baud, "--freq", "700", "--pulse", "rrc", "--alpha",
-        "0.35", "--snr", "25", "--order", order, "--dur", "0.5", "--seed", "11",
+        alpha, "--snr", "25", "--order", order, "--dur", "0.5", "--seed", "11",
     ];
     if complex {
         args.push("--complex");
@@ -45,13 +45,14 @@ fn stats(o: &Output) -> serde_json::Value {
 #[test]
 fn iq_br_above_half_fd_demodulates() {
     let d = dir("iq");
-    for (baud, order, n) in [
-        ("30000", "4", "4"),
-        ("24000.256", "2", "2"),
-        ("38000", "4", "4"),
+    // 38 000 Bd with α 0.25: (1 + α)·Br = 47 500 Hz, inside the 48 kHz I/Q band.
+    for (baud, order, n, alpha) in [
+        ("30000", "4", "4", "0.35"),
+        ("24000.256", "2", "2", "0.35"),
+        ("38000", "4", "4", "0.25"),
     ] {
         let f = d.join(format!("iq_{baud}.wav"));
-        gen_psk(&f, true, baud, order);
+        gen_psk(&f, true, baud, order, alpha);
         let s = stats(&sa(&[
             "demod",
             "psk",
@@ -61,6 +62,8 @@ fn iq_br_above_half_fd_demodulates() {
             baud,
             "--n-ary",
             n,
+            "--rrc",
+            alpha,
             "--json",
             f.to_str().unwrap(),
         ]));
@@ -80,13 +83,14 @@ fn iq_br_above_half_fd_demodulates() {
         let sym = s["symbols"].as_f64().unwrap();
         assert!((sym / (0.5 * br) - 1.0).abs() < 0.01, "{baud}: {s}");
     }
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn limits_are_refused_with_the_reason() {
     let d = dir("limits");
     let iq = d.join("iq.wav");
-    gen_psk(&iq, true, "30000", "4");
+    gen_psk(&iq, true, "30000", "4", "0.35");
     let o = sa(&[
         "demod",
         "psk",
@@ -100,7 +104,7 @@ fn limits_are_refused_with_the_reason() {
     let e = String::from_utf8_lossy(&o.stderr);
     assert!(e.contains("38400") && e.contains("I/Q"), "{e}");
     let real = d.join("real.wav");
-    gen_psk(&real, false, "12000", "4");
+    gen_psk(&real, false, "12000", "4", "0.35");
     let o = sa(&[
         "demod",
         "psk",
@@ -116,6 +120,28 @@ fn limits_are_refused_with_the_reason() {
         e.contains("above half the sample rate") && e.contains("real record"),
         "{e}"
     );
+    // The RRC op: accepted up to 0.8·Fd on I/Q, with a warning when (1 + α)·Br > Fd.
+    let out = d.join("rrc.wav");
+    let rrc = |br: &str, alpha: &str| {
+        let (b, a) = (format!("br={br}"), format!("alpha={alpha}"));
+        sa(&[
+            "op",
+            "--output",
+            out.to_str().unwrap(),
+            "rrc",
+            iq.to_str().unwrap(),
+            &b,
+            &a,
+        ])
+    };
+    let o = rrc("38400", "0.5");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let e = String::from_utf8_lossy(&o.stderr);
+    assert!(e.contains("warning") && e.contains("folds"), "{e}");
+    let o = rrc("30000", "0.35");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("folds"));
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// The user's record: QPSK at ≈ 24000.256 Bd with the equalizer locks over 10 s (MER about

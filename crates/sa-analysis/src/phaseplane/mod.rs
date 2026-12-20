@@ -541,7 +541,7 @@ impl DemodParams {
                 return Err(format!(
                     "Br {} Bd is above half the sample rate ({} Hz) of this real record: its \
                      band 0…{} Hz cannot hold the signal (converting it to I/Q does not \
-                     widen it; record or resample at a higher rate)",
+                     widen it; record at a higher rate, or open the original I/Q record)",
                     self.br,
                     sr / 2.0,
                     sr / 2.0
@@ -850,7 +850,14 @@ impl FrontEnd {
             if n >= b {
                 continue;
             }
-            if n != ph_at || since >= 4096 {
+            // L = 1: the anchor of before (every 4096 buffer positions), bit-identical; with
+            // upsampling every 4096 input samples and after any gap.
+            let anchor = if up == 1 {
+                i % 4096 == 0 || ph.re == 0.0 && ph.im == 0.0
+            } else {
+                n != ph_at || since >= 4096
+            };
+            if anchor {
                 ph = sa_dsp::spectral::phasor(n, -self.carrier, self.sr);
                 since = 0;
             }
