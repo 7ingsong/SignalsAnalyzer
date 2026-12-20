@@ -3367,14 +3367,18 @@ const SP_SCALE_MAX: f64 = 0.9;
 /// SA): the noise floor of the view sits at the bottom edge and the gain bar stretches the
 /// trace upwards from it.
 ///
-/// * Floor: the 10th percentile of the finite dB values of the view (robust: a deep null or
-///   `-inf` bin does not pull it down, the lines do not lift it).
-/// * Height: at gain 1 (the default position) the maximum of the view is at
-///   [`Self::TOP_FRAC`] of the height. The gain is `4^((SP_SCALE_DEFAULT − pos) /
-///   SP_SCALE_DEFAULT)`: ×4 with the thumb at the top, ×¼ at the bottom; dragging the thumb
-///   up raises the lines, a line above the top edge is clipped there.
-/// * A flat view (max − floor under [`Self::MIN_SPAN_DB`]) uses that span: no division by
-///   zero, the trace lies at the bottom.
+/// * Floor: the median of the finite dB values of the view (robust: a deep null or `-inf`
+///   bin does not pull it down, the lines do not lift it). The noise (or the AM envelope's
+///   continuum) sits at the bottom; the half of it under the median clamps to the baseline.
+/// * Height: at gain 1 (the default position) the full height is
+///   `max(max − floor, MIN_SPAN_DB) / TOP_FRAC` dB: a line more than [`Self::MIN_SPAN_DB`]
+///   above the floor reaches [`Self::TOP_FRAC`] of the height, a weaker line (or plain
+///   noise) stays proportionally lower and is not stretched to the top. The gain is
+///   `4^((SP_SCALE_DEFAULT − pos) / SP_SCALE_DEFAULT)`: ×4 with the thumb at the top, ×¼ at
+///   the bottom; dragging the thumb up raises the lines about the fixed baseline, a line
+///   above the top edge is clipped there.
+/// * A flat view uses the [`Self::MIN_SPAN_DB`] span: no division by zero, the trace lies
+///   at the bottom.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct GraphScale {
     /// dB at the bottom edge (the noise floor).
@@ -3384,10 +3388,12 @@ struct GraphScale {
 }
 
 impl GraphScale {
-    /// Height fraction of the view's maximum at the default gain.
+    /// Height fraction of the view's maximum at the default gain (when it is at least
+    /// [`Self::MIN_SPAN_DB`] above the floor).
     const TOP_FRAC: f32 = 0.85;
-    /// Smallest max − floor used for the scale (dB).
-    const MIN_SPAN_DB: f32 = 3.0;
+    /// Smallest max − floor used for the scale (dB): at the default gain a line this far
+    /// above the floor reaches [`Self::TOP_FRAC`] of the height.
+    const MIN_SPAN_DB: f32 = 20.0;
     /// Margins of the trace inside the plot (pixels): the floor sits `BOTTOM_PX` above the
     /// bottom edge, a clipped line stops `TOP_PX` under the top.
     const BOTTOM_PX: f32 = 3.0;
@@ -3403,7 +3409,7 @@ impl GraphScale {
             };
         }
         let max = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let k = (v.len() - 1) / 10;
+        let k = v.len() / 2;
         let (_, floor, _) = v.select_nth_unstable_by(k, f32::total_cmp);
         let floor = *floor;
         let pos = if pos.is_finite() {

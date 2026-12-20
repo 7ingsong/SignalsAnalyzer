@@ -276,6 +276,18 @@ fn gain_bar(r: Rect) -> (Pos2, Pos2, Rect) {
     )
 }
 
+/// Height fraction of the strongest finite bin of `db` under its own [`GraphScale`] at
+/// `pos`: 0.85 when it stands ≥ `MIN_SPAN_DB` above the median floor, proportionally lower
+/// for a weaker line (#44 stage 2).
+fn max_frac(db: &[f32], pos: f64) -> f32 {
+    let mx = db
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(f32::NEG_INFINITY, f32::max);
+    GraphScale::new(db, pos).frac(mx)
+}
+
 fn no_preview(acts: &[PpAction]) -> bool {
     !acts.iter().any(|a| matches!(a, PpAction::Preview(_)))
 }
@@ -296,11 +308,13 @@ fn live_db_near(w: &PhasePlaneWin, f: f64, tol: f64) -> f32 {
 /// The real window: arrows, thumb drag and track page on `pp_sp_scale`. Thumb up lowers
 /// `sp_scale` and raises every point of the trace about the fixed baseline by the gain
 /// `4^(Δpos/0.45)` (the floor's y stays); at the top the peak is clipped at the top margin;
-/// at the bottom the peak is at 85 % / 4. The gain never asks for a new live graph.
+/// at the bottom the peak is at its default height / 4. The gain never asks for a new live
+/// graph. AM on the Es/N0 10 dB record; X^8 at 20 dB (at 10 dB its line is ≈ 4 dB over the
+/// median floor and stays low by design: #44 stage 2, the 20 dB minimum span).
 #[test]
 fn gain_bar_drives_the_drawn_trace_about_a_fixed_floor() {
-    let s = psk8(40_000, 10.0, 7);
     for am in [true, false] {
+        let s = psk8(40_000, if am { 10.0 } else { 20.0 }, 7);
         let mut w = win(1800.0, 2400.0, 8);
         (w.isd.params.am, w.isd.params.xn, w.isd.params.degree) = (am, !am, 8);
         let mut d = Drv::new();
@@ -311,9 +325,15 @@ fn gain_bar_drives_the_drawn_trace_about_a_fixed_floor() {
         let t0 = trace(&sh, r);
         assert!(t0.len() > 100, "am {am}: trace of {} points", t0.len());
         assert!((w.sp_scale - SP_SCALE_DEFAULT).abs() < 1e-12);
-        // Default: peak at 85 %.
+        // Default: peak at the scale's height of the view's maximum (85 % for a strong line).
         let f0 = yfrac(r, peak_y(&t0));
-        assert!((f0 - 0.85).abs() < 0.01, "am {am}: default peak at {f0}");
+        let pk = max_frac(&w.preview.as_ref().unwrap().spec.db, SP_SCALE_DEFAULT);
+        assert!(
+            (f0 - pk).abs() < 0.01,
+            "am {am}: default peak at {f0}, scale says {pk}"
+        );
+        // Strong enough that ×4 clips it at the top (checked below).
+        assert!(pk > 0.3, "am {am}: default peak at {pk}");
 
         // Three clicks on the up arrow: −0.03, gain 4^(0.03/0.45).
         let (up, down, track) = gain_bar(r);
@@ -395,7 +415,7 @@ fn gain_bar_drives_the_drawn_trace_about_a_fixed_floor() {
             w.sp_scale
         );
 
-        // Drag the thumb to the bottom: smallest gain, the peak at 0.85 / 4.
+        // Drag the thumb to the bottom: smallest gain, the peak at its default height / 4.
         let u = w.sp_scale / SP_SCALE_MAX;
         let grab = Pos2::new(
             track.center().x,
@@ -410,7 +430,7 @@ fn gain_bar_drives_the_drawn_trace_about_a_fixed_floor() {
         let t3 = trace(&d.frame(&mut w, &s, Vec::new()).1, r);
         let f3 = yfrac(r, peak_y(&t3));
         assert!(
-            (f3 - 0.85 / 4.0).abs() < 0.01,
+            (f3 - pk / 4.0).abs() < 0.01,
             "am {am}: smallest-gain peak {f3}"
         );
         // The floor's y is the same at every gain: the lowest point never goes below it.
@@ -424,10 +444,10 @@ fn gain_bar_drives_the_drawn_trace_about_a_fixed_floor() {
     }
 }
 
-/// The live graph of the 8-PSK record (2400 Bd, 1800 Hz, Es/N0 10 dB) in AM or X^8 at the
-/// default gain: the window, its spectrum and the full-view scale.
-fn psk8_live(am: bool, seed: u64) -> (PhasePlaneWin, Vec<Shape>, GraphScale) {
-    let s = psk8(40_000, 10.0, seed);
+/// The live graph of the 8-PSK record (2400 Bd, 1800 Hz, Es/N0 `esn0` dB) in AM or X^8 at
+/// the default gain: the window, its spectrum and the full-view scale.
+fn psk8_live(am: bool, seed: u64, esn0: f64) -> (PhasePlaneWin, Vec<Shape>, GraphScale) {
+    let s = psk8(40_000, esn0, seed);
     let mut w = win(1800.0, 2400.0, 8);
     (w.isd.params.am, w.isd.params.xn, w.isd.params.degree) = (am, !am, 8);
     let mut d = Drv::new();
@@ -450,15 +470,16 @@ fn live_median(w: &PhasePlaneWin, centre: f64, half: f64, inside: bool) -> f32 {
     )
 }
 
-/// 8-PSK 2400 Bd at 1800 Hz, 8 kHz, Es/N0 10 dB, default gain: AM shows the Br line above
-/// half height (at 85 %: it is the view's maximum) and the empty part of the envelope
-/// spectrum above (1 + α)·Br ≈ 3.2 kHz on the floor; X^8 shows N·fc (85 %) and N·fc ± Br
-/// above half height.
+/// 8-PSK 2400 Bd at 1800 Hz, 8 kHz, default gain: AM (Es/N0 10 dB) shows the Br line
+/// above half height (it is the view's maximum) and the empty part of the envelope
+/// spectrum above (1 + α)·Br ≈ 3.2 kHz on the floor; X^8 at 20 dB shows N·fc and N·fc ± Br
+/// above half height. At 10 dB the X^8 line stands only ≈ 4 dB over the median floor and
+/// is not stretched (#44 stage 2: under half height, see the test below).
 #[test]
 fn psk8_lines_above_half_height_at_the_default_gain() {
     let br = 2400.0;
     for am in [true, false] {
-        let (w, _, scale) = psk8_live(am, 11);
+        let (w, _, scale) = psk8_live(am, 11, if am { 10.0 } else { 20.0 });
         let df = w.preview.as_ref().unwrap().spec.df;
         let lines: Vec<(&str, f64)> = if am {
             vec![("Br", br)]
@@ -472,7 +493,9 @@ fn psk8_lines_above_half_height_at_the_default_gain() {
             eprintln!("am {am}: {name} at {f} Hz: {db:.1} dB, {fr:.3} of the height");
             assert!(fr > 0.5, "am {am}: {name} at {fr:.3} of the height");
         }
-        assert!((scale.frac(live_db_near(&w, lines[0].1, 2.0 * df)) - 0.85).abs() < 1e-3);
+        // The first line is the view's maximum.
+        let pk = max_frac(&w.preview.as_ref().unwrap().spec.db, w.sp_scale);
+        assert!((scale.frac(live_db_near(&w, lines[0].1, 2.0 * df)) - pk).abs() < 1e-3);
         if am {
             // Above 3.3 kHz: noise only, on the floor.
             let out = live_median(&w, 1650.0, 1650.0, false);
@@ -491,7 +514,7 @@ fn psk8_lines_above_half_height_at_the_default_gain() {
 fn psk8_noise_sits_low_at_the_default_gain() {
     let mut bad = Vec::new();
     for am in [true, false] {
-        let (w, sh, scale) = psk8_live(am, 11);
+        let (w, sh, scale) = psk8_live(am, 11, 10.0);
         let r = w.graph_rect;
         let noise = if am {
             live_median(&w, 1600.0, 1600.0, true)
@@ -512,15 +535,31 @@ fn psk8_noise_sits_low_at_the_default_gain() {
     assert!(bad.is_empty(), "{bad:?}");
 }
 
-/// U-10: a pinch over the X^8 graph (around N·fc) and a pinch over the AM graph (around Br)
-/// recompute the scale from the visible bins: the drawn peak is again at 85 %, the lines in
-/// view stay above half height, nothing is drawn above the plot, and the floor is the
-/// visible range's (not the full view's).
+/// #44 stage 2: a weak X^8 line (Es/N0 10 dB: ≈ 4 dB over the median floor) is drawn in
+/// proportion to the 20 dB minimum span, not stretched to 85 %: under half height, but
+/// above the noise median.
+#[test]
+fn psk8_weak_xn_line_is_not_stretched() {
+    let (w, _, scale) = psk8_live(false, 11, 10.0);
+    let df = w.preview.as_ref().unwrap().spec.df;
+    let db = live_db_near(&w, 8.0 * 1800.0, 2.0 * df);
+    let fr = scale.frac(db);
+    let nf = scale.frac(live_median(&w, 0.0, f64::INFINITY, true));
+    eprintln!("x^8 10 dB: line {db:.1} dB at {fr:.3}, noise median at {nf:.3}");
+    assert!(fr < 0.5 && fr > nf, "line at {fr:.3}, noise at {nf:.3}");
+    assert!((fr - (db - scale.floor) / GraphScale::MIN_SPAN_DB * 0.85).abs() < 1e-3);
+}
+
+/// U-10: a pinch over the X^8 graph (around N·fc, Es/N0 20 dB) and a pinch over the AM
+/// graph (around Br, 10 dB) recompute the scale from the visible bins: the drawn peak is
+/// again at the visible scale's height of the maximum, the lines in view stay above half
+/// height, nothing is drawn above the plot, and the floor is the visible range's (not the
+/// full view's).
 #[test]
 fn scale_recomputed_after_a_frequency_zoom() {
-    let s = psk8(40_000, 10.0, 13);
     let br = 2400.0;
     for am in [true, false] {
+        let s = psk8(40_000, if am { 10.0 } else { 20.0 }, 13);
         let mut w = win(1800.0, br, 8);
         (w.isd.params.am, w.isd.params.xn, w.isd.params.degree) = (am, !am, 8);
         let mut d = Drv::new();
@@ -569,7 +608,6 @@ fn scale_recomputed_after_a_frequency_zoom() {
         );
         let t = trace(&sh, r);
         let fp = yfrac(r, peak_y(&t));
-        assert!((fp - 0.85).abs() < 0.015, "am {am}: zoomed peak at {fp}");
         assert!(t.iter().all(|q| q.y >= r.top() + GraphScale::TOP_PX - 0.01));
         // The scale of the visible bins (as the window slices them).
         let n = v.spec.db.len();
@@ -583,6 +621,11 @@ fn scale_recomputed_after_a_frequency_zoom() {
         assert!(
             zs != full,
             "am {am}: the scale did not change with the view"
+        );
+        let zpk = max_frac(&v.spec.db[k0..k1], w.sp_scale);
+        assert!(
+            (fp - zpk).abs() < 0.015,
+            "am {am}: zoomed peak at {fp}, scale says {zpk}"
         );
         let lines: Vec<f64> = if am {
             vec![br]
@@ -603,11 +646,12 @@ fn scale_recomputed_after_a_frequency_zoom() {
             w.fviews
         );
         let t = trace(&d.frame(&mut w, &s, Vec::new()).1, r);
-        assert!((yfrac(r, peak_y(&t)) - 0.85).abs() < 0.01);
+        assert!((yfrac(r, peak_y(&t)) - max_frac(&v.spec.db, w.sp_scale)).abs() < 0.01);
     }
 }
 
-/// The corrector's X^N spectrum after Auto uses the same scale: the drawn peak at 85 % at
+/// The corrector's X^N spectrum after Auto uses the same scale: the drawn peak at 85 % (a
+/// strong line) at
 /// the default gain, every drawn point on `GraphScale` of the visible corrector bins, and
 /// the gain bar clips it at the top.
 #[test]

@@ -91,3 +91,23 @@ fn flat_spectrum_does_not_divide_by_zero() {
     let s = GraphScale::new(&[-3.0], SP_SCALE_DEFAULT);
     assert!(s.y(-3.0, 10.0, 10.0).is_finite());
 }
+
+#[test]
+fn weak_line_and_plain_noise_stay_low_at_default() {
+    // A line 10 dB over a −60 dB floor: half of the 20 dB minimum span, 0.425 of the height.
+    let mut db = vec![-60.0f32; 1000];
+    db[400] = -50.0;
+    let s = GraphScale::new(&db, SP_SCALE_DEFAULT);
+    assert_eq!(s.floor, -60.0);
+    assert!((s.frac(-50.0) - 0.5 * GraphScale::TOP_FRAC).abs() < 1e-4);
+    // Noise ±3 dB around −60: the median at the bottom, the peaks under a third.
+    let db: Vec<f32> = (0..1000)
+        .map(|i| -60.0 + ((i * 37) % 7) as f32 - 3.0)
+        .collect();
+    let s = GraphScale::new(&db, SP_SCALE_DEFAULT);
+    assert!((s.floor + 60.0).abs() <= 1.0, "floor {}", s.floor);
+    assert!(s.frac(-57.0) < 0.2);
+    // The median: half of the noise clamps to the baseline.
+    let at_base = db.iter().filter(|&&v| s.frac(v) == 0.0).count();
+    assert!(at_base >= 500, "{at_base} at the baseline");
+}
