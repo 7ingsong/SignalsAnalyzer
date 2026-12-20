@@ -1960,32 +1960,41 @@ impl ChannelAnalysis {
         if data.is_empty() {
             return;
         }
-        // Up to 16 channels spread over the band.
+        // Up to 16 channels spread over the band, and each one's neighbour: service symbols
+        // are on every channel, so both sets must hold them (a scattered-pilot lattice whose
+        // pilot carriers fall on the stride puts every probe in one phase of its cycle, but
+        // never a carrier and its neighbour: O-43).
         let step = data.len().div_ceil(16).max(1);
-        let probe: Vec<Vec<C64>> = data
-            .iter()
+        let unit = |b: i64| -> Vec<C64> {
+            self.channel(b)
+                .into_iter()
+                .map(|v| unit_pow(v, 1))
+                .collect()
+        };
+        let probe: Vec<Vec<C64>> = data.iter().step_by(step).map(|&b| unit(b)).collect();
+        let next: Vec<Vec<C64>> = (0..data.len())
             .step_by(step)
-            .map(|&b| {
-                self.channel(b)
-                    .into_iter()
-                    .map(|v| unit_pow(v, 1))
-                    .collect()
-            })
+            .map(|i| unit(data[(i + 1).min(data.len() - 1)]))
             .collect();
+        let median = |set: &[Vec<C64>], n: usize, s: usize| -> f64 {
+            let mut cs: Vec<f64> = set
+                .iter()
+                .map(|w| {
+                    let sub: Vec<C64> = w.iter().skip(s).step_by(n).copied().collect();
+                    coherence(&sub).0
+                })
+                .collect();
+            cs.sort_by(f64::total_cmp);
+            cs[cs.len() / 2]
+        };
         for n in 2..=MAX_SERVICE_PERIOD {
             if self.nsym / n < 8 {
                 break;
             }
             for s in 0..n {
-                let mut cs: Vec<f64> = probe
-                    .iter()
-                    .map(|w| {
-                        let sub: Vec<C64> = w.iter().skip(s).step_by(n).copied().collect();
-                        coherence(&sub).0
-                    })
-                    .collect();
-                cs.sort_by(f64::total_cmp);
-                if cs[cs.len() / 2] >= PILOT_COHERENCE {
+                if median(&probe, n, s) >= PILOT_COHERENCE
+                    && (data.len() < 2 || median(&next, n, s) >= PILOT_COHERENCE)
+                {
                     self.service = Some((n, s));
                     return;
                 }
@@ -2063,7 +2072,7 @@ impl ChannelAnalysis {
             if let Some(l) = lattice {
                 // O-43: the lattice's carriers between the first and the last found that
                 // missed the per-carrier test (a noisy or faded carrier) are pilots too, when
-                // the lattice phase is their most coherent one.
+                // the lattice phase is their most coherent one by more than the noise.
                 let lo = carriers.iter().map(|c| c.0).min().unwrap_or(0);
                 let hi = carriers.iter().map(|c| c.0).max().unwrap_or(0);
                 for (b, w) in &cand {
@@ -2080,7 +2089,13 @@ impl ChannelAnalysis {
                             lag_coherence(&sub, 1).0
                         })
                         .collect();
-                    if (0..p).all(|t| t == ph || cs[t] < cs[ph]) {
+                    // ... and stands out of the other phases beyond the noise (max(3σ₀, 0.2),
+                    // `scatter::mark_floor`): a data carrier in a gap of the pilots is not
+                    // marked.
+                    let others = (cs.iter().sum::<f64>() - cs[ph]) / (p - 1) as f64;
+                    if (0..p).all(|t| t == ph || cs[t] < cs[ph])
+                        && cs[ph] - others > scatter::mark_floor(self.nsym / p)
+                    {
                         carriers.push((*b, ph));
                     }
                 }

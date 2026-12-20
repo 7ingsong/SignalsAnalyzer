@@ -16,8 +16,10 @@
 //! its carriers by the coherence contrast `x_b = C_b(s_b) − mean_{s≠s_b} C_b(s)` (C the lag-p
 //! coherence of the carrier's symbols of phase s), less a noise allowance of 3σ₀ per carrier
 //! (σ₀ the standard deviation of the coherence of n − 1 random phase products), so that a
-//! lattice with non-pilot carriers in it loses. The best lattice is accepted when it holds at
-//! least max(3, 10 % of the channels) carriers, ≥ 70 % of them have their highest coherence
+//! lattice with non-pilot carriers in it loses. Only the lattice's carriers whose contrast
+//! exceeds max(3σ₀, 0.2) are marked (a data carrier in a gap of the pilots is not). The
+//! best lattice is accepted when it marks at least max(4, 10 % of the channels) carriers and,
+//! over its span, the mean pilot coherence is ≥ 0.35, ≥ 70 % of them have their highest coherence
 //! at the lattice's phase, the mean contrast is ≥ 0.15 and both the mean pilot coherence over
 //! the chance level and the mean contrast stand out by z ≥ max(5, √(2·ln(20·H))) standard
 //! errors (H lattices tried). Lattice carriers at both ends without contrast (beyond the
@@ -50,6 +52,10 @@ use super::{
 pub const MAX_LATTICE_STEP: usize = 16;
 /// Smallest mean coherence contrast of an accepted pooled lattice.
 const LATTICE_MIN_CONTRAST: f64 = 0.15;
+/// Fewest carriers of a pooled lattice.
+const LATTICE_MIN_CARRIERS: usize = 4;
+/// Smallest mean coherence of a pooled lattice's pilot symbols.
+const LATTICE_MIN_COHERENCE: f64 = 0.35;
 /// Smallest share of a pooled lattice's carriers whose most coherent phase is the lattice's.
 const LATTICE_MIN_AGREE: f64 = 0.7;
 /// Coherence (lag p, in every phase of the cycle) of a lattice carrier that is a continuous
@@ -84,6 +90,22 @@ impl PilotLattice {
         (0..p).find(|&k| (b - self.first_bin - self.shift * k as i64).rem_euclid(self.spacing) == 0)
     }
 }
+
+/// Smallest coherence contrast (lattice phase over the mean of the other phases) of a carrier
+/// marked as a pilot carrier with `n` pilot symbols: 3σ₀ (σ₀ the standard deviation of the
+/// coherence of n − 1 random phase products), at least [`MARK_MIN_CONTRAST`] (data carriers
+/// of real and generated records scatter more than σ₀: up to about 0.18 over 600 symbols).
+pub(super) fn mark_floor(n: usize) -> f64 {
+    noise_allowance(n).max(MARK_MIN_CONTRAST)
+}
+
+/// 3σ₀ of [`mark_floor`]: the noise allowance per carrier of the lattice score.
+fn noise_allowance(n: usize) -> f64 {
+    3.0 * ((4.0 - PI) / (4.0 * (n.max(2) - 1) as f64)).sqrt()
+}
+
+/// Absolute floor of [`mark_floor`].
+const MARK_MIN_CONTRAST: f64 = 0.2;
 
 /// Inverse of `a` modulo `p` (`None` when not coprime).
 fn inv_mod(a: i64, p: i64) -> Option<i64> {
@@ -273,7 +295,7 @@ impl ChannelAnalysis {
             let m = (n - 1) as f64;
             let mu0 = (PI / (4.0 * m)).sqrt();
             let sd0 = ((4.0 - PI) / (4.0 * m)).sqrt();
-            let tau = 3.0 * sd0;
+            let tau = noise_allowance(n);
             let pi = p as i64;
             let mut hyps = 0usize;
             // (score, g, r, sigma, s0)
@@ -333,9 +355,17 @@ impl ChannelAnalysis {
                 .map_or(ta, |x| x + 1)
                 .max(ta);
             let all = &members;
+            // The acceptance statistics over the span; marked as pilots inside it only the
+            // carriers that stand out (a data carrier in a gap of the pilots is not marked).
             let members = &all[ta..tb];
+            let floor = mark_floor(n);
+            let marked: Vec<usize> = members
+                .iter()
+                .filter(|m| xs(m) > floor)
+                .map(|m| m.0)
+                .collect();
             let nm = members.len();
-            if nm < need {
+            if marked.len() < need.max(LATTICE_MIN_CARRIERS) {
                 continue;
             }
             let agree = members
@@ -349,6 +379,7 @@ impl ChannelAnalysis {
             let se_x = se * (1.0 + 1.0 / (p - 1) as f64).sqrt();
             if (agree as f64) < LATTICE_MIN_AGREE * nm as f64
                 || mean_x < LATTICE_MIN_CONTRAST
+                || mean_c < LATTICE_MIN_COHERENCE
                 || (mean_c - mu0) / se < z_need
                 || mean_x / se_x < z_need
             {
@@ -367,7 +398,7 @@ impl ChannelAnalysis {
             let mut fixed = Vec::new();
             let mut carriers = Vec::new();
             let mut coh = Vec::new();
-            for (j, &(i, s)) in all.iter().enumerate() {
+            for &(i, s) in all.iter() {
                 let (b, w) = &cand[i];
                 let (c1, w1) = lag_coherence(w, 1);
                 if c1 >= LATTICE_FIXED_LAG1 && cs[i].iter().all(|&c| c >= LATTICE_FIXED_COHERENCE) {
@@ -387,7 +418,7 @@ impl ChannelAnalysis {
                     });
                     continue;
                 }
-                if j < ta || j >= tb {
+                if !marked.contains(&i) {
                     continue;
                 }
                 carriers.push((*b, s));
