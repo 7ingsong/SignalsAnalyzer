@@ -6,10 +6,10 @@
 //!   1 Hz … 0.49·Fd, checked = RRC matched filter with the combo value as Br 5 Hz … 0.6·Fd and α
 //!   0.05 … 1; the value defaults to the dem's Br) · **BR** field (type, Enter; copied from the
 //!   global Br when the window opens, spec §3.3) with columns of ▲/▼ spin buttons, one per
-//!   digit (±10, ±1 │ ±0.1 … ±0.00001 Bd); with `Track` the tracked Br and `Use` (copy it into
-//!   the box) · phase tools: auto phase sync checkbox (SA's: the best sampling instant at the
-//!   Br in the box, no Br estimation, D-2) + `A` (adopt the automatic phase and switch to
-//!   manual), `Track` (Br tracking, off by default, remembered), `<= Exactly` (fine phase of
+//!   digit (±10, ±1 │ ±0.1 … ±0.00001 Bd; as in SA the Br is found by stepping it until the
+//!   level lines are straight) · phase tools: auto phase sync checkbox (SA's: the best sampling
+//!   instant at the Br in the box, which is taken as correct — no Br estimation, D-2) + `A`
+//!   (adopt the automatic phase and switch to manual), `<= Exactly` (fine phase of
 //!   the decision instant) and `<= Roughly` (coarse phase, manual mode) sliders · levels (2…256)
 //!   and `Raw` (HEX bytes with `x` instead of the default 32-symbol map) · `More ▾` (bit
 //!   mapping, invert, differential, format, integrate-and-dump, double half-wave, equal
@@ -98,21 +98,6 @@ pub fn remembered_fsk_filter(ctx: &egui::Context) -> Option<FskFilterMemory> {
 /// Remember the input filter group (the app sets it from `settings.json` at start).
 pub fn remember_fsk_filter(ctx: &egui::Context, m: Option<FskFilterMemory>) {
     ctx.data_mut(|d| d.insert_temp(fsk_filter_id(), m));
-}
-
-fn fsk_track_id() -> egui::Id {
-    egui::Id::unique("sa_fsk_track_memory")
-}
-
-/// The remembered `Track` check box of the FSK dem (D-2; off until set): new windows open with
-/// it, across documents and (in `settings.json`) restarts. A session restores its own.
-pub fn remembered_fsk_track(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp(fsk_track_id())).unwrap_or(false)
-}
-
-/// Remember the `Track` check box (the app sets it from `settings.json` at start).
-pub fn remember_fsk_track(ctx: &egui::Context, on: bool) {
-    ctx.data_mut(|d| d.insert_temp(fsk_track_id(), on));
 }
 
 /// Default palette of the level display (GitHub #43): black → green → pale green, the
@@ -804,6 +789,9 @@ impl FskWin {
     pub fn restore_session(&mut self, st: &FskState) {
         self.sel = st.sel;
         self.params = st.params.clone();
+        // The window has no Br tracking (as SA, D-2): a session saved by development builds
+        // with the `Track` check box on opens with the automatic phase at the entered Br.
+        self.params.track = false;
         self.preset = st.preset;
         self.map_text = st.map_text.clone();
         self.invert = st.invert;
@@ -899,43 +887,13 @@ impl FskWin {
         }
     }
 
-    /// First frame: start with the remembered input filter (U-32) and `Track` check box
-    /// (D-2), unless a session gave them.
+    /// First frame: start with the remembered input filter (U-32), unless a session gave it.
     fn take_remembered_filter(&mut self, ctx: &egui::Context) {
         if std::mem::replace(&mut self.filter_seen, true) {
             return;
         }
         if let Some(m) = remembered_fsk_filter(ctx) {
             self.apply_filter_memory(&m);
-        }
-        if remembered_fsk_track(ctx) {
-            self.set_track(true);
-        }
-    }
-
-    /// The `Track` check box (D-2): Br tracking on / off. Ticking it ticks the automatic phase
-    /// (tracking estimates the phase too).
-    pub fn set_track(&mut self, on: bool) {
-        self.params.track = on;
-        if on {
-            self.params.auto_phase = true;
-        }
-    }
-
-    /// The Br tracked by the current result (Track on), if any: shown next to the Br box with
-    /// `Use`.
-    pub fn tracked_br(&self) -> Option<f64> {
-        let r = self.result.as_ref()?;
-        (r.params.timing_mode() == demod::TimingMode::Track && r.timing.br_tracked.is_finite())
-            .then_some(r.timing.br_tracked)
-    }
-
-    /// `Use` (D-2): the tracked Br into the Br box (on the box's 0.00001 Bd grid).
-    pub fn use_tracked_br(&mut self) {
-        if let Some(b) = self.tracked_br()
-            && b > 0.0
-        {
-            self.params.br = (b * 1e5).round() / 1e5;
         }
     }
 
@@ -1092,7 +1050,6 @@ impl FskWin {
                 }
             }
             "threshold" => self.params.threshold = num,
-            "track" => self.set_track(v != "0"),
             "rectify" => self.params.set_rectify(v != "0"),
             "rect_centre" => self.params.rect_centre = num,
             "map" if v == "apco25" => self.select_apco25(),
@@ -1309,10 +1266,6 @@ impl FskWin {
     ///   [`demod::rephase_for_br`]), so a Br step turns the level lines about the display's
     ///   left edge instead of the record start.
     fn follow_phase_edits(&mut self, before: &FskDemodParams) {
-        // Tracking needs the automatic phase: the manual phase unticks Track.
-        if !self.params.auto_phase {
-            self.params.track = false;
-        }
         if before.auto_phase
             && !self.params.auto_phase
             && self.params.phase == before.phase
@@ -1352,11 +1305,6 @@ impl FskWin {
         let before = self.params.clone();
         self.top_bar(ui, &mut actions);
         self.follow_phase_edits(&before);
-        // New windows open with this window's Track, also when unticking the automatic phase
-        // unticked it.
-        if self.params.track != before.track {
-            remember_fsk_track(ui.ctx(), self.params.track);
-        }
         // The input filter's value follows the dem's Br until it is edited by hand (U-26).
         if !self.filter_value_set {
             self.filter_value = self.clamp_filter_value(self.params.br);
@@ -1497,23 +1445,6 @@ impl FskWin {
             // BR field + spin columns.
             group(ui, &mut |ui| {
                 br_control(ui, self.id, &mut self.params.br);
-                // Track on (D-2): the tracked Br and a one-click copy into the box.
-                if let Some(b) = self.tracked_br() {
-                    ui.add_space(4.0);
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(format!("{b:.5}")).monospace())
-                            .on_hover_text("Br tracked by Track (Bd)");
-                        let differs = (b * 1e5).round() / 1e5 != self.params.br;
-                        let r = ui
-                            .add_enabled(differs, egui::Button::new("Use").small())
-                            .on_hover_text("Copy the tracked Br into the Br box")
-                            .on_disabled_hover_text("The Br box has the tracked Br");
-                        crate::tour::anchor(ui, "fsk:Use", r.rect);
-                        if r.clicked() {
-                            self.use_tracked_br();
-                        }
-                    });
-                }
             });
             // Phase tools.
             group(ui, &mut |ui| {
@@ -1523,7 +1454,7 @@ impl FskWin {
                             "Automatic phase synchronization (D-2, default on), as SA's: the \
                              best sampling instant at the Br in the box, which is taken as \
                              correct (a wrong Br shows as level lines that slope and cross; \
-                             step the Br to straighten them). With Track the Br is tracked too.",
+                             step the Br with the arrows to straighten them).",
                         );
                         crate::tour::anchor(ui, "fsk:auto", r.rect);
                         let can = self.result.as_ref().is_some_and(|r| r.params.auto_phase);
@@ -1546,17 +1477,6 @@ impl FskWin {
                         ui.label("<= Exactly");
                     });
                     ui.horizontal(|ui| {
-                        let mut track = self.params.track;
-                        let r = ui.checkbox(&mut track, "Track").on_hover_text(
-                            "Track the symbol rate (off by default): the clock line with a Br \
-                             search over ±2 %, bursts timed one by one; the tracked Br is shown \
-                             next to the Br box with Use. Ticks the automatic phase.",
-                        );
-                        crate::tour::anchor(ui, "fsk:Track", r.rect);
-                        if r.changed() {
-                            // Remembered for new windows in `ui` (with every other change).
-                            self.set_track(track);
-                        }
                         ui.add_enabled(
                             !self.params.auto_phase,
                             egui::Slider::new(&mut self.params.phase, 0.0..=1.0).show_value(false),
@@ -2467,29 +2387,15 @@ impl FskWin {
                 BitFormat::Bytes => "Bytes (HEX)",
             }
         ));
-        match r.map(|r| (r, r.params.timing_mode())) {
-            Some((r, demod::TimingMode::Track)) => {
-                h.push_str(&format!(
-                    "Br tracked: {}\n",
-                    crate::plot_util::fmt_freq_upto(r.timing.br_tracked, 5)
-                ));
-                if r.timing.mirror_ambiguous {
-                    h.push_str(fsk::MIRROR_AMBIGUOUS_MSG);
-                    h.push('\n');
-                } else if !r.timing.locked {
-                    h.push_str(&format!(
-                        "Clock line weak ({:.1} dB): check Br\n",
-                        r.timing.line_db
-                    ));
-                }
-            }
-            Some((r, demod::TimingMode::Phase)) if !r.timing.locked => {
-                h.push_str(&format!(
-                    "Eye nearly closed (contrast {:.2}): check Br (or few transitions in the fragment)\n",
-                    r.timing.eye_contrast.unwrap_or(0.0)
-                ));
-            }
-            _ => {}
+        // The window has no Br tracking (D-2, as SA): the automatic phase at the entered Br.
+        if let Some(r) = r
+            && r.params.timing_mode() == demod::TimingMode::Phase
+            && !r.timing.locked
+        {
+            h.push_str(&format!(
+                "Eye nearly closed (contrast {:.2}): check Br (or few transitions in the fragment)\n",
+                r.timing.eye_contrast.unwrap_or(0.0)
+            ));
         }
         h.push_str("Data:\n");
         h
@@ -2597,18 +2503,15 @@ impl FskWin {
                 |r| {
                     let t = &r.timing;
                     let timing = match r.params.timing_mode() {
-                        demod::TimingMode::Track => format!(
-                            "Track · clock line {:.1} dB · Br {:.4}",
-                            t.line_db, t.br_tracked
-                        ),
-                        demod::TimingMode::Phase => format!(
-                            "auto phase · eye contrast {:.2} · Br {:.4} (not tracked)",
-                            t.eye_contrast.unwrap_or(f64::NAN),
-                            r.params.br
-                        ),
                         demod::TimingMode::Manual => {
                             format!("manual phase · Br {:.4}", r.params.br)
                         }
+                        // The window never tracks the Br (D-2, as SA).
+                        demod::TimingMode::Phase | demod::TimingMode::Track => format!(
+                            "auto phase · eye contrast {:.2} · Br {:.4}",
+                            t.eye_contrast.unwrap_or(f64::NAN),
+                            r.params.br
+                        ),
                     };
                     format!(
                         "{} symbols · phase {:.3} · {timing} · ambiguous {:.2} %",
@@ -4416,6 +4319,8 @@ mod u32t_tester_tests;
 mod u34o_tester_tests;
 
 #[cfg(test)]
-mod d2_track_tests;
+mod d2_no_track_tester_tests;
+#[cfg(test)]
+mod d2_phase_only_tests;
 #[cfg(test)]
 mod d2t_tester_tests;

@@ -1,10 +1,9 @@
 //! Tester D-2 / D-3 / GitHub #43 in the FSK dem window (driven through `FskWin::ui`), beyond
-//! `d2_track_tests.rs`:
+//! `d2_phase_only_tests.rs`:
 //! * stepping the Br toward the truth with the phase only raises the eye contrast and clears
 //!   the "Eye nearly closed … check Br" line of the text panel;
-//! * a session with Track on and manual colour levels survives a JSON round trip, without
-//!   touching the remembered Track of new windows; a session saved before Track existed
-//!   opens with Track off even when new windows open with it;
+//! * a session with manual colour levels survives a JSON round trip; one saved with the
+//!   `Track` on (development builds) (and one saved before it) opens with the automatic phase at its Br;
 //! * the colour strip: a double-click goes back to Auto; it is drawn only in the Levels
 //!   display;
 //! * rapid real Br changes (no fake job): never more than one job running plus one draining,
@@ -120,18 +119,16 @@ fn stepping_the_br_toward_the_truth_opens_the_eye() {
     }
 }
 
-/// E-5 with D-2 / #43: Track on, manual colour levels and a palette survive a JSON round
-/// trip of the session; restoring it neither reads nor changes the remembered Track of new
-/// windows (off here), and the restored window demodulates in Track mode. A session saved
-/// before Track existed (no `track` field) opens with Track off even when new windows would
-/// open with it.
+/// E-5 with D-2 / #43: manual colour levels and a palette survive a JSON round trip of the
+/// session; the window has no Br tracking, so a session saved with `track` on (development
+/// builds with the Track check box) and one saved before it (no `track` field) both open with the
+/// automatic phase at the session's Br.
 #[test]
-fn session_round_trip_with_track_and_colour_levels() {
+fn session_round_trip_with_colour_levels_and_old_track() {
     let (s, params) = fsk2_pd(2.0);
     let mut h = Harness::new();
     let mut w = window(1, &s, &params, BR);
     settle(&mut h, &mut w);
-    w.set_track(true);
     w.lv_auto = false;
     w.lv_map = LevelMap {
         top_db: 12.5,
@@ -141,35 +138,23 @@ fn session_round_trip_with_track_and_colour_levels() {
     w.lv_palette = Palette::Inferno;
     let text = serde_json::to_string(&w.session_state()).unwrap();
     let st: FskState = serde_json::from_str(&text).unwrap();
-    assert!(!remembered_fsk_track(&h.ctx));
-    let mut w2 = window(2, &s, &params, 77.0);
-    w2.restore_session(&st);
-    settle(&mut h, &mut w2);
-    assert!(w2.params.track && w2.params.auto_phase);
-    assert!(!w2.lv_auto);
-    assert_eq!(w2.lv_map, w.lv_map);
-    assert_eq!(w2.lv_palette, Palette::Inferno);
-    assert_eq!(result(&w2).params.timing_mode(), demod::TimingMode::Track);
-    assert!(w2.tracked_br().is_some());
-    assert!(
-        !remembered_fsk_track(&h.ctx),
-        "a restored session does not change the memory"
-    );
-    // A session from before Track: new windows open with Track, the session without it.
-    remember_fsk_track(&h.ctx, true);
     let mut v = serde_json::to_value(&st).unwrap();
+    v["params"]["track"] = serde_json::json!(true);
+    let with_track: FskState = serde_json::from_value(v.clone()).unwrap();
     v["params"].as_object_mut().unwrap().remove("track");
-    let old: FskState = serde_json::from_value(v).unwrap();
-    let mut w3 = window(3, &s, &params, BR);
-    w3.restore_session(&old);
-    settle(&mut h, &mut w3);
-    assert!(!w3.params.track, "the old session's Track is off");
-    assert_eq!(result(&w3).params.timing_mode(), demod::TimingMode::Phase);
-    assert!(remembered_fsk_track(&h.ctx), "the memory stays");
-    // A new window (no session) takes the memory.
-    let mut w4 = window(4, &s, &params, BR);
-    frame(&mut h, &mut w4, Vec::new());
-    assert!(w4.params.track);
+    let before_track: FskState = serde_json::from_value(v).unwrap();
+    for (what, st) in [("track on", &with_track), ("no track field", &before_track)] {
+        let mut w2 = window(2, &s, &params, 77.0);
+        w2.restore_session(st);
+        settle(&mut h, &mut w2);
+        assert!(w2.params.auto_phase && !w2.params.track, "{what}");
+        assert!(!w2.lv_auto, "{what}");
+        assert_eq!(w2.lv_map, w.lv_map, "{what}");
+        assert_eq!(w2.lv_palette, Palette::Inferno, "{what}");
+        let r = result(&w2);
+        assert_eq!(r.params.timing_mode(), demod::TimingMode::Phase, "{what}");
+        assert_eq!(r.params.br, BR, "{what}");
+    }
 }
 
 /// GitHub #43: a double-click on the colour strip goes back to Auto (as on the sonogram); the
@@ -231,7 +216,6 @@ fn rapid_real_br_changes_keep_one_job_in_flight() {
     let (s, params) = fsk2_pd(60.0);
     let mut h = Harness::new();
     let mut w = window(1, &s, &params, BR);
-    w.set_track(true); // the slower timing: more overlap
     settle(&mut h, &mut w);
     let starts0 = w.starts;
     let mut br = BR;
@@ -261,7 +245,6 @@ fn cancelled_demodulation_ends_as_cancelled() {
     let (s, params) = fsk2_pd(120.0);
     let mut h = Harness::new();
     let mut w = window(1, &s, &params, BR);
-    w.set_track(true);
     frame(&mut h, &mut w, Vec::new());
     assert!(w.job.is_some(), "the first frame starts the job");
     w.apply_kv("br", "100.01");
@@ -288,7 +271,7 @@ fn cancelled_demodulation_ends_as_cancelled() {
 }
 
 /// The ITA-2 Baudot record (`SA_TEST_BAUDOT`, local only): channel L, the phase detector over
-/// 1150…1850 Hz on 100…220 s, FSK-2 dem with the automatic phase (no Track): at 50.00 Bd the
+/// 1150…1850 Hz on 100…220 s, FSK-2 dem with the automatic phase: at 50.00 Bd the
 /// eye is closed ("check Br"), at 50.09 Bd it is open (locked). The record is asynchronous
 /// (start / stop bits): two phases half a symbol apart fit; the phase is not pinned.
 #[test]

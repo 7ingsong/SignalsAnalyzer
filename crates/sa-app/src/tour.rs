@@ -564,7 +564,7 @@ const FSK: &[Step] = &[
         "MFSK demodulator",
         "Press FSK dem in the WF window: the MFSK-4 demodulator opens with the levels from Count \
          freqs and the histogram markers on the extreme levels; Auto phase sync finds the best \
-         sampling instant at the Br (Track also tracks the Br). \
+         sampling instant at the Br. \
          The level display shows four clean levels and the bits are ready to copy or save.",
         Anchor::Control(Win::Wave("pd"), "tool:FSK dem"),
         Task::FskDem {

@@ -318,9 +318,10 @@ fn lpf_lowers_mfsk_spread_and_errors() {
 fn rrc_and_lpf_lower_fsk2_errors_and_back_restores() {
     let g = make_sig(2, 600.0, 600.0, 1.0, -3.0, 12);
     let mut w = win(&g, 2);
-    // With the Br tracking (Track): its timing on the noisy input leaves the errors the
-    // filters are measured against (SA's auto phase at the exact Br has only 0.3 % here).
-    w.set_track(true);
+    // Point-sampled decisions: SA's auto phase at the exact Br with the default integrate-and-
+    // dump has only 0.3 % errors here, too few to measure the filters against (7 % without).
+    w.params.integrate = 0.0;
+    w.integrate_set = true;
     let mut rig = Rig::new();
     rig.settle(&mut w);
     let r0 = result(&w);
@@ -356,6 +357,29 @@ fn rrc_and_lpf_lower_fsk2_errors_and_back_restores() {
     );
     assert!(!w.header().contains("Filter:"));
     assert!(!rig.button("↺").1);
+}
+
+/// The same FSK-2 at the default integrate-and-dump (0.5 symbol) and SA's auto phase at the
+/// exact Br: few errors to begin with, so ▶F (LPF, then RRC) must narrow the level clouds by
+/// at least 30 % and not raise the errors (one symbol of slack: 2 → 3 errors in 600 with the
+/// LPF is noise).
+#[test]
+fn filters_at_default_integrate_narrow_clouds_without_more_errors() {
+    let g = make_sig(2, 600.0, 600.0, 1.0, -3.0, 12);
+    let mut w = win(&g, 2);
+    let mut rig = Rig::new();
+    rig.settle(&mut w);
+    assert_eq!(w.params.integrate, demod::DEFAULT_INTEGRATE_FSK2);
+    let r0 = result(&w);
+    let (ser0, sp0) = (ser(&r0, &g.src, g.sps), spread(&r0));
+    // One symbol, with a margin for the aligned count `ser` divides by.
+    let slack = 1.5 / r0.symbols.len() as f64;
+    for (rrc, label) in [(false, "LPF 600.00 Hz"), (true, "RRC Br 600.00, α 0.50")] {
+        let (s1, sp1) = run_f(&mut rig, &mut w, &g, rrc, label);
+        eprintln!("FSK-2 I&D 0.5 {label}: SER {ser0:.4} → {s1:.4}, spread {sp0:.1} → {sp1:.1} Hz");
+        assert!(sp1 <= 0.7 * sp0, "{label}: spread {sp0} → {sp1}");
+        assert!(s1 <= ser0 + slack, "{label}: SER {ser0} → {s1}");
+    }
 }
 
 /// An RRC Br below the filter's limit (16 symbols in 65 537 taps: 48 kHz / 4096 ≈ 11.7 Bd) is

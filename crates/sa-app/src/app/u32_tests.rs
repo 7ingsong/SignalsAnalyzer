@@ -233,25 +233,3 @@ fn wf_sum_goes_to_the_settings_and_back() {
     assert!(b.views[&pd].wave.as_ref().unwrap().sum);
     assert!(b.errors.is_empty(), "{:?}", b.errors);
 }
-
-/// D-2: the FSK dem's `Track` state remembered by a window is written to the settings, and
-/// the settings read at start give it to the next windows.
-#[test]
-fn fsk_track_goes_to_the_settings_and_back() {
-    let mut a = app();
-    frames(&mut a, 1);
-    assert!(!a.settings.fsk_track);
-    crate::fsk_view::remember_fsk_track(&a.ctx, true);
-    frames(&mut a, 1);
-    assert!(a.settings.fsk_track, "kept in the settings");
-    let mut b = app();
-    b.settings.fsk_track = true;
-    b.apply_remembered_filters();
-    assert!(crate::fsk_view::remembered_fsk_track(&b.ctx));
-    let c = app();
-    c.apply_remembered_filters();
-    assert!(
-        !crate::fsk_view::remembered_fsk_track(&c.ctx),
-        "off by default"
-    );
-}
