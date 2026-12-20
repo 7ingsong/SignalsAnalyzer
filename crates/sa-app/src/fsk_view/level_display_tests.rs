@@ -147,6 +147,93 @@ fn hft_oqpsk_record_level_display() {
     );
 }
 
+/// The forum record (as [`hft_oqpsk_record_level_display`], `SA_TEST_HFT_OQPSK`) on the I/Q
+/// path without resampling: Copy, Filter, Phase detector at 48 kHz, so the true Br
+/// 24 000.256 is just above Fd/2 (2 samples per symbol). The dem accepts it (the limit was
+/// Fd/2: "above half the sample rate", no bits); auto phase from any Br entered 23 990…24 010
+/// tracks it (the timing on the upsampled fragment, not the clock line's mirror at
+/// 23 999.744), and the level display has its dark gap, with auto phase and with the
+/// adopted phase.
+#[test]
+#[ignore = "needs the HF OQPSK record: SA_TEST_HFT_OQPSK=<path>"]
+fn hft_oqpsk_record_at_48k_two_samples_per_symbol() {
+    let Ok(path) = std::env::var("SA_TEST_HFT_OQPSK") else {
+        eprintln!("SA_TEST_HFT_OQPSK not set: skipped");
+        return;
+    };
+    let wav = sa_io::WavFile::open(&path).unwrap();
+    let sr0 = 48_000.0;
+    let (t0, t1) = (463.579f64, 479.724f64);
+    let a = (t0 * sr0).round() as u64;
+    let n = ((t1 - t0) * sr0).round() as u64;
+    let x = wav
+        .read_range(sa_io::ChannelSelection::Iq { i: 0, q: 1 }, a, n)
+        .unwrap();
+    let s = Signal::new(x, sr0, "rec");
+    let none = SignalParams::default();
+    let run = |op: Operation, s: &Signal, sel: &Selection| {
+        op.apply(s, sel, &none, &sa_dsp::no_progress)
+            .unwrap()
+            .signal
+    };
+    let s = run(
+        Operation::new(OpKind::Filter),
+        &s,
+        &Selection::default().with_freq(-13_847.02, 15_405.4),
+    );
+    let s = run(
+        Operation::new(OpKind::PhaseDetector),
+        &s,
+        &Selection::default().with_freq(-14_905.93, 16_464.31),
+    );
+    let sr = s.info.sample_rate;
+    assert_eq!(sr, 48_000.0);
+    let sel = Selection::default().with_time((0.58 * sr) as usize, (14.387 * sr) as usize);
+    let (vlo, vhi) = quantiles(&s, &sel);
+    let span = vhi - vlo;
+    let (vlo, vhi) = (vlo - 0.25 * span, vhi + 0.25 * span);
+    let size = [1350usize, 300usize];
+    let check = |br: f64, phase: Option<f64>| -> (f64, f64, f64) {
+        let mut dp = FskDemodParams::new(br, 2, -4000.0, 4800.0);
+        dp.auto_phase = phase.is_none();
+        dp.phase = phase.unwrap_or(0.0);
+        let r = fsk::demodulate(&s, &sel, &dp, &sa_dsp::no_progress).unwrap();
+        let spp = r.instants.len() as f64 / size[0] as f64;
+        let img = level_image(&r, 0, spp, size, (vlo, vhi), 0.0);
+        let thr = r.threshold.unwrap();
+        let row = |v: f64| ((vhi - v) / (vhi - vlo) * size[1] as f64) as usize;
+        let half = 0.12 * (4800.0 + 4000.0);
+        let gap = row(thr + half)..row(thr - half);
+        let per_col: Vec<usize> = (0..size[0] - 10)
+            .map(|x| lit_in(&img, x, gap.clone()))
+            .collect();
+        let rows = (gap.end - gap.start) as f64;
+        let mean = per_col.iter().sum::<usize>() as f64 / per_col.len() as f64 / rows;
+        eprintln!(
+            "48 kHz: Br {br}, auto {}, tracked {:.4}, line {:.1} dB, locked {}, {} symbols, gap lit {mean:.3}",
+            dp.auto_phase,
+            r.timing.br_tracked,
+            r.timing.line_db,
+            r.timing.locked,
+            r.symbols.len()
+        );
+        (mean, r.timing.br_tracked, r.timing.phase)
+    };
+    let mut ph = 0.0;
+    for br in [
+        23_990.0, 23_999.0, 24_000.0, 24_000.256, 24_001.0, 24_005.0, 24_010.0,
+    ] {
+        let (m, trk, p) = check(br, None);
+        assert!((trk - 24_000.256).abs() < 0.01, "Br {br}: tracked {trk}");
+        assert!(m < 0.05, "Br {br}: gap lit {m:.3}");
+        if br == 24_000.256 {
+            ph = p;
+        }
+    }
+    let (m, _, _) = check(24_000.256, Some(ph));
+    assert!(m < 0.05, "manual phase: gap lit {m:.3}");
+}
+
 /// GMSK (B·T 0.3, ±600 Hz) at 2400.12 Bd and 9600 Hz (3.9998 samples per symbol: the
 /// instants slide through the sample grid) after the phase detector. At the instant its
 /// levels are ±600, ±430 and ±260 Hz (the ISI patterns): three stripes per band.

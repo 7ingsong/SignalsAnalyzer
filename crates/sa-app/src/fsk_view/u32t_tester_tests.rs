@@ -1,6 +1,6 @@
 //! Tester, U-32 (GitHub #29) at the FSK dem level: the remembered input filter group on a
-//! low-rate input (value above Fd/2, below the minimum), non-finite and out-of-range values,
-//! a value that follows Br on a dem whose Br is above Fd/2, a session written before U-26
+//! low-rate input (value above the range, below the minimum), non-finite and out-of-range values,
+//! a value that follows Br on a dem whose Br is above 0.6·Fd, a session written before U-26
 //! (no filter fields) and a clamped window that must not lower the remembered value.
 
 use super::*;
@@ -34,7 +34,7 @@ fn first_frame(ctx: &egui::Context, w: &mut FskWin) {
     w.take_remembered_filter(ctx);
 }
 
-/// Values beyond the input's range are clamped by mode: RRC Br 5 Hz … Fd/2, LPF 1 Hz …
+/// Values beyond the input's range are clamped by mode: RRC Br 5 Hz … 0.6·Fd, LPF 1 Hz …
 /// 0.49·Fd; α 0.05 … 1; non-finite, zero or negative values make the value follow Br.
 #[test]
 fn remembered_values_are_clamped_to_the_input() {
@@ -48,7 +48,7 @@ fn remembered_values_are_clamped_to_the_input() {
                 value: Some(5000.0),
                 alpha: 9.0,
             },
-            (true, true, 1000.0, 1.0),
+            (true, true, 1200.0, 1.0),
         ),
         (
             FskFilterMemory {
@@ -127,8 +127,9 @@ fn remembered_values_are_clamped_to_the_input() {
     }
 }
 
-/// A value that follows Br on a dem whose Br is above the input's Fd/2 (a 1200 Bd Br set on
-/// a 1 kHz phase-detector output): the value is the clamped Br, and it still follows Br.
+/// A value that follows Br on a dem whose Br is above the input's RRC limit 0.6·Fd (a 1200 Bd
+/// Br set on a 1 kHz phase-detector output): the value is the clamped Br, and it still follows
+/// Br.
 #[test]
 fn following_br_above_fd2_is_clamped() {
     let ctx = egui::Context::default();
@@ -143,7 +144,7 @@ fn following_br_above_fd2_is_clamped() {
     let mut w = dem(1000.0, 1200.0);
     first_frame(&ctx, &mut w);
     assert!(w.filter_rrc && !w.filter_value_set);
-    assert_eq!(w.filter_value, 500.0);
+    assert_eq!(w.filter_value, 600.0);
     assert_eq!(w.filter_memory().value, None, "still follows Br");
 }
 
@@ -234,7 +235,7 @@ fn clamped_window_does_not_lower_the_remembered_value() {
         });
         out.drop_without_applying_deltas();
     }
-    assert_eq!(slow.filter_value, 500.0, "clamped to Fd/2");
+    assert_eq!(slow.filter_value, 600.0, "clamped to 0.6·Fd");
     assert_eq!(
         remembered_fsk_filter(&ctx),
         Some(m),

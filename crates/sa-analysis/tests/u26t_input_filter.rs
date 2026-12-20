@@ -2,7 +2,7 @@
 //! `demodulate_at` on a crop equals `demodulate` on the record (fractional symbol offsets,
 //! offset 0, selections touching the record start / end, auto and manual phase, FSK-2 and
 //! MFSK-4); `filter_input` + `demodulate_at` equals the whole-record filter + `demodulate`;
-//! range checks at the boundaries (LPF 1 Hz … 0.49·Fd, RRC 5 Hz … Fd/2, Br ≥ SR/4096,
+//! range checks at the boundaries (LPF 1 Hz … 0.49·Fd, RRC 5 Hz … 0.6·Fd, Br ≥ SR/4096,
 //! α 0.05 … 1, NaN / ∞ / invalid SR), degenerate inputs (empty, 1 sample, NaN samples, empty
 //! or out-of-record selection), cancellation inside a long LPF pass.
 
@@ -255,11 +255,12 @@ fn boundaries_of_the_values() {
         let e = lpf(bad).check(sr).unwrap_err();
         assert!(e.starts_with("LPF cut-off must be"), "{bad}: {e}");
     }
-    // RRC Br: 5 Hz … Fd/2.
+    // RRC Br: 5 Hz … 0.6·Fd (the dem's own Br limit).
     assert!(rrc(5.0, 0.5).check(sr).is_ok());
     assert!(rrc(4.999, 0.5).check(sr).is_err());
-    assert!(rrc(sr / 2.0, 0.5).check(sr).is_ok());
-    assert!(rrc(sr / 2.0 + 1e-6, 0.5).check(sr).is_err());
+    assert!(rrc(sr / 2.0 + 1.0, 0.5).check(sr).is_ok());
+    assert!(rrc(0.6 * sr, 0.5).check(sr).is_ok());
+    assert!(rrc(0.6 * sr + 1e-6, 0.5).check(sr).is_err());
     for bad in [0.0, -75.0, f64::NAN, f64::INFINITY] {
         let e = rrc(bad, 0.5).check(sr).unwrap_err();
         assert!(e.starts_with("RRC Br must be"), "{bad}: {e}");
@@ -286,6 +287,8 @@ fn boundaries_of_the_values() {
     assert!(lpf(49e6).check(100e6).is_ok());
     assert!(lpf(49.1e6).check(100e6).is_err());
     assert!(rrc(50e6, 1.0).check(100e6).is_ok());
+    assert!(rrc(60e6, 1.0).check(100e6).is_ok());
+    assert!(rrc(60.1e6, 1.0).check(100e6).is_err());
 }
 
 fn noise_sig(n: usize, sr: f64, seed: u64) -> Signal {

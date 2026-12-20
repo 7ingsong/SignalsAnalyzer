@@ -372,7 +372,7 @@ fn rrc_below_the_limit_is_refused() {
     assert!(w.filtered().is_none());
     assert_eq!(w.signal.samples, g.sig.samples);
     rig.settle(&mut w);
-    // Below SA's 5 Hz floor / above Fd/2.
+    // Below SA's 5 Hz floor / above 0.49·Fd (LPF).
     w.set_filter_controls(true, 2.0, 0.5);
     w.run_filter();
     assert!(w.filter_message().unwrap().contains("5 Hz"));
@@ -589,7 +589,7 @@ fn iq_input_has_no_filter() {
 }
 
 /// Switching the RRC check box re-clamps the value to the new mode's range: an RRC Br of
-/// Fd/2 becomes the LPF's top 0.49·Fd, an LPF cut-off of 2 Hz becomes the RRC's 5 Hz floor.
+/// 24 kHz (48 kHz input) becomes the LPF's top 0.49·Fd, an LPF cut-off of 2 Hz becomes the RRC's 5 Hz floor.
 #[test]
 fn rrc_box_reclamps_the_value() {
     let g = make_sig(2, 600.0, 600.0, 0.2, 10.0, 9);

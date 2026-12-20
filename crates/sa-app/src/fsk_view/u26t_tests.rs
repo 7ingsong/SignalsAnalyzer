@@ -411,7 +411,7 @@ fn session_restore_edge_cases() {
 }
 
 /// Typed values outside the mode's range: what the field does with them (it clamps to the
-/// range — LPF 1 Hz … 0.49·Fd, RRC 5 Hz … Fd/2), so ▶F runs the clamped value and the label
+/// range — LPF 1 Hz … 0.49·Fd, RRC 5 Hz … 0.6·Fd), so ▶F runs the clamped value and the label
 /// names it; a NaN / text is ignored.
 #[test]
 fn typed_values_out_of_range() {
@@ -430,13 +430,13 @@ fn typed_values_out_of_range() {
     rig.type_value(&mut w, "1", "2");
     assert_eq!(w.filter_value, 5.0, "RRC: clamped to 5 Hz");
     rig.type_value(&mut w, "5", "99999");
-    assert_eq!(w.filter_value, 24_000.0, "RRC: clamped to Fd/2");
+    assert_eq!(w.filter_value, 28_800.0, "RRC: clamped to 0.6·Fd");
     rig.click(&mut w, "▶F");
     rig.settle(&mut w);
     assert_eq!(
         w.filtered(),
         Some(InputFilter::Rrc {
-            br: 24_000.0,
+            br: 28_800.0,
             alpha: 0.5
         })
     );
