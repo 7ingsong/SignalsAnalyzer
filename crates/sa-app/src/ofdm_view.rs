@@ -3382,9 +3382,10 @@ impl OfdmWin {
         };
         for b in b_first..=b_last {
             let y = y_of(bar_level(unit, vals[(b - lo) as usize] - top));
+            let pilot = a.pilots.iter().any(|p| p.bin == b);
             painter.line_segment(
                 [Pos2::new(x_of(b), plot.bottom()), Pos2::new(x_of(b), y)],
-                Stroke::new(bw, color(b, Color32::from_rgb(70, 150, 255))),
+                Stroke::new(bw, bin_bar_colour(b, sel, pilot)),
             );
         }
         // Channel strip (O-30) and the bin numbers under it when they fit (U-11).
@@ -4822,6 +4823,28 @@ fn spec_y_full(unit: SpecScale) -> (f64, f64) {
     }
 }
 
+/// Bar of an odd bin of the Channels spectrum: SA's violet (measured from SA 6.2.6.7's symbol
+/// spectrum, O-30).
+const BAR_ODD: Color32 = Color32::from_rgb(102, 102, 216);
+/// Bar of an even bin: SA's cyan.
+const BAR_EVEN: Color32 = Color32::from_rgb(35, 194, 233);
+
+/// Colour of the bar of bin `b` in the Channels spectrum (O-30): the selected bin red, a pilot
+/// yellow, otherwise alternately violet (odd bins) and cyan (even bins) as SA draws them, so
+/// that a comb on every other bin (an end section's tones, pilots) is one colour. The parity
+/// is of the signed bin number (the shown bin numbers), the same on both level scales.
+fn bin_bar_colour(b: i64, selected: Option<i64>, pilot: bool) -> Color32 {
+    if Some(b) == selected {
+        RED
+    } else if pilot {
+        YELLOW
+    } else if b.rem_euclid(2) == 1 {
+        BAR_ODD
+    } else {
+        BAR_EVEN
+    }
+}
+
 /// The height of a bar of power `rel_db` dB re the strongest bin in the units of `unit`: the
 /// dB value, or the amplitude ratio `10^(rel_db/20)` in % (100 % = the strongest bin).
 fn bar_level(unit: SpecScale, rel_db: f32) -> f64 {
@@ -5172,6 +5195,40 @@ mod yzoom_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// O-30 (ANgazu's HFDVL video): SA draws the bars of the symbol spectrum alternately violet
+    /// (odd bins) and cyan (even bins), so the end section's comb on bins 9, 11 … 81 is all
+    /// violet; the selected bin (red) and pilots (yellow) stay distinct from both.
+    #[test]
+    fn bar_colours_alternate_by_bin_parity() {
+        for b in (9..=81).step_by(2) {
+            assert_eq!(bin_bar_colour(b, None, false), BAR_ODD, "bin {b}");
+            assert_eq!(
+                bin_bar_colour(b + 1, None, false),
+                BAR_EVEN,
+                "bin {}",
+                b + 1
+            );
+        }
+        // Negative bins (complex records) keep the alternation across 0.
+        assert_eq!(bin_bar_colour(-1, None, false), BAR_ODD);
+        assert_eq!(bin_bar_colour(-2, None, false), BAR_EVEN);
+        assert_eq!(bin_bar_colour(0, None, false), BAR_EVEN);
+        // Selected beats pilot beats parity, on either parity.
+        for b in [80, 81] {
+            assert_eq!(bin_bar_colour(b, Some(b), true), RED);
+            assert_eq!(bin_bar_colour(b, Some(b + 2), true), YELLOW);
+            assert_ne!(bin_bar_colour(b, Some(b + 2), false), RED);
+        }
+        let dist = |a: Color32, b: Color32| {
+            let d = |x: u8, y: u8| (i32::from(x) - i32::from(y)).abs();
+            d(a.r(), b.r()) + d(a.g(), b.g()) + d(a.b(), b.b())
+        };
+        for c in [BAR_ODD, BAR_EVEN] {
+            assert!(dist(c, RED) > 150 && dist(c, YELLOW) > 150, "{c:?}");
+        }
+        assert!(dist(BAR_ODD, BAR_EVEN) > 150);
+    }
 
     /// GitHub #34 review: on a symbol shown on its own grid the red label of the selected bin
     /// gives the bin's frequency on that grid (as `sa ofdm channels --symbol`).

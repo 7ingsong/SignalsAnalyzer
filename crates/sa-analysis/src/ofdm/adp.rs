@@ -14,7 +14,14 @@
 //!    far more precise than the centroid of the rectangle). The apex positions are unwrapped
 //!    from block to block and fitted by a weighted line against the index of the block's first
 //!    symbol; the slope is the error of LS in samples per symbol: `LS += slope`.
-//!    `Br = SR / LS`; the uncertainty comes from the fit residuals. Accuracy (golden tests,
+//!    Blocks without a CP triangle (contrast or Am far under the record's blocks: a preamble,
+//!    steady tones without a CP, noise after a burst; see [`significant_blocks`]) are left
+//!    out of the fit, and their samples are zeroed for the rest of ADP (CP phase fit,
+//!    channels, fine offset), with a warning.
+//!    `Br = SR / LS`; its 1σ uncertainty is the fit's (from the residuals), or a
+//!    delete-a-group jackknife of the slope over 8 contiguous groups of blocks when that is
+//!    1.5× larger (the timing wander and differently timed sections of an HF record; the
+//!    1.25 factor for correlated apex errors is then not applied). Accuracy (golden tests,
 //!    20 s, §14 presets at SR = Fd and SR ≠ Fd): ≤ 1e-5 relative (0.001 %) from clean to 10 dB
 //!    SNR, typically 1e-7…1e-6.
 //! 3. **Fractional LU and frequency offset** from the cross-spectrum of every CP with its copy
@@ -410,7 +417,7 @@ fn recheck_start(
 
 /// Apex of one block: fold `k` symbols of period `ls` starting at `from` (fractional),
 /// 1/[`SUB`]-sample bins; the middle of the maximum plateau of `|S|`. Returns
-/// `(absolute apex, |S| normalized, S)`.
+/// `(absolute apex, |S| normalized, contrast)` (see below).
 fn block_apex(
     z: &[Complex32],
     lu: usize,
@@ -418,7 +425,7 @@ fn block_apex(
     ls: f64,
     from: f64,
     k: usize,
-) -> Option<(f64, f64, C64)> {
+) -> Option<(f64, f64, f64)> {
     if from < 0.0 {
         return None;
     }
@@ -434,10 +441,8 @@ fn block_apex(
     // Circular sliding sum of width w.
     let mut acc: C64 = (nb - w.min(nb)..nb).map(|i| f[i]).sum();
     let mut mags = Vec::with_capacity(nb);
-    let mut vals = Vec::with_capacity(nb);
     for j in 0..nb {
         mags.push(acc.norm());
-        vals.push(acc);
         acc += f[j] - f[(j + nb - w.min(nb)) % nb];
     }
     let (jm, m) = mags
@@ -462,10 +467,26 @@ fn block_apex(
     }
     let mid = jm as f64 + (lo + hi) as f64 / 2.0;
     let norm = (k * lg) as f64 * pw;
+    // Contrast of the triangle: 1 − median / maximum of the sliding sums at the window
+    // positions that do not overlap the apex window (≥ LG from the apex: a CP-OFDM block
+    // ≈ 1 whatever LG/LS; a block without a CP structure — steady tones, a tone comb, a
+    // carrier — whose correlation at the lag LU is the same at every window position ≈ 0).
+    // With fewer than LG/4 such positions (LS − 2·LG < LG/4, a CP almost half the symbol)
+    // there is no reference: 1.
+    let w = w.min(nb);
+    let mut off: Vec<f64> = (w..=nb.saturating_sub(w))
+        .map(|d| mags[(jm + d) % nb])
+        .collect();
+    let contrast = if off.len() * 4 < w || off.is_empty() {
+        1.0
+    } else {
+        off.sort_by(f64::total_cmp);
+        1.0 - off[off.len() / 2] / m
+    };
     Some((
         s0 as f64 + mid / SUB as f64,
         if norm > 0.0 { m / norm } else { 0.0 },
-        vals[jm],
+        contrast,
     ))
 }
 
@@ -1107,6 +1128,81 @@ pub(crate) fn simplest_fraction(lo: f64, hi: f64, max_q: u64) -> Option<(u64, u6
     }
 }
 
+/// Smallest triangle contrast of a block taken into the Br fit, and its margin under the
+/// median contrast of the record's blocks (see [`significant_blocks`]).
+const BLOCK_MIN_CONTRAST: f64 = 0.5;
+/// See [`BLOCK_MIN_CONTRAST`].
+const BLOCK_CONTRAST_MARGIN: f64 = 0.2;
+/// The block jackknife's σ of the slope replaces the fit's σ only above this ratio to it.
+const JACKKNIFE_RATIO: f64 = 1.5;
+/// A block whose Am is under this share of the median Am of the blocks is left out.
+const BLOCK_MIN_AM_SHARE: f64 = 0.25;
+
+/// Blocks of the Br fit with a CP triangle (O-10): `(Am, contrast)` per block. A block is
+/// left out when its triangle contrast (1 − median / maximum of the sliding CP sums away from
+/// the apex window, see [`block_apex`]) is under
+/// max([`BLOCK_MIN_CONTRAST`], median − [`BLOCK_CONTRAST_MARGIN`]) — steady tones without a
+/// CP (a tone comb, a carrier) correlate the same at every window position and give ≈ 0,
+/// noise ≈ 0.5…0.65, CP-OFDM blocks of a record ≈ 0.8…0.95 — or its Am is under
+/// [`BLOCK_MIN_AM_SHARE`] of the median Am (noise after the end of a burst). Such a block's
+/// apex is anywhere (ANgazu's HFDVL segments: a preamble block 108 samples and a noise
+/// block 77…145 samples off the line). All blocks are kept when fewer than 3 would remain.
+fn significant_blocks(blocks: &[(f64, f64)]) -> Vec<bool> {
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v.get(v.len() / 2).copied().unwrap_or(0.0)
+    };
+    let am = median(blocks.iter().map(|b| b.0).collect());
+    let con = median(blocks.iter().map(|b| b.1).collect());
+    let thr = BLOCK_MIN_CONTRAST.max(con - BLOCK_CONTRAST_MARGIN);
+    let keep: Vec<bool> = blocks
+        .iter()
+        .map(|&(a, c)| c >= thr && a >= BLOCK_MIN_AM_SHARE * am)
+        .collect();
+    if keep.iter().filter(|&&k| k).count() < 3 {
+        vec![true; blocks.len()]
+    } else {
+        keep
+    }
+}
+
+/// Delete-a-group jackknife σ of the slope of a weighted line fit over `pts` (x ascending),
+/// in min(8, n/2) contiguous groups: a slow wander of the residuals (timing wander of an HF
+/// record) moves the slope more than independent residuals would, and the fit's σ misses it.
+/// NaN with fewer than 3 groups.
+fn jackknife_slope_sigma(pts: &[(f64, f64, f64)]) -> f64 {
+    let g = (pts.len() / 2).min(8);
+    if g < 3 {
+        return f64::NAN;
+    }
+    let slopes: Vec<f64> = (0..g)
+        .filter_map(|j| {
+            let (a, b) = (j * pts.len() / g, (j + 1) * pts.len() / g);
+            let rest: Vec<(f64, f64, f64)> = pts[..a].iter().chain(&pts[b..]).copied().collect();
+            line_fit(&rest).map(|f| f.1)
+        })
+        .collect();
+    if slopes.len() < 3 {
+        return f64::NAN;
+    }
+    let n = slopes.len() as f64;
+    let m = slopes.iter().sum::<f64>() / n;
+    ((n - 1.0) / n * slopes.iter().map(|s| (s - m).powi(2)).sum::<f64>()).sqrt()
+}
+
+/// `z` with the sample spans `spans` (fractional bounds, clamped) set to 0.
+fn mask_spans(z: &[Complex32], spans: &[(f64, f64)]) -> Vec<Complex32> {
+    let mut out = z.to_vec();
+    for &(a, b) in spans {
+        let a = a.floor().max(0.0) as usize;
+        let b = (b.ceil().max(0.0) as usize).min(out.len());
+        if a < b {
+            out[a..b].fill(Complex32::new(0.0, 0.0));
+        }
+    }
+    out
+}
+
 /// [`line_fit`] for the other OFDM modules.
 pub(crate) fn line_fit_pub(pts: &[(f64, f64, f64)]) -> Option<(f64, f64, f64)> {
     line_fit(pts)
@@ -1223,13 +1319,17 @@ pub fn ofdm_adp(
     let mut apex0 = start as f64 + tri.apex;
     let mut iterations = Vec::new();
     let mut sigma_ls = f64::NAN;
+    // σ_LS is the jackknife's (it covers correlated apex errors: no extra factor below).
+    let mut ls_jackknife = false;
     let mut nblocks = 0;
+    // Sample spans of the blocks left out of the fit (no CP triangle), of the last iteration.
+    let mut excluded: Vec<(f64, f64)> = Vec::new();
     let its = p.iterations.clamp(1, 6);
     if total / block >= 3 {
         for it in 0..its {
             let nb = fit_symbols(z.len(), lu, ls, start, usize::MAX) / block;
-            let mut pts = Vec::with_capacity(nb);
-            let mut prev: Option<f64> = None;
+            // (block index, window start, apex − prediction, Am, contrast)
+            let mut raw = Vec::with_capacity(nb);
             for b in 0..nb {
                 let f = 0.1 + 0.6 * (it as f32 + b as f32 / nb.max(1) as f32) / its as f32;
                 if progress(f).is_break() {
@@ -1239,21 +1339,36 @@ pub fn ofdm_adp(
                 let pred = apex0 + (b * block) as f64 * ls;
                 let from = pred - ls / 2.0;
                 let from = if from < start as f64 { from + ls } else { from };
-                let Some((a, am, _)) = block_apex(z, lu, lg, ls, from, block) else {
+                let Some((a, am, con)) = block_apex(z, lu, lg, ls, from, block) else {
                     continue;
                 };
-                let d_raw = wrap(a - pred, ls);
+                raw.push((b, from, wrap(a - pred, ls), am, con));
+            }
+            let keep = significant_blocks(&raw.iter().map(|r| (r.3, r.4)).collect::<Vec<_>>());
+            let mut pts = Vec::with_capacity(raw.len());
+            let mut prev: Option<f64> = None;
+            excluded.clear();
+            for (r, k) in raw.iter().zip(&keep) {
+                if !k {
+                    excluded.push((r.1, r.1 + block as f64 * ls));
+                    continue;
+                }
                 let d = match prev {
-                    Some(q) => q + wrap(d_raw - q, ls),
-                    None => d_raw,
+                    Some(q) => q + wrap(r.2 - q, ls),
+                    None => r.2,
                 };
                 prev = Some(d);
-                pts.push(((b * block) as f64, d, am * am));
+                pts.push(((r.0 * block) as f64, d, r.3 * r.3));
             }
             if let Some((a, slope, sb)) = line_fit(&pts) {
                 ls += slope;
                 apex0 += a;
-                sigma_ls = sb;
+                // The residuals of an HF record wander (multipath timing, fading) and are not
+                // independent: a block jackknife of the slope replaces the fit's σ when it is
+                // clearly larger (its own scatter with 8 groups is ≈ ±30 %).
+                let jk = jackknife_slope_sigma(&pts);
+                ls_jackknife = jk > JACKKNIFE_RATIO * sb;
+                sigma_ls = if ls_jackknife { jk } else { sb };
                 nblocks = pts.len();
             }
             iterations.push(sr / ls);
@@ -1262,12 +1377,21 @@ pub fn ofdm_adp(
                 return Err(OpError::Cancelled);
             }
         }
+        if !excluded.is_empty() {
+            warnings.push(format!(
+                "{} of {} blocks hold no CP triangle (a preamble, steady tones, noise) and were \
+                 left out of Br and the CP fit",
+                excluded.len(),
+                excluded.len() + nblocks
+            ));
+        }
     } else {
         warnings.push(format!(
             "only {total} symbols: Br is not refined (at least {} needed)",
             3 * MIN_BLOCK
         ));
     }
+    let ls_factor = if ls_jackknife { 1.0 } else { 1.25 };
     let apex0 = start as f64 + (apex0 - start as f64).rem_euclid(ls);
     // First whole symbol: its CP must start inside the fragment.
     let timing = if apex0 - (lg as f64) < start as f64 {
@@ -1276,6 +1400,15 @@ pub fn ofdm_adp(
         apex0
     };
     let nsym = fit_symbols(z.len(), lu, ls, timing.floor() as usize, usize::MAX);
+    // The blocks without a CP triangle are left out of the rest of ADP (the CP phase fit, the
+    // channels, the fine offset): their samples are zeroed in a work copy.
+    let masked: Vec<Complex32>;
+    let z: &[Complex32] = if excluded.is_empty() {
+        z
+    } else {
+        masked = mask_spans(z, &excluded);
+        &masked
+    };
     // 3–4. Fractional LU and offset from the CP cross-spectrum: a first pass over all bins,
     // then the fit restricted to the occupied channels (noise-only bins and the band edges
     // near 0 Hz / SR/2 of a real record do not take part), iterated at the fractional lag.
@@ -1420,7 +1553,7 @@ pub fn ofdm_adp(
     // LU error left after a snap (k = 1), `None` when there was no snap. An integer snap is
     // certain when the neighbouring integers are ≥ 6 combined σ (statistical and lu_sys) away
     // from the measured LU: then LU is exact. A ratio snap ties LU to LS: its error is
-    // LU/LS·σ_LS (× 1.25, see `ls_term` below).
+    // LU/LS·σ_LS (× `ls_factor`, see `ls_term` below).
     let mut snap_eps: Option<f64> = None;
     let (h6_lo, h6_hi) = hull(6.0);
     let int_certain = |n: f64| n - 1.0 < h6_lo && n + 1.0 > h6_hi;
@@ -1458,7 +1591,7 @@ pub fn ofdm_adp(
             snap_eps = if int.is_some_and(int_certain) {
                 Some(0.0)
             } else if sigma_ls.is_finite() {
-                Some(1.25 * sigma_ls * cand / ls)
+                Some(ls_factor * sigma_ls * cand / ls)
             } else {
                 None
             };
@@ -1597,7 +1730,7 @@ pub fn ofdm_adp(
     // CP value at LU = LS/(1 + K) alone.
     let cp_hyps: Vec<(f64, f64)> = if let Some((_, _, lag)) = assumed {
         let eps = if sigma_ls.is_finite() {
-            1.25 * sigma_ls * lag / ls
+            ls_factor * sigma_ls * lag / ls
         } else {
             0.0
         };
@@ -1769,7 +1902,7 @@ pub fn ofdm_adp(
             let main = offset_coarse_hz + g.residual_hz;
             let u_main = cp_hyps.first().map_or(f64::NAN, |h| h.1);
             let eps = if sigma_ls.is_finite() {
-                1.25 * sigma_ls * alag / ls
+                ls_factor * sigma_ls * alag / ls
             } else {
                 0.0
             };
@@ -1826,9 +1959,10 @@ pub fn ofdm_adp(
     }
     // An error of LS rotates bin b by 2π·b·ε/LU per symbol, which the fine stage reads as an
     // offset of ≈ b·Shift·ε/LS (b = the centre bin of the channels). σ_LS of the block fit is
-    // ≈ 1.2× too small in the seed sweeps (correlated apex errors): a factor 1.25 is applied.
+    // ≈ 1.2× too small in the seed sweeps (correlated apex errors): a factor 1.25 is applied
+    // (`ls_factor`; 1 when σ_LS is the jackknife's, which covers them).
     let ls_term = if sigma_ls.is_finite() {
-        1.25 * b_c.abs() * shift * sigma_ls / ls
+        ls_factor * b_c.abs() * shift * sigma_ls / ls
     } else {
         0.0
     };

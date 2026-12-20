@@ -1585,7 +1585,12 @@ tabs:
 * **ADP**: block size and iterations; the exact Br, the number of channels, the frequency
   offset, LU / LG / LS (fractional LU), Shift and K. **Set Params** writes Br, Shift and LU/LG
   into the document; **Shift to the optimal position** makes a new document; **Use virtual
-  shift**.
+  shift**. ADP measures over the whole fragment (SA measures over the Symbols from its
+  current position, so on a fading HF record its values scatter more). Blocks without a
+  cyclic-prefix triangle (a preamble, steady tones without a cyclic prefix, noise after the
+  burst) are left out of the Br fit and of the offset, with a warning saying how many. The
+  Br uncertainty (1σ) also covers the timing wander of an HF path and a section timed
+  differently from the rest; the offset's is k = 2.
 * **Calculator K**: the List of K with the Magic K matches highlighted, the reference table,
   the Shift / Br / K calculator, and **Resample to Fd = LS·Br** (a new document in which Find
   CT and ADP are repeated and Br before / after is compared).
@@ -1609,6 +1614,17 @@ tabs:
     channel. Sync to pilot is disabled on a margin bin. The label ends with the bin's
     level in the units of the level scale, e.g. `channel bin 12 (1500.0000 Hz), 88.1%` or
     `…, -1.1 dB`.
+  * **Bar colours**: as in SA, the bars alternate violet (odd bins) and cyan (even bins), so
+    a comb of tones on every other bin (an end section, pilots) is all one colour; the
+    selected bin is red and pilots are yellow.
+  * **Channel count**: bins beside the channel block that carry no cyclic prefix of this
+    signal (an adjacent weaker transmission, a fading tail) are not counted when they lie
+    clearly (2 dB or more) under the block's edge, even when they are only a few dB under the
+    channels: their cyclic-prefix test reads far under the channels'. Such a band is left out
+    as a whole, never in part, and never takes a channel of the block. A band at or above the
+    channels' level is counted with them: neither its level nor the cyclic-prefix test can
+    tell where the block ends. Where the block's outer channels roll off (a filter edge), a
+    band within about 2 dB of the last channel may be counted with them as well.
   * **Linear | dB**: the toggle next to the spectrum title sets the level scale of the bars.
     **Linear** (the default, as SA draws this spectrum): the bar height is the bin's
     amplitude relative to the strongest bin of the shown symbol, 0…100% (a bin 20 dB down

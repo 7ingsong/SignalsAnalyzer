@@ -449,3 +449,185 @@ fn hfdvl_record_stepping_into_the_end_section() {
     }
     eprintln!("{log:?}");
 }
+
+/// Tester's O-30 bar colours (ANgazu's HFDVL video): the bars as painted by the window, on a
+/// real record (bins 9…81, the fixed pilot on bin 81) and an I/Q record (bins −15…14, bin 0
+/// and negative bins, pilots on −12 and 5), on both level scales, with the selected bin on an
+/// odd, an even, a negative, the 0 and a pilot bin: every bar is violet on odd bins and cyan
+/// on even bins (the signed bin number), red when selected, yellow on a pilot; one bar per
+/// visible bin.
+mod bar_colours {
+    use super::*;
+
+    /// Vertical bar segments painted inside the spectrum plot: (x, colour, width).
+    fn bars(h: &mut H) -> Vec<(f32, Color32, f32)> {
+        h.time += 0.03;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0))),
+            time: Some(h.time),
+            ..Default::default()
+        };
+        let w = &mut h.w;
+        let out = h.ctx.run_ui(input, |ui| {
+            let _ = w.ui(ui);
+        });
+        let plot = h.w.ch_probe().expect("channels drawn").plot;
+        fn walk(s: &egui::Shape, out: &mut Vec<(Pos2, Pos2, Color32, f32)>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|x| walk(x, out)),
+                egui::Shape::LineSegment { points, stroke } => {
+                    out.push((points[0], points[1], stroke.color, stroke.width));
+                }
+                _ => {}
+            }
+        }
+        let mut segs = Vec::new();
+        for c in &out.shapes {
+            walk(&c.shape, &mut segs);
+        }
+        out.drop_without_applying_deltas();
+        let palette = [BAR_ODD, BAR_EVEN, RED, YELLOW];
+        let mut v: Vec<(f32, Color32, f32)> = segs
+            .into_iter()
+            .filter(|(a, b, c, _)| {
+                a.x == b.x
+                    && (a.y - plot.bottom()).abs() < 0.5
+                    && b.y < a.y
+                    && plot.x_range().contains(a.x)
+                    && palette.contains(c)
+            })
+            .map(|(a, _, c, w)| (a.x, c, w))
+            .collect();
+        // Bars share one stroke width (other red / yellow marks may not).
+        let bw = v
+            .iter()
+            .find(|b| b.1 == BAR_ODD || b.1 == BAR_EVEN)
+            .map(|b| b.2)
+            .expect("no violet / cyan bar painted");
+        v.retain(|b| (b.2 - bw).abs() < 1e-3);
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        v
+    }
+
+    fn open(sig: Signal) -> H {
+        let mut h = H::new(sig);
+        h.w.set_auto(Auto::Channels);
+        h.wait("auto chain");
+        assert!(h.w.error.is_none(), "{:?}", h.w.error);
+        h.w.tab = Tab::Channels;
+        h.frames(3);
+        h
+    }
+
+    /// Checks every painted bar against the expected colour for `sel` on both scales.
+    fn check_all(h: &mut H, tag: &str, sels: &[i64]) {
+        let a = h.a();
+        let pilots: Vec<i64> = a.pilots.iter().map(|p| p.bin).collect();
+        for scale in [SpecScale::Linear, SpecScale::Db] {
+            h.w.set_spec_scale(scale);
+            for &sel in sels {
+                h.w.sel_bin = Some(sel);
+                h.frames(2);
+                let v = bars(h);
+                let reds: Vec<usize> = (0..v.len()).filter(|&i| v[i].1 == RED).collect();
+                assert_eq!(
+                    reds.len(),
+                    1,
+                    "{tag} {scale:?} sel {sel}: red bars {reds:?}"
+                );
+                let r = reds[0];
+                let bins: Vec<i64> = (0..v.len() as i64).map(|i| sel + i - r as i64).collect();
+                // Evenly spaced: one bar per bin.
+                let dx = (v[v.len() - 1].0 - v[0].0) / (v.len() - 1) as f32;
+                for (i, b) in v.iter().enumerate() {
+                    assert!(
+                        (b.0 - v[0].0 - i as f32 * dx).abs() < 0.05 * dx,
+                        "{tag} {scale:?}: bar {i} not on the bin grid"
+                    );
+                }
+                for (b, bar) in bins.iter().zip(&v) {
+                    let want = if *b == sel {
+                        RED
+                    } else if pilots.contains(b) {
+                        YELLOW
+                    } else if b.rem_euclid(2) == 1 {
+                        BAR_ODD
+                    } else {
+                        BAR_EVEN
+                    };
+                    assert_eq!(bar.1, want, "{tag} {scale:?} sel {sel}: bin {b}");
+                }
+                // The channel bins are all painted.
+                for c in &a.channel_bins {
+                    assert!(bins.contains(c), "{tag}: channel bin {c} not painted");
+                }
+                let odd = bins.iter().zip(&v).filter(|(_, x)| x.1 == BAR_ODD).count();
+                let even = bins.iter().zip(&v).filter(|(_, x)| x.1 == BAR_EVEN).count();
+                eprintln!(
+                    "{tag} {scale:?} sel {sel}: bins {}…{}, {odd} violet, {even} cyan, \
+                     pilots {pilots:?}",
+                    bins[0],
+                    bins[bins.len() - 1]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn real_record_bar_parity_both_scales() {
+        let mut p = sa_gen::OfdmParams::hf_modem_like(SR).with_duration(4.0);
+        p.burst = None;
+        let x = sa_gen::add_awgn(&sa_gen::ofdm(&p), 25.0, 3);
+        let mut h = open(Signal::new(x, SR, "hf"));
+        let a = h.a();
+        assert_eq!(
+            (a.channel_bins.first(), a.channel_bins.last()),
+            (Some(&9), Some(&81))
+        );
+        let pilots: Vec<i64> = a.pilots.iter().map(|p| p.bin).collect();
+        assert!(pilots.contains(&81), "fixed pilot on bin 81: {pilots:?}");
+        // Odd, even, the lowest channel, the pilot itself.
+        check_all(&mut h, "real", &[40, 41, 9, 81]);
+    }
+
+    #[test]
+    fn iq_record_bar_parity_across_zero() {
+        let mut p = sa_gen::OfdmParams::test2().with_duration(4.0);
+        p.complex = true;
+        p.first_bin = -15;
+        p.pilots = vec![3, 20];
+        p.pilot_boost = 1.6;
+        let x = sa_gen::add_awgn(&sa_gen::ofdm(&p), 25.0, 4);
+        let mut h = open(Signal::new(x, p.sample_rate, "iq"));
+        let a = h.a();
+        assert_eq!(
+            (a.channel_bins.first(), a.channel_bins.last()),
+            (Some(&-15), Some(&14)),
+            "{:?}",
+            a.channel_bins
+        );
+        let pilots: Vec<i64> = a.pilots.iter().map(|p| p.bin).collect();
+        eprintln!("I/Q pilots {pilots:?}");
+        assert!(!pilots.is_empty(), "no pilot found");
+        // Negative odd, negative even, 0, a positive odd, a pilot.
+        check_all(&mut h, "iq", &[-7, -12, 0, 1, pilots[0]]);
+    }
+}
+
+/// O-30: the parity colour over a wide signed range (large FFT sizes, I/Q records with
+/// thousands of negative bins) and at the i64 extremes: odd violet, even cyan, never red or
+/// yellow unless selected / a pilot.
+#[test]
+fn bar_colour_parity_wide_range() {
+    for b in (-5000i64..=5000).chain([i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX]) {
+        let want = if b % 2 != 0 { BAR_ODD } else { BAR_EVEN };
+        assert_eq!(bin_bar_colour(b, None, false), want, "bin {b}");
+        assert_eq!(
+            bin_bar_colour(b, Some(b.wrapping_add(1)), false),
+            want,
+            "bin {b}"
+        );
+        assert_eq!(bin_bar_colour(b, Some(b), false), RED, "bin {b}");
+        assert_eq!(bin_bar_colour(b, None, true), YELLOW, "bin {b}");
+    }
+}
