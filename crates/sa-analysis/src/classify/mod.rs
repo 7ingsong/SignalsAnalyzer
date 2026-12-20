@@ -59,6 +59,7 @@ use sa_dsp::progress::{Progress, stage};
 use serde::Serialize;
 
 pub use features::{Features, Occupied, SpecLine};
+
 pub use rules::{GUESS_CAP, UNKNOWN_BELOW};
 
 use crate::measure::{self, AdpParams, LineKind};
@@ -281,10 +282,97 @@ pub struct XnSummary {
     /// The significant lines of every order tried (H-4 candidates), most prominent first per
     /// order: what the other orders saw (K-4 uses them to check the chosen order).
     pub order_lines: Vec<XnLine>,
+    /// Share of the power of `z^N` in the chosen line (0…1).
+    pub line_share: Option<f64>,
+    /// The strongest symmetric pair of lines around the chosen line, whatever its spacing
+    /// (the X^N tool's measured sidelines): with periodic data a frame comb at a spacing far
+    /// below Br ([`rules::periodic_symbols`]).
+    pub side_pair: Option<SidePair>,
+    /// The strongest symmetric pair of lines `N·Fc ± Δ` around the chosen line with Δ a
+    /// plausible Br for the active band (0.4…1.1 × its width): the clock sidelines of X^N's
+    /// own, measured without ADP's Br (which a frame comb can mislead).
+    pub clock_pair: Option<SidePair>,
     /// The tool's one-line verdict.
     pub verdict: String,
     /// Seconds analysed.
     pub seconds: f64,
+}
+
+/// A symmetric pair of lines `L ± spacing` around X^N's chosen line `L`
+/// ([`XnSummary::side_pair`], [`XnSummary::clock_pair`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct SidePair {
+    /// Spacing from the line, Hz of `z^N`.
+    pub spacing: f64,
+    /// Prominence (dB) of the lower and the upper line over the local floor.
+    pub sides_db: (f64, f64),
+    /// Prominence (dB) of the chosen line measured the same way.
+    pub line_db: f64,
+}
+
+impl SidePair {
+    /// The weaker side line, dB under the chosen line.
+    pub fn below_line_db(&self) -> f64 {
+        self.line_db - self.sides_db.0.min(self.sides_db.1)
+    }
+}
+
+/// Lowest plausible Br of [`XnSummary::clock_pair`], × the width of the active band.
+pub const CLOCK_PAIR_MIN_BW: f64 = 0.4;
+/// Highest plausible Br of [`XnSummary::clock_pair`], × the width of the active band.
+pub const CLOCK_PAIR_MAX_BW: f64 = 1.1;
+/// Lines of a [`SidePair`] need at least this prominence, dB.
+const SIDE_PAIR_MIN_DB: f64 = 6.0;
+
+/// The pairs of [`XnSummary::side_pair`] and [`XnSummary::clock_pair`] of one X^N result.
+fn side_pairs(
+    r: &crate::involution::HarmonicsResult,
+    active_bw: f64,
+) -> (Option<SidePair>, Option<SidePair>) {
+    let Some(line) = r.line else {
+        return (None, None);
+    };
+    let s = &r.spectrum;
+    let l = line.freq_n - r.offset_hz;
+    let prom = |f: f64| s.prominence_near(f, 2);
+    let line_db = prom(l);
+    let side = r.sidelines.map(|(lo, hi)| SidePair {
+        spacing: 0.5 * (hi - lo),
+        sides_db: (prom(lo - r.offset_hz), prom(hi - r.offset_hz)),
+        line_db,
+    });
+    let peaks = s.peaks(48, None, None);
+    let (dmin, dmax) = (CLOCK_PAIR_MIN_BW * active_bw, CLOCK_PAIR_MAX_BW * active_bw);
+    let tol = |d: f64| (3.0 * s.df).max(1e-3 * d);
+    let mut best: Option<SidePair> = None;
+    for lo in peaks
+        .iter()
+        .filter(|p| p.freq < l && p.prominence_db >= SIDE_PAIR_MIN_DB)
+    {
+        let d1 = l - lo.freq;
+        if !(dmin..=dmax).contains(&d1) {
+            continue;
+        }
+        for hi in peaks
+            .iter()
+            .filter(|p| p.freq > l && p.prominence_db >= SIDE_PAIR_MIN_DB)
+        {
+            let d2 = hi.freq - l;
+            if (d1 - d2).abs() > tol(d1) {
+                continue;
+            }
+            let c = SidePair {
+                spacing: 0.5 * (d1 + d2),
+                sides_db: (lo.prominence_db, hi.prominence_db),
+                line_db,
+            };
+            if best.is_none_or(|b| c.sides_db.0.min(c.sides_db.1) > b.sides_db.0.min(b.sides_db.1))
+            {
+                best = Some(c);
+            }
+        }
+    }
+    (side, best)
 }
 
 /// A significant line of one X^N order ([`XnSummary::order_lines`]).
@@ -330,6 +418,11 @@ pub struct AofSummary {
     /// often than its rare inner symbols are sent (usage 0.15: median one block, the long
     /// runs a symbol).
     pub tone_run_p90_s: Vec<Option<f64>>,
+    /// The period (s) at which AOF's frequency track repeats best, from [`TRACK_PERIOD_S`]
+    /// lags, and its normalised autocorrelation there ([`track_period`]): the lines of an
+    /// image (facsimile 60–240 lines per minute, SSTV) repeat with the picture; random data
+    /// does not.
+    pub track_period: Option<(f64, f64)>,
     /// Block length, samples.
     pub block: usize,
     /// Seconds analysed.
@@ -683,6 +776,67 @@ pub fn tone_run_p90s(r: &crate::fsk::aof::AofResult) -> Vec<Option<f64>> {
         .collect()
 }
 
+/// Lags of [`track_period`], s: 0.2…1.1 s (facsimile at 240…60 lines per minute: 0.25…1 s;
+/// SSTV lines 0.15…0.5 s from 0.2 s).
+pub const TRACK_PERIOD_S: (f64, f64) = (0.2, 1.1);
+/// Bin of the frequency track of [`track_period`], s.
+const TRACK_BIN_S: f64 = 0.005;
+
+/// [`AofSummary::track_period`]: AOF's good points averaged into [`TRACK_BIN_S`] bins (empty
+/// bins left out), the mean removed, and the normalised autocorrelation over the lags of
+/// [`TRACK_PERIOD_S`] (over the bin pairs both holding points); the best lag and its value.
+/// `None` when the track is shorter than three of the longest lags or flat.
+pub fn track_period(r: &crate::fsk::aof::AofResult) -> Option<(f64, f64)> {
+    let good: Vec<&crate::fsk::aof::AofPoint> = r
+        .points
+        .iter()
+        .filter(|p| f64::from(p.q) >= r.quality.used)
+        .collect();
+    let (t0, t1) = (good.first()?.t, good.last()?.t);
+    if t1 - t0 < 3.0 * TRACK_PERIOD_S.1 {
+        return None;
+    }
+    let nb = ((t1 - t0) / TRACK_BIN_S) as usize + 1;
+    let mut sum = vec![0.0f64; nb];
+    let mut cnt = vec![0usize; nb];
+    for p in &good {
+        let k = (((p.t - t0) / TRACK_BIN_S) as usize).min(nb - 1);
+        sum[k] += p.f;
+        cnt[k] += 1;
+    }
+    let x: Vec<Option<f64>> = sum
+        .iter()
+        .zip(&cnt)
+        .map(|(&s, &c)| (c > 0).then(|| s / c as f64))
+        .collect();
+    let valid: Vec<f64> = x.iter().flatten().copied().collect();
+    let mean = valid.iter().sum::<f64>() / valid.len().max(1) as f64;
+    let x: Vec<Option<f64>> = x.iter().map(|v| v.map(|v| v - mean)).collect();
+    let (l0, l1) = (
+        (TRACK_PERIOD_S.0 / TRACK_BIN_S).round() as usize,
+        (TRACK_PERIOD_S.1 / TRACK_BIN_S).round() as usize,
+    );
+    let mut best: Option<(f64, f64)> = None;
+    for lag in l0..=l1.min(nb.saturating_sub(1)) {
+        let (mut sxy, mut sxx, mut syy) = (0.0f64, 0.0f64, 0.0f64);
+        for i in 0..nb - lag {
+            if let (Some(a), Some(b)) = (x[i], x[i + lag]) {
+                sxy += a * b;
+                sxx += a * a;
+                syy += b * b;
+            }
+        }
+        if sxx <= 0.0 || syy <= 0.0 {
+            continue;
+        }
+        let c = sxy / (sxx * syy).sqrt();
+        if best.is_none_or(|b| c > b.1) {
+            best = Some((lag as f64 * TRACK_BIN_S, c));
+        }
+    }
+    best
+}
+
 /// Serialises an ADP detector by its UI name ("Envelope", "MFSK clock", "X² line pair").
 fn ser_detector<S: serde::Serializer>(
     d: &Option<measure::Detector>,
@@ -916,6 +1070,10 @@ pub fn classify(
         chirp_share: env.chirp_share,
         chirp_rate_hz_s: env.chirp_rate_hz_s,
         dropout_share: env.dropout_share,
+        line_cluster_share: sp.line_cluster_share,
+        cluster_residual_snr_db: sp.cluster_residual_snr_db,
+        sideband_symmetry: sp.sideband_symmetry,
+        kurtosis_normalised: env.kurtosis_normalised,
     };
     timings.push(Timing {
         stage: "features",
@@ -991,7 +1149,12 @@ pub fn classify(
             let n = a.result.as_ref().map_or(2, |r| r.n).max(1);
             let chosen_order = a.orders.iter().find(|o| Some(o.n) == a.order);
             let chosen_line = chosen_order.and_then(|o| o.candidates.iter().find(|c| c.chosen));
+            let chosen_res = a.result.as_ref().filter(|r| Some(r.n) == a.order);
+            let (side_pair, clock_pair) = chosen_res.map_or((None, None), |r| side_pairs(r, abw));
             XnSummary {
+                line_share: chosen_res.and_then(|r| r.line.map(|l| l.share)),
+                side_pair,
+                clock_pair,
                 centre: chosen_order.and_then(|o| o.centre),
                 centre_clock: chosen_order.is_some_and(|o| o.centre_clock),
                 line_db: chosen_line.map(|c| c.prominence_db),
@@ -1078,6 +1241,7 @@ pub fn classify(
             min_element_s: r.min_element_s,
             run_p25_s: tone_run_quartile(&r),
             tone_run_p90_s: tone_run_p90s(&r),
+            track_period: track_period(&r),
             block: r.params.block,
             seconds: osecs,
         });

@@ -115,7 +115,36 @@ pub struct Features {
     /// to the floor (a keyed carrier, the mark tone of an FSK whose space tone lies outside
     /// the band). A carrier with AM keeps its level (A·(1 + m·x), m ≤ 1): 0.
     pub dropout_share: f64,
+    /// K-4: share of the power above the floor within [`CLUSTER_HZ`] of the strongest line
+    /// (its main lobe and a slow fading's sidebands, QSB at 0.05–2 Hz; on a spectrum too
+    /// coarse for that only part of the main lobe), 0 without a line.
+    pub line_cluster_share: f64,
+    /// K-4: SNR of what is left without that cluster, dB (a carrier under QSB: nothing; AM:
+    /// its audio sidebands).
+    pub cluster_residual_snr_db: f64,
+    /// K-4: mirror symmetry (−1…1) of the spectrum about the strongest line over the bins of
+    /// the whole band outside its main lobe where either side stands [`SIDEBAND_GATE_DB`]
+    /// above the floor (at least [`SIDEBAND_MIN_PAIRS`] pairs with both sides above it, else
+    /// 0): AM's sidebands ≈ 1, also when they hold a small share of the power (a lightly
+    /// modulated carrier, whose 99 % band is the carrier alone and so has no
+    /// [`Features::am_symmetry`]).
+    pub sideband_symmetry: f64,
+    /// K-4: the envelope kurtosis with the envelope normalised by its own moving average
+    /// over [`NORM_WINDOW_S`] (noise-corrected): a slow fading (QSB) does not raise it, a
+    /// keying faster than the window does (a carrier under QSB ≈ 1; one keyed FSK tone, or
+    /// on/off keying, well above).
+    pub kurtosis_normalised: f64,
 }
+
+/// [`Features::line_cluster_share`]: half-width of the strongest line's cluster, Hz.
+pub const CLUSTER_HZ: f64 = 3.0;
+/// [`Features::sideband_symmetry`]: a bin counts when it lies this many dB above the floor.
+pub const SIDEBAND_GATE_DB: f64 = 3.0;
+/// [`Features::sideband_symmetry`]: fewest mirrored pairs with both sides above the gate.
+pub const SIDEBAND_MIN_PAIRS: usize = 8;
+/// [`Features::kurtosis_normalised`]: the moving-average window, s (short against QSB, long
+/// against a keying of 50 Bd and more).
+pub const NORM_WINDOW_S: f64 = 0.1;
 
 /// [`Features::dropout_share`]: a block this many dB under the median block power is a dropout
 /// (a quarter of the envelope's median amplitude).
@@ -167,6 +196,9 @@ pub(crate) struct SpectrumPart {
     pub line_share: f64,
     pub residual_snr_db: f64,
     pub am_symmetry: f64,
+    pub line_cluster_share: f64,
+    pub cluster_residual_snr_db: f64,
+    pub sideband_symmetry: f64,
     /// Power of the floor through the band filter of [`analytic`] (skirts included), |z|²
     /// units: the noise in the analytic signal.
     pub noise_power: f64,
@@ -354,6 +386,63 @@ pub(crate) fn spectrum_part(
         }
     });
     let _ = total;
+    // The strongest line's cluster (main lobe, QSB sidebands) and what is left without it.
+    let (line_cluster_share, cluster_residual_snr_db) = lines.first().map_or((0.0, 99.0), |l| {
+        // Only ±CLUSTER_HZ: on a coarse spectrum (a short fragment) the main lobe alone is
+        // wider, the sum holds part of the line and the line's own share stays the larger.
+        let (c0, c1) = bins_of(&ps, (l.freq - CLUSTER_HZ, l.freq + CLUSTER_HZ));
+        let cl: f64 = (c0.max(k0)..=c1.min(k1))
+            .map(|k| (lin[k] - floor).max(0.0))
+            .sum::<f64>()
+            * unit;
+        let share = (cl / excess.max(1e-300)).min(1.0);
+        let rest = (excess - cl).max(0.0);
+        (
+            share,
+            (10.0 * (rest.max(1e-300) / noise_inband.max(1e-300)).log10()).max(-99.0),
+        )
+    });
+    // Mirror symmetry about the strongest line over the gated bins of the whole band.
+    let sideband_symmetry = lines.first().map_or(0.0, |l| {
+        let c = ps.bin_of(l.freq).round() as isize;
+        let lobe = 4 * (ps.fft_len / ps.seg_len.max(1)).max(1) as isize;
+        let gate = floor_db + SIDEBAND_GATE_DB;
+        let (mut pairs, mut both) = (Vec::new(), 0usize);
+        let mut d = lobe + 1;
+        loop {
+            let (u, v) = (c + d, c - d);
+            if u > k1 as isize || v < k0 as isize {
+                break;
+            }
+            let (a, b) = (f64::from(ps.db[u as usize]), f64::from(ps.db[v as usize]));
+            if a >= gate || b >= gate {
+                pairs.push((a, b));
+                if a >= gate && b >= gate {
+                    both += 1;
+                }
+            }
+            d += 1;
+        }
+        if both < SIDEBAND_MIN_PAIRS {
+            return 0.0;
+        }
+        let n = pairs.len() as f64;
+        let (mx, my) = (
+            pairs.iter().map(|p| p.0).sum::<f64>() / n,
+            pairs.iter().map(|p| p.1).sum::<f64>() / n,
+        );
+        let (mut sxy, mut sxx, mut syy) = (0.0, 0.0, 0.0);
+        for (x, y) in &pairs {
+            sxy += (x - mx) * (y - my);
+            sxx += (x - mx) * (x - mx);
+            syy += (y - my) * (y - my);
+        }
+        if sxx > 0.0 && syy > 0.0 {
+            sxy / (sxx * syy).sqrt()
+        } else {
+            0.0
+        }
+    });
     // What is left without the lines, over the floor's power in the band.
     let line_power: f64 = lines.iter().map(|l| l.share).sum::<f64>() * ref_power;
     let residual = (excess - line_power).max(0.0);
@@ -372,6 +461,9 @@ pub(crate) fn spectrum_part(
         line_share,
         residual_snr_db: residual_snr_db.max(-99.0),
         am_symmetry,
+        line_cluster_share,
+        cluster_residual_snr_db,
+        sideband_symmetry,
         noise_power,
     })
 }
@@ -405,6 +497,7 @@ pub(crate) struct EnvelopePart {
     pub chirp_share: f64,
     pub chirp_rate_hz_s: Option<f64>,
     pub dropout_share: f64,
+    pub kurtosis_normalised: f64,
 }
 
 /// Block powers of `z` (blocks of `b` samples).
@@ -490,6 +583,7 @@ pub(crate) fn envelope_part(
     // No power at all (digital silence): the envelope shape is undefined (NaN), not constant.
     let kurtosis = if m2 > 0.0 { m4 / (m2 * m2) } else { f64::NAN };
     let kurtosis_corrected = local_kurtosis(z, sr, bw, noise_power, snr_db).unwrap_or(kurtosis);
+    let kurtosis_normalised = normalised_kurtosis(z, sr, noise_power, snr_db).unwrap_or(kurtosis);
     // Level variation: 20 ms blocks while on.
     let lb = ((0.02 * sr).round() as usize)
         .max(b)
@@ -554,6 +648,7 @@ pub(crate) fn envelope_part(
     };
     EnvelopePart {
         dropout_share,
+        kurtosis_normalised,
         kurtosis,
         kurtosis_corrected,
         duty,
@@ -565,6 +660,39 @@ pub(crate) fn envelope_part(
         chirp_share,
         chirp_rate_hz_s: chirp_rate,
     }
+}
+
+/// [`Features::kurtosis_normalised`]: the kurtosis of `|z|²` against its centred moving
+/// average `S` over [`NORM_WINDOW_S`], noise-corrected as [`local_kurtosis`]
+/// (`E|s+n|⁴ = E|s|⁴ + 4SN + 2N²`, `s = S − N`), over the samples whose local level is at
+/// least 3 dB above the noise; `None` when none is.
+fn normalised_kurtosis(z: &[Complex32], sr: f64, noise_power: f64, snr_db: f64) -> Option<f64> {
+    let n = z.len();
+    let w = ((NORM_WINDOW_S * sr).round() as usize).max(8);
+    if n < 2 * w {
+        return None;
+    }
+    let nn = noise_power.max(0.0) * clamp01(snr_db / NOISE_CORRECTION_FULL_DB);
+    let mut cum = Vec::with_capacity(n + 1);
+    cum.push(0.0f64);
+    for v in z {
+        let last = *cum.last().unwrap_or(&0.0);
+        cum.push(last + f64::from(v.norm_sqr()));
+    }
+    let half = w / 2;
+    let (mut acc, mut cnt) = (0.0f64, 0usize);
+    for (i, v) in z.iter().enumerate().take(n - half).skip(half) {
+        let (a, b) = (i - half, (i + half + 1).min(n));
+        let m = (cum[b] - cum[a]) / (b - a) as f64;
+        let s = m - nn;
+        if m <= 0.0 || s < nn {
+            continue;
+        }
+        let p = f64::from(v.norm_sqr());
+        acc += (p * p - 4.0 * s * nn - 2.0 * nn * nn) / (s * s);
+        cnt += 1;
+    }
+    (cnt > 0).then(|| (acc / cnt as f64).max(0.5))
 }
 
 /// Noise-corrected kurtosis of local blocks, power-weighted median (see
@@ -845,5 +973,61 @@ mod tests {
         assert_eq!(passband_smoothing(0.0), 2);
         let all = vec![-40.0f32; n];
         assert!(!noise_passband(&all, (0, n - 1), (90, 110), -70.0, 2));
+    }
+
+    /// The analytic signal of a carrier with the amplitude `a(t)`.
+    fn carrier(sr: f64, secs: f64, a: impl Fn(f64) -> f64) -> Vec<Complex32> {
+        (0..(sr * secs) as usize)
+            .map(|i| {
+                let t = i as f64 / sr;
+                let ph = std::f64::consts::TAU * 300.0 * t;
+                let g = a(t);
+                Complex32::new((g * ph.cos()) as f32, (g * ph.sin()) as f32)
+            })
+            .collect()
+    }
+
+    /// K-4: the normalised kurtosis ignores a slow fading (QSB at 0.2–1 Hz, 50–90 % deep,
+    /// whose plain kurtosis is above 1.05) but not an on/off keying at 50 Bd.
+    #[test]
+    fn normalised_kurtosis_ignores_qsb_not_keying() {
+        let sr = 8000.0;
+        for (rate, depth) in [(0.2, 0.5), (0.5, 0.8), (1.0, 0.9)] {
+            let z = carrier(sr, 10.0, |t| {
+                1.0 - depth * (0.5 + 0.5 * (std::f64::consts::TAU * rate * t).sin())
+            });
+            let k = normalised_kurtosis(&z, sr, 0.0, 99.0).unwrap();
+            let p: Vec<f64> = z.iter().map(|v| f64::from(v.norm_sqr())).collect();
+            let m2 = p.iter().sum::<f64>() / p.len() as f64;
+            let m4 = p.iter().map(|x| x * x).sum::<f64>() / p.len() as f64;
+            // At most a little under 1 (a deep fade's bottom is under its window's mean).
+            assert!(k > 0.85 && k < 1.03, "QSB {rate} Hz {depth}: {k}");
+            assert!(
+                m4 / (m2 * m2) > 1.05,
+                "QSB {rate} Hz {depth}: plain {}",
+                m4 / m2 / m2
+            );
+        }
+        // On/off keying at 50 Bd (random bits): far above the CW bound.
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let bits: Vec<bool> = (0..600)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x & 1 == 1
+            })
+            .collect();
+        let z = carrier(sr, 10.0, |t| {
+            if bits[((t * 50.0) as usize).min(bits.len() - 1)] {
+                1.0
+            } else {
+                0.05
+            }
+        });
+        let k = normalised_kurtosis(&z, sr, 0.0, 99.0).unwrap();
+        assert!(k > 1.3, "keyed: {k}");
+        // Too short for the window: none.
+        assert!(normalised_kurtosis(&z[..1000], sr, 0.0, 99.0).is_none());
     }
 }

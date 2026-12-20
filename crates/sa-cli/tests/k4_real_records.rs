@@ -47,6 +47,34 @@ fn stanag_4285_is_no_confident_bpsk_at_a_frame_line() {
     }
 }
 
+/// K-4 (0.15): the X² line of its 80-symbol BPSK sync is no BPSK — a PSK-8 by its STANAG 4285
+/// framing, or at least an M-PSK with M ≥ 4, with the carrier and, when reported, Br 2400.
+#[test]
+#[ignore = "needs SA_TEST_S4285"]
+fn stanag_4285_is_psk8_with_its_br_and_carrier() {
+    let Some(j) = classify("SA_TEST_S4285") else {
+        return;
+    };
+    let label = j["label"].as_str().unwrap();
+    assert!(
+        label == "PSK-8" || label.starts_with("PSK (n-Ary ≥"),
+        "{}",
+        j["ranked"]
+    );
+    assert!(
+        j["ranked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["label"] != "BPSK")
+    );
+    let fc = j["params"]["carrier"].as_f64().expect("a carrier");
+    assert!((fc - 1817.5).abs() < 5.0, "carrier {fc}");
+    if let Some(br) = j["params"]["br"].as_f64() {
+        assert!((br - 2400.0).abs() < 2.4, "Br {br}");
+    }
+}
+
 /// An ITA-2 at 50 Bd on which ADP locks at 300 Bd: no confident FSK at that Br, and the
 /// evidence names the keying rate.
 #[test]
@@ -93,4 +121,25 @@ fn fax_fm_is_no_confident_psk() {
             assert!(r["confidence"].as_f64().unwrap() <= CAP, "{r}");
         }
     }
+}
+
+/// K-4 (0.15): an FM facsimile at 120 lines per minute is a confirmed analog FM (its frequency
+/// track repeats every 0.5 s), not an FSK-2.
+#[test]
+#[ignore = "needs SA_TEST_FAX_FM"]
+fn fax_fm_is_a_confirmed_analog_fm() {
+    let Some(j) = classify("SA_TEST_FAX_FM") else {
+        return;
+    };
+    assert_eq!(j["label"], "Analog FM (fax-like)", "{}", j["ranked"]);
+    assert!(conf(&j) > CAP, "{}", j["ranked"]);
+    assert!(
+        j["ranked"][0]["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e.as_str().unwrap().contains("120 lines per minute")),
+        "{}",
+        j["ranked"][0]
+    );
 }

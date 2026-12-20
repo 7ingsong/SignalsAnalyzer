@@ -2016,17 +2016,18 @@ not run and why, and the time each stage took.
 | Class | What it rests on |
 |---|---|
 | Noise / no signal | nothing above the noise floor and no tool found any structure |
-| CW / carrier | one line holds most of the power |
-| Analog (AM, SSB / voice-like) | no clock, line, tones or CP; the level varies like speech, or a carrier with mirror-symmetric sidebands |
+| CW / carrier | one line holds most of the power (with a slow fading's sidebands, QSB, counted in the line) |
+| Analog (AM, SSB / voice-like) | no clock, line, tones or CP; the level varies like speech, or a carrier with mirror-symmetric sidebands (also weak ones just above the floor: a lightly modulated AM) |
+| Analog FM (fax-like) | AOF's frequency track repeats with the lines of an image (facsimile 60–240 lines per minute, SSTV) and ADP finds no keying clock; the parameters give the extreme frequencies (black / white) and their centre |
 | FSK-2, MFSK | AOF finds 2 (or ≥ 3, on a grid) tones; ADP finds a clock; the envelope is constant |
 | MSK/GMSK | X^N's line pair without a centre line (or two tones with h ≈ ½), constant envelope |
-| PSK | X^N suggests the n-Ary (BPSK, QPSK, PSK-8…) on the centre of the band and ADP's Br agrees; "MSK/OQPSK-like" when the line pair comes with a varying envelope; "π/4-DQPSK" from the X⁴ line pair Br/8 off the centre when the steep edges (or sinc nulls) of the band put the carrier there — confident only from steep edges measured at two heights that agree and a single-path envelope, else a guess that also names the QPSK-through-an-echo reading (with a multipath-like envelope a QPSK guess with the carrier on the line, the π/4 reading in the evidence); without them it stays a QPSK guess (a QPSK through a tilted channel looks the same) |
+| PSK | X^N suggests the n-Ary (BPSK, QPSK, PSK-8…) on the centre of the band and ADP's Br agrees; an X² (or X⁴) line that holds little of the power and is flanked by a frame comb (a serial-tone modem's sync and probes) gives only a lower bound, "PSK (n-Ary ≥ 4)", and STANAG 4285's framing (256-symbol frames at 2400 Bd) "PSK-8", with the Br from X^N's own clock sidelines when ADP locked on a frame-comb line; "MSK/OQPSK-like" when the line pair comes with a varying envelope; "π/4-DQPSK" from the X⁴ line pair Br/8 off the centre when the steep edges (or sinc nulls) of the band put the carrier there — confident only from steep edges measured at two heights that agree and a single-path envelope, else a guess that also names the QPSK-through-an-echo reading (with a multipath-like envelope a QPSK guess with the carrier on the line, the π/4 reading in the evidence); without them it stays a QPSK guess (a QPSK through a tilted channel looks the same) |
 | QAM | X^N's QAM hint (weak X⁴ line, confirmed by the equalized constellation) |
 | CP-OFDM | Find CT finds a reliable correlation triangle; ADP for OFDM gives N, Δf, Br |
 | Parallel multitone | a confident multitone grid (N, Br, spacing from it), a plausible pseudo-OFDM comb, or several steady lines with a varying envelope |
 | Pulsed / radar | ADP's pulse-train PRF, short pulses with a low duty, or linear frequency sweeps (chirps) |
 | Noise-like / spread | a flat band with a Gaussian envelope, no lines, no clock, no CP |
-| Unknown | the best class has a confidence below 0.3: weak or contradictory evidence |
+| Unknown | the best class has a confidence below 0.3: weak or contradictory evidence (shown with 0.3–0.45, never more) |
 
 **How it decides.** It is a set of written rules, not a trained model. Cheap features come
 first: the averaged spectrum (noise floor, in-band SNR, active band, flatness, lines) and the
@@ -2059,16 +2060,27 @@ MSK/OQPSK-like needs the pair with ADP's Br and a clearly varying envelope at
 10 dB or more; for CP-OFDM, ADP for OFDM rates the
 triangle reliable; for multitone, a confident multitone grid with two or more tones per symbol and a varying envelope (one tone at a time is an MFSK, also through an echo), or ADP clocks the comb's keying on the envelope (≥ 0.5); for pulsed,
 an ADP PRF with gating in the envelope, or linear sweeps; for CW, X^N's "only a tone" or one
-line with nearly all the power; for analog, AM sidebands mirrored about the carrier on at least 0.5 s; for
-noise, an in-band SNR below 1 dB. Noise-like never gets more than 0.45. Below 0.3 the answer
-is "unknown", listed with at least 0.3 so that no class after it shows more. Treat 0.3–0.5 as a hint to
+line with nearly all the power and a steady envelope (a slow fading, QSB, does not count:
+the envelope is also measured against its own 0.1 s average; a keying does count), and no
+mirror-symmetric sidebands above the floor (a lightly modulated AM is no CW); for analog, AM
+sidebands mirrored about the carrier on at least 0.5 s (an AM whose carrier fades to the floor
+in 3 % or more of the short blocks stays a guess: a deep fade looks like keying); for analog
+FM, the frequency track repeating with its line period (autocorrelation 0.7 or more) without a
+keying clock; for a PSK-8 from STANAG 4285 framing, ADP's clock at the Br of X^N's clock
+sidelines; for noise, an in-band SNR below 1 dB. Noise-like never gets more than 0.45. Below
+0.3 the answer is "unknown", listed with at least 0.3 so that no class after it shows more
+(and at most 0.45). Treat 0.3–0.5 as a hint to
 check with the module itself. Scrambled voice, mixed signals and very short or weak
 fragments are the usual reasons for a low confidence. Known limits: an MSK on which ADP locks
 at twice the bit rate reads as FSK-2 with h ≈ ¼ (half of ADP's Br is not used); a rect-pulse
 OQPSK with a constant envelope may read as MSK/GMSK; at an SNR of a few dB, an MFSK or C4FM whose
 outer tones AOF misses stays a capped guess, and so does a C4FM at about 5 samples per
 symbol (24 kHz: AOF cannot resolve its tones; it reads as an MFSK-4 guess from the X⁴ lines);
-an MFSK-4 whose tones AOF cannot resolve may read as a BPSK guess.
+an MFSK-4 whose tones AOF cannot resolve may read as a BPSK guess; a rect BPSK through an echo
+half a symbol late whose carrier phase is turned by about a quarter cycle is, on the air, a
+rect OQPSK with unequal arms and may read as a confident MSK/GMSK at 6–10 samples per symbol
+(its X² pair, its spectrum's nulls and its constant envelope are an MSK's); the multitone
+grid's confidence falls at a high SNR (an N 4 grid at 100 Bd and 40 dB may stay a guess).
 
 ## Signal generator
 

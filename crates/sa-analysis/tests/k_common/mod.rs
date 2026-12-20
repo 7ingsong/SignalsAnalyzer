@@ -125,6 +125,134 @@ pub fn am(sr: f64, secs: f64, fc: f64, seed: u64) -> Vec<f32> {
         .collect()
 }
 
+/// [`am`] with an RMS modulation index `m` (lightly modulated at 0.05–0.1).
+pub fn am_index(sr: f64, secs: f64, fc: f64, m_rms: f64, seed: u64) -> Vec<f32> {
+    am_envelope(sr, secs, seed, m_rms)
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| (0.4 * e * (TAU * fc * i as f64 / sr).cos()) as f32)
+        .collect()
+}
+
+/// `1 + d(t)`: the AM envelope of [`am`] with the RMS index `m_rms`.
+fn am_envelope(sr: f64, secs: f64, seed: u64, m_rms: f64) -> Vec<f64> {
+    let n = (sr * secs) as usize;
+    let voice = voice_like(sr, secs, seed);
+    let a = (-TAU * 1000.0 / sr).exp();
+    let (mut y1, mut y2) = (0.0f64, 0.0f64);
+    let m: Vec<f64> = voice
+        .iter()
+        .map(|&x| {
+            y1 = a * y1 + (1.0 - a) * f64::from(x);
+            y2 = a * y2 + (1.0 - a) * y1;
+            y2
+        })
+        .collect();
+    let rms = (m.iter().map(|x| x * x).sum::<f64>() / n.max(1) as f64)
+        .sqrt()
+        .max(1e-12);
+    m.iter()
+        .map(|&x| 1.0 + (m_rms * x / rms).clamp(-0.95, 0.95))
+        .collect()
+}
+
+/// A carrier at `fc` under QSB: its amplitude follows `1 − depth·(½ + ½·sin(2π·rate·t))`
+/// (slow fading, `rate` 0.1–1 Hz).
+pub fn qsb_carrier(sr: f64, secs: f64, fc: f64, rate: f64, depth: f64) -> Vec<f32> {
+    let n = (sr * secs) as usize;
+    (0..n)
+        .map(|i| {
+            let t = i as f64 / sr;
+            let g = 1.0 - depth * (0.5 + 0.5 * (TAU * rate * t).sin());
+            (0.4 * g * (TAU * fc * t).cos()) as f32
+        })
+        .collect()
+}
+
+/// An FM facsimile (WEFAX-like): 120 lines per minute, black `fc − 400` / white `fc + 400` Hz,
+/// each line a phasing pulse (5 % black) then a mostly white image of black text runs, grey
+/// runs and gradients; an image's lines resemble each other, so each line repeats the one
+/// before with 15 % of its runs redrawn. Smoothed to about 1500 pixels per second; continuous
+/// phase.
+pub fn fax_fm(sr: f64, secs: f64, fc: f64, seed: u64) -> Vec<f32> {
+    let n = (sr * secs) as usize;
+    let mut rng = Rng::new(seed);
+    let line = (0.5 * sr) as usize;
+    let sync = line / 20;
+    // A run: (length in samples, kind 0…3, grey value).
+    let new_run = |rng: &mut Rng| {
+        let len = (((0.002 + 0.03 * rng.uniform()) * sr) as usize).max(1);
+        let r = rng.uniform();
+        let kind = if r < 0.25 {
+            0
+        } else if r < 0.45 {
+            1
+        } else if r < 0.6 {
+            2
+        } else {
+            3
+        };
+        (len, kind, 0.3 + 0.4 * rng.uniform())
+    };
+    let mut runs = Vec::new();
+    let mut used = sync;
+    while used < line {
+        let r = new_run(&mut rng);
+        used += r.0;
+        runs.push(r);
+    }
+    let mut level = vec![1.0f64; n];
+    let mut t = 0usize;
+    while t < n {
+        let end = (t + line).min(n);
+        for v in &mut level[t..(t + sync).min(end)] {
+            *v = 0.0;
+        }
+        let mut i = t + sync;
+        for run in runs.iter_mut() {
+            if i >= end {
+                break;
+            }
+            if rng.uniform() < 0.15 {
+                let len = run.0;
+                *run = new_run(&mut rng);
+                run.0 = len;
+            }
+            let stop = (i + run.0).min(end);
+            for (k, v) in level[i..stop].iter_mut().enumerate() {
+                *v = match run.1 {
+                    0 => 0.0,
+                    1 => k as f64 / run.0 as f64,
+                    2 => run.2,
+                    _ => 1.0,
+                };
+            }
+            i = stop;
+        }
+        t = end;
+    }
+    // Smooth to about 1500 pixels per second (a one-pole low-pass, both ways).
+    let a = (-TAU * 750.0 / sr).exp();
+    let mut y = level[0];
+    for v in level.iter_mut() {
+        y = a * y + (1.0 - a) * *v;
+        *v = y;
+    }
+    let mut y = level[n - 1];
+    for v in level.iter_mut().rev() {
+        y = a * y + (1.0 - a) * *v;
+        *v = y;
+    }
+    let mut ph = 0.0f64;
+    level
+        .iter()
+        .map(|&l| {
+            ph += TAU * (fc - 400.0 + 800.0 * l) / sr;
+            (0.4 * ph.cos()) as f32
+        })
+        .collect()
+}
+
 /// Sawtooth LFM: sweeps `f0 → f1` every `period` s, amplitude `amp`.
 pub fn lfm(sr: f64, secs: f64, f0: f64, f1: f64, period: f64, amp: f64) -> Vec<f32> {
     let n = (sr * secs) as usize;
