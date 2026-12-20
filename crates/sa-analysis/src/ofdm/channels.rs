@@ -34,7 +34,9 @@
 //!   residual frequency offset does not hide pilots), or from symbol to symbol
 //!   `|Σ uₖ·u*ₖ₋₁|/n ≥ 0.8` (a drifting offset). **Scattered pilots**
 //!   ([`ScatteredPilots`]): the smallest cycle p ≤ 8 for which ≥ 2 carriers are coherent at
-//!   one phase s (`k ≡ s mod p`, lag p ≥ 0.7, other phases < 0.5). **Phase tracking**
+//!   one phase s (`k ≡ s mod p`, lag p ≥ 0.7, other phases < 0.5); their lattice (spacing,
+//!   shift per symbol) and level, and when no carrier passes on its own a pooled lattice
+//!   search (O-43, `scatter`). **Phase tracking**
 //!   ([`PilotTrack`], O-36): with pilots, the common phase and the slope over the bins per
 //!   symbol, and with dense pilots each carrier's phase from its neighbours; the modulation
 //!   statistics are taken on the raw and the tracked values (the steadier view counts).
@@ -112,9 +114,11 @@ use crate::OpError;
 
 mod blind;
 mod equalise;
+mod scatter;
 
 pub use blind::{BlindSync, blind_power};
 pub use equalise::{EQ_BLIND_HALF, EQ_HALF, EqCache, EqReference, EqualisedChannel, EvmReport};
+pub use scatter::{MAX_LATTICE_STEP, PilotChannel, PilotLattice, lattice_of};
 
 /// An occupied bin is at most this far below the signal level (dB).
 pub const OCC_BELOW_LEVEL_DB: f32 = 18.0;
@@ -1139,6 +1143,15 @@ pub struct ScatteredPilots {
     pub carriers: Vec<(i64, usize)>,
     /// Median coherence of the carriers' pilot symbols at lag `cycle`.
     pub coherence: f64,
+    /// The pilots' lattice (O-43: spacing, shift per symbol), when the carriers fit one.
+    #[serde(default)]
+    pub lattice: Option<PilotLattice>,
+    /// Level of the pilot values over the data values of the same carriers, dB.
+    #[serde(default)]
+    pub boost_db: f64,
+    /// Found by the pooled lattice search (O-43; the per-carrier test found none).
+    #[serde(default)]
+    pub pooled: bool,
 }
 
 impl ScatteredPilots {
@@ -1991,7 +2004,11 @@ impl ChannelAnalysis {
     /// factor 2 of the others' counts, and a regular bin spacing (≥ 70 % of the gaps equal to
     /// the commonest gap). Not searched when service symbols were found (all channels
     /// coherent in the same symbols) or with fewer than [`SCATTER_MIN_SYMBOLS`] pilot symbols
-    /// per carrier (short selections give chance hits).
+    /// per carrier (short selections give chance hits). O-43: the carriers found are described
+    /// by their lattice ([`lattice_of`]) and the lattice's carriers between the first and the
+    /// last found are added; when no cycle passes, the pooled lattice search
+    /// (`search_lattice`) runs, and lattice carriers coherent in every phase join the fixed
+    /// pilots.
     fn detect_scattered(&mut self) {
         if self.service.is_some() {
             return;
@@ -2041,12 +2058,40 @@ impl ChannelAnalysis {
             }
             let mut c: Vec<f64> = found.iter().map(|f| f.2).collect();
             c.sort_by(f64::total_cmp);
-            self.scattered = Some(ScatteredPilots {
+            let mut carriers: Vec<(i64, usize)> = found.iter().map(|f| (f.0, f.1)).collect();
+            let lattice = lattice_of(&carriers, p);
+            if let Some(l) = lattice {
+                // O-43: the lattice's carriers between the first and the last found that
+                // missed the per-carrier test (a noisy or faded carrier) are pilots too.
+                let lo = carriers.iter().map(|c| c.0).min().unwrap_or(0);
+                let hi = carriers.iter().map(|c| c.0).max().unwrap_or(0);
+                for (b, _) in &cand {
+                    if *b < lo || *b > hi || carriers.iter().any(|c| c.0 == *b) {
+                        continue;
+                    }
+                    if let Some(ph) = l.phase_of(*b, p) {
+                        carriers.push((*b, ph));
+                    }
+                }
+                carriers.sort_unstable();
+            }
+            let mut sp = ScatteredPilots {
                 cycle: p,
-                carriers: found.iter().map(|f| (f.0, f.1)).collect(),
+                lattice,
+                carriers,
                 coherence: c[c.len() / 2],
-            });
+                boost_db: 0.0,
+                pooled: false,
+            };
+            sp.boost_db = self.scatter_boost_db(&sp);
+            self.scattered = Some(sp);
             return;
+        }
+        // O-43: no carrier passed on its own; the pooled lattice search.
+        if let Some((sp, fixed)) = self.search_lattice(&cand, need) {
+            self.pilots.extend(fixed);
+            self.pilots.sort_by_key(|p| p.bin);
+            self.scattered = Some(sp);
         }
     }
 

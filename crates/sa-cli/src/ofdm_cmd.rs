@@ -1153,6 +1153,9 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
         }
         if a.equalised {
             v["evm"] = serde_json::to_value(&evm)?;
+            if let Some(pc) = ch.pilot_channel() {
+                v["pilot_channel"] = serde_json::json!({ "half": pc.half, "loo_db": pc.loo_db });
+            }
         }
         if let Some(h) = ch.dominant_modulation().and_then(|m| m.hint()) {
             v["hint"] = serde_json::json!(h);
@@ -1226,6 +1229,7 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
             s.cycle,
             s.coherence
         )?;
+        writeln!(out, "Scattered pilot pattern: {}", s.describe())?;
     }
     if let Some(t) = pilot_track_report(&ch, cp.offset_hz) {
         writeln!(
@@ -1277,6 +1281,14 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
                 e.equalised_db
             )?,
             None => writeln!(out, "EVM: no data channel with an identified constellation")?,
+        }
+        if let Some(pc) = ch.pilot_channel() {
+            writeln!(
+                out,
+                "Equalised with the scattered pilots' channel estimate (O-43): pilot values \
+                 averaged over ±{} symbols, leave-one-out error {:.1} dB",
+                pc.half, pc.loo_db
+            )?;
         }
     }
     if let (Some(b), Some(p)) = (a.bin, pts) {
