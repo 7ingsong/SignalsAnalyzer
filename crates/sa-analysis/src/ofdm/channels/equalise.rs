@@ -59,6 +59,7 @@ pub struct EqCache {
     pub(crate) blind: OnceLock<(Option<BlindTrack>, Option<BlindSync>)>,
     qam: OnceLock<EqReference>,
     fallback: OnceLock<Option<EqReference>>,
+    pub(crate) pilot_channel: OnceLock<Option<super::scatter::PilotChannel>>,
     channels: Mutex<HashMap<i64, Option<Arc<EqualisedChannel>>>>,
     pub(crate) track_runs: AtomicUsize,
     gain_runs: AtomicUsize,
@@ -373,6 +374,28 @@ fn decision_error(v: &[C64], used: &[bool], reference: EqReference, g: &[C64]) -
     if r > 0.0 { e / r } else { f64::INFINITY }
 }
 
+/// `r` leaves a smaller decision error over all its data values than `q`.
+fn smaller_error(r: &EqualisedChannel, q: &EqualisedChannel) -> bool {
+    let ((e1, r1), (e2, r2)) = (q.evm_sums(None), r.evm_sums(None));
+    r2 > 0.0 && (r1 <= 0.0 || e2 / r2 < e1 / r1)
+}
+
+/// `r` leaves a smaller decision error over its data values at even symbols than `q`.
+fn smaller_error_even(r: &EqualisedChannel, q: &EqualisedChannel) -> bool {
+    let even = |c: &EqualisedChannel| {
+        let (mut e, mut d) = (0.0, 0.0);
+        for k in (0..c.points.len()).step_by(2) {
+            if c.used[k] {
+                e += (c.points[k] - c.decided[k]).norm_sqr();
+                d += c.decided[k].norm_sqr();
+            }
+        }
+        (e, d)
+    };
+    let ((e1, r1), (e2, r2)) = (even(q), even(r));
+    r2 > 0.0 && (r1 <= 0.0 || e2 / r2 < e1 / r1)
+}
+
 /// Equalise `v` with the gains of `half` (see [`gains`]).
 fn equalise(
     bin: i64,
@@ -595,6 +618,7 @@ impl ChannelAnalysis {
         reference: EqReference,
         half: Option<usize>,
         range: Option<(usize, usize)>,
+        use_pilot_channel: bool,
     ) -> EqualisedChannel {
         let pilot = reference == EqReference::Pilot;
         if half.is_none() {
@@ -608,7 +632,30 @@ impl ChannelAnalysis {
             return equalise(b, &v, used, reference, None);
         }
         let (v, used) = self.eq_input(b, pilot, EqInput::Tracked);
-        let q = equalise(b, &v, used, reference, half);
+        let mut q = equalise(b, &v, used.clone(), reference, half);
+        if !pilot
+            && use_pilot_channel
+            && let Some(pc) = self.pilot_channel()
+        {
+            // O-43: also the tracked values equalised by the scattered pilots' channel
+            // estimate (divided by it, its magnitude floored, or only its phase removed),
+            // then the same running gain: the one leaving the smallest decision error over
+            // the even symbols (the choice is not made on all the values the EVM reports;
+            // each gain leaves its own symbol out).
+            let h: Vec<C64> = (0..self.nsym)
+                .map(|k| pc.at(k, b).unwrap_or_default())
+                .collect();
+            let raw: Vec<C64> = (0..self.nsym)
+                .map(|k| self.value(k, b).map(c64).unwrap_or_default())
+                .collect();
+            for zf in [true, false] {
+                let w = super::scatter::pilot_equalise(&raw, &h, zf);
+                let r = equalise(b, &w, used.clone(), reference, half);
+                if smaller_error_even(&r, &q) {
+                    q = r;
+                }
+            }
+        }
         if self.track.is_some() || self.eq_blind().is_none() {
             return q;
         }
@@ -617,13 +664,7 @@ impl ChannelAnalysis {
         // the one leaving the smaller decision error.
         let (v, used) = self.eq_input(b, pilot, EqInput::Raw);
         let r = equalise(b, &v, used, reference, half);
-        let err = |q: &EqualisedChannel| q.evm_sums(None);
-        let ((e1, r1), (e2, r2)) = (err(&q), err(&r));
-        if r2 > 0.0 && (r1 <= 0.0 || e2 / r2 < e1 / r1) {
-            r
-        } else {
-            q
-        }
+        if smaller_error(&r, &q) { r } else { q }
     }
 
     /// O-42 bin `b` equalised with the running gain (see the module docs); `None` for a bin
@@ -645,7 +686,7 @@ impl ChannelAnalysis {
         // Computed outside the lock (it may need the shared parts first).
         let q = self.eq_reference(b).map(|r| {
             self.eq_cache.gain_runs.fetch_add(1, Ordering::Relaxed);
-            Arc::new(self.equalised_with(b, r, Some(EQ_HALF), None))
+            Arc::new(self.equalised_with(b, r, Some(EQ_HALF), None, true))
         });
         map().insert(b, q.clone());
         q
@@ -677,9 +718,33 @@ impl ChannelAnalysis {
         }
     }
 
+    /// Bin `b` equalised with (`pilot_channel`) or without the scattered pilots' channel
+    /// estimate among the inputs (O-43; for comparisons, not kept).
+    #[doc(hidden)]
+    pub fn equalised_channel_with(&self, b: i64, pilot_channel: bool) -> Option<EqualisedChannel> {
+        self.value(0, b)?;
+        let r = self.eq_reference(b)?;
+        Some(self.equalised_with(b, r, Some(EQ_HALF), None, pilot_channel))
+    }
+
+    /// O-42 Equalised value of every analysed symbol of bin `b`, indexed by symbol (the
+    /// scattered pilots' values included: see [`super::ScatteredPilots::is_pilot`]); without
+    /// a reference constellation the plain absolute values.
+    pub fn equalised_symbols(&self, b: i64) -> Vec<Complex32> {
+        match self.equalised_channel(b) {
+            Some(q) => q
+                .points
+                .iter()
+                .map(|p| Complex32::new(p.re as f32, p.im as f32))
+                .collect(),
+            None => self.constellation(b, false, 1, 0, None),
+        }
+    }
+
     /// O-42 Equalised constellation of bin `b` (every `each`-th symbol from `start_plus`,
-    /// symbols `range`, as [`ChannelAnalysis::constellation`]); without a reference
-    /// constellation the plain absolute constellation.
+    /// symbols `range`, as [`ChannelAnalysis::constellation`]), the scattered pilots' values
+    /// left out (O-43: data only); without a reference constellation the plain absolute
+    /// constellation.
     pub fn equalised_constellation(
         &self,
         b: i64,
@@ -693,8 +758,10 @@ impl ChannelAnalysis {
         let each = each.max(1);
         let n = q.points.len();
         let (a, e) = range.unwrap_or((0, n));
+        // The scattered pilots' values are not data (O-43): left out.
+        let pilot = |k: usize| self.scattered.as_ref().is_some_and(|s| s.is_pilot(b, k));
         (a.min(n)..e.min(n))
-            .filter(|k| k % each == start_plus % each)
+            .filter(|&k| k % each == start_plus % each && !pilot(k))
             .map(|k| Complex32::new(q.points[k].re as f32, q.points[k].im as f32))
             .collect()
     }
@@ -714,13 +781,25 @@ impl ChannelAnalysis {
             return self.equalised_channel(b)?.evm_db(range);
         }
         let r = self.eq_reference(b)?;
-        self.equalised_with(b, r, None, range).evm_db(range)
+        self.equalised_with(b, r, None, range, true).evm_db(range)
     }
 
     /// O-42 EVM of the data channels (pilots and the DC carrier left out) over symbols
     /// `range`, pooled (`Σ` errors / `Σ` reference powers): static and equalised. `None`
     /// without a data channel with a reference constellation.
     pub fn evm_report(&self, range: Option<(usize, usize)>) -> Option<EvmReport> {
+        self.evm_report_with(range, true)
+    }
+
+    /// [`ChannelAnalysis::evm_report`] with (`pilot_channel`) or without the scattered
+    /// pilots' channel estimate among the equaliser's inputs (O-43; for comparisons, not
+    /// kept).
+    #[doc(hidden)]
+    pub fn evm_report_with(
+        &self,
+        range: Option<(usize, usize)>,
+        pilot_channel: bool,
+    ) -> Option<EvmReport> {
         let (mut es, mut rs, mut ee, mut re) = (0.0, 0.0, 0.0, 0.0);
         let mut channels = 0;
         let mut counts: Vec<(EqReference, usize)> = Vec::new();
@@ -728,9 +807,9 @@ impl ChannelAnalysis {
             let Some(r) = self.eq_reference(b) else {
                 continue;
             };
-            let (e1, r1) = self.equalised_with(b, r, None, range).evm_sums(range);
+            let (e1, r1) = self.equalised_with(b, r, None, range, true).evm_sums(range);
             let (e2, r2) = self
-                .equalised_with(b, r, Some(EQ_HALF), None)
+                .equalised_with(b, r, Some(EQ_HALF), None, pilot_channel)
                 .evm_sums(range);
             if r1 > 0.0 && r2 > 0.0 {
                 es += e1;

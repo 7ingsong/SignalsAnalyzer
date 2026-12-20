@@ -1885,6 +1885,20 @@ tabs:
     --equalised` prints the EVM of the data channels (static and equalised) and, with
     `--bin`, the equalised points; `--blind-auto` applies the blind correction (with the same
     alias bound as `--auto`) and prints the EVM before and after.
+    With **scattered pilots** the Equalised box also uses them as a channel estimate (O-43):
+    the pilot values of every pilot carrier, averaged over a few symbols (the averaging chosen
+    by how well each pilot value is predicted from its neighbours), are interpolated over the
+    symbols and over the bins, and the data values divided by the estimate before the running
+    gain; whichever input leaves the smaller decision error on the even symbols is kept. This follows fading that
+    is faster than the ±10-symbol gain (a synthetic two-path channel with a 0.6 Hz differential
+    Doppler: equalised EVM −12.4 dB without the estimate, −20.7 dB with it). The scattered
+    pilots' values are left out of the Equalised box and of the EVM (they are not data; show
+    them with Each / Start+ in the plain box). `sa ofdm channels --equalised` then prints
+    `Equalised with the scattered pilots' channel estimate (O-43): pilot values averaged over
+    ±h symbols, leave-one-out error …` (JSON `pilot_channel`). On a noisy record the estimate
+    cannot clean the constellation: on the HF modem record of GitHub #34 the CP noise test
+    reads about 2 dB SNR per channel (median), so its QPSK constellation stays a cloud (EVM
+    about −4 dB against QPSK) with or without the pilots.
 
 **Frequency offset sign.** The offset of ADP and of the channel analysis is where the channels
 are: `+2.50 Hz` means every channel sits 2.50 Hz above its nominal place on the grid (the
@@ -1909,7 +1923,22 @@ value is the same from symbol to symbol; **scattered pilots** are carriers that 
 value only every p-th symbol (p = 2…8, each carrier at its own phase of the cycle, e.g. three
 interleaved sets of carriers taking turns, p = 3). `sa ofdm channels` prints both (`pilots:
 fixed on bin 81; scattered on 36 carriers, cycle 3 symbols` and a `Scattered pilots:` line
-with the sets; JSON `pilots`, `scattered`). With pilots, the phase of every symbol is tracked
+with the sets; JSON `pilots`, `scattered`). The scattered pilots' **pattern** (O-43) is
+described as SA analysts read it off the matrix: the pilots of one symbol every D bins, moving
+by d bins from one symbol to the next, cycle p = D / gcd(D, d), and their level against the
+data of the same carriers — `Scattered pilot pattern: every 6 bins, shift +2 bins per symbol,
+cycle 3 symbols (pilot carriers every 2 bins; symbol 0 from bin 9), 36 carriers (bins 9…79),
+pilots +0.0 dB re. the data` (JSON `scattered.lattice` {`carrier_step`, `spacing`, `shift`,
+`first_bin`}, `scattered.boost_db`; the Channels tab shows the same line under its header).
+Carriers of the pattern between the first and the last found that missed the test on their
+own (a faded or noisy carrier) are added when the pattern's phase is their most coherent one. When no carrier passes on its own — a noisy record,
+or pilot carriers whose data symbols are partly coherent, as on the HF modem record of
+GitHub #34 — a **pooled search** tries every lattice (cycle 2…8, pilot carriers every 1…16
+bins, every phase step and start) and scores the coherence of its pilot symbols against its
+other symbols over all its carriers at once; the best lattice is taken only when it stands out
+far beyond chance (`found by the pooled lattice search`). A carrier of that lattice that is
+coherent in every phase of the cycle and from symbol to symbol (the top tone of that modem) is
+a fixed pilot. With pilots, the phase of every symbol is tracked
 from them (common phase, a phase slope over the bins for a timing drift, and with dense pilots
 the phase of each carrier from its neighbouring pilot carriers), and the modulation is judged
 on the tracked values as well: when most channels of the dominant class were judged on the

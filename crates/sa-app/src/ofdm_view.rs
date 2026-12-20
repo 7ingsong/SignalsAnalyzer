@@ -132,6 +132,13 @@ type PlayKey = (AccKey, usize);
 /// Points of every symbol of a channel, keyed by (channel generation, bin, Equalised): the
 /// absolute box's (equalised or not, O-42) and the plain values of the relative box.
 type ChanPts = ((u64, i64, bool), Arc<[Complex32]>, Arc<[Complex32]>);
+/// The scattered pilots found (O-43): spacing, shift per symbol, cycle, carriers and level;
+/// `None` without scattered pilots.
+fn scattered_text(a: &ChannelAnalysis) -> Option<String> {
+    let s = a.scattered.as_ref()?;
+    Some(format!("Scattered pilots: {}", s.describe()))
+}
+
 /// Key of the EVM read-out of the selected channel: (channel generation, bin, First, Last,
 /// Equalised).
 type EvmKey = (u64, i64, usize, usize, bool);
@@ -3094,6 +3101,9 @@ impl OfdmWin {
                 a.formation.describe()
             ));
         });
+        if let Some(text) = scattered_text(&a) {
+            ui.label(text);
+        }
         let h = ui.available_height();
         let w = ui.available_width();
         ui.horizontal_top(|ui| {
@@ -3760,7 +3770,7 @@ impl OfdmWin {
         {
             let plain: Arc<[Complex32]> = a.constellation(b, false, 1, 0, None).into();
             let abs = if eq {
-                a.equalised_constellation(b, 1, 0, None).into()
+                a.equalised_symbols(b).into()
             } else {
                 plain.clone()
             };
@@ -3784,8 +3794,12 @@ impl OfdmWin {
         };
         let each = each.max(1);
         let mut k = next_visited(from, each, sp);
+        // The Equalised box shows data only: the scattered pilots' values left out (O-43).
+        let pilot = |k: usize| eq && a.scattered.as_ref().is_some_and(|s| s.is_pilot(b, k));
         while k <= upto && k < v.len() {
-            if let Some(&p) = va.get(k) {
+            if let Some(&p) = va.get(k)
+                && !pilot(k)
+            {
                 acc.abs.push(p);
             }
             if k > 0 {
@@ -5188,6 +5202,10 @@ mod o42_tests;
 /// Tester's O-42 workflow: Auto (blind), Equalised, First / Last stepping, session.
 #[cfg(test)]
 mod o42t_tester_tests;
+/// Tester's O-43: the scattered pilots' pattern line and the Equalised box without pilot
+/// cells.
+#[cfg(test)]
+mod o43t_tester_tests;
 /// Level (Y) zoom of the Channels spectrum (O-30, U-10).
 #[cfg(test)]
 mod yzoom_tests;
