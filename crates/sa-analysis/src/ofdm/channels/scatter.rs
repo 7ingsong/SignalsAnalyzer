@@ -22,7 +22,8 @@
 //! the chance level and the mean contrast stand out by z ≥ max(5, √(2·ln(20·H))) standard
 //! errors (H lattices tried). Lattice carriers at both ends without contrast (beyond the
 //! pilots' span) are left out; a lattice carrier coherent in every phase of the cycle (each
-//! ≥ 0.7: pilot values in every symbol) is a continuous pilot, reported as a fixed pilot.
+//! ≥ 0.7: pilot values in every symbol) and from symbol to symbol (≥ 0.5) is a continuous
+//! pilot, reported as a fixed pilot.
 //!
 //! **Pilot channel estimate** ([`ChannelAnalysis::pilot_channel`]): on the pilot-tracked
 //! values (O-36: the common phase and timing drift per symbol removed), every pilot carrier's
@@ -54,6 +55,10 @@ const LATTICE_MIN_AGREE: f64 = 0.7;
 /// Coherence (lag p, in every phase of the cycle) of a lattice carrier that is a continuous
 /// pilot.
 const LATTICE_FIXED_COHERENCE: f64 = 0.7;
+/// Coherence from symbol to symbol (lag 1) of a lattice carrier that is a continuous pilot
+/// (data periodic in the cycle is coherent at lag p in every phase, not from symbol to
+/// symbol).
+const LATTICE_FIXED_LAG1: f64 = 0.5;
 
 /// The scattered pilots' lattice (O-43): in symbol k the pilot bins are
 /// `first_bin + shift·k + spacing·m` (taken modulo `spacing`, within the pilot carriers).
@@ -122,14 +127,28 @@ pub fn lattice_of(carriers: &[(i64, usize)], p: usize) -> Option<PilotLattice> {
     let p = p as i64;
     let mut c: Vec<(i64, i64)> = carriers.iter().map(|&(b, s)| (b, s as i64)).collect();
     c.sort_unstable();
-    let b_lo = c[0].0;
-    let g = c.iter().fold(0, |acc, &(b, _)| gcd(acc, b - b_lo));
-    if g == 0 {
-        return None;
-    }
+    // The carrier step: the commonest gap between neighbouring carriers (an off-grid
+    // carrier does not spoil it), the grid: the commonest residue modulo the step.
+    let gaps: Vec<i64> = c
+        .windows(2)
+        .map(|w| w[1].0 - w[0].0)
+        .filter(|&g| g > 0)
+        .collect();
+    let g = *gaps
+        .iter()
+        .max_by_key(|&&g| (gaps.iter().filter(|&&x| x == g).count(), -g))?;
+    let res = (0..g)
+        .max_by_key(|&r| c.iter().filter(|x| x.0.rem_euclid(g) == r).count())
+        .unwrap_or(0);
+    let on: Vec<(i64, i64)> = c
+        .iter()
+        .copied()
+        .filter(|x| x.0.rem_euclid(g) == res)
+        .collect();
+    let b_lo = on.first()?.0;
     // The phase step σ: the commonest step between carriers one lattice step apart.
     let mut votes = vec![0usize; p as usize];
-    for w in c.windows(2) {
+    for w in on.windows(2) {
         if w[1].0 - w[0].0 == g {
             votes[(w[1].1 - w[0].1).rem_euclid(p) as usize] += 1;
         }
@@ -140,7 +159,7 @@ pub fn lattice_of(carriers: &[(i64, usize)], p: usize) -> Option<PilotLattice> {
     // The phase of the lowest carrier that most carriers agree with.
     let (s_lo, fit) = (0..p)
         .map(|s0| {
-            let n = c
+            let n = on
                 .iter()
                 .filter(|&&(b, s)| (s0 + sigma * ((b - b_lo) / g)).rem_euclid(p) == s)
                 .count();
@@ -351,7 +370,7 @@ impl ChannelAnalysis {
             for (j, &(i, s)) in all.iter().enumerate() {
                 let (b, w) = &cand[i];
                 let (c1, w1) = lag_coherence(w, 1);
-                if cs[i].iter().all(|&c| c >= LATTICE_FIXED_COHERENCE) {
+                if c1 >= LATTICE_FIXED_LAG1 && cs[i].iter().all(|&c| c >= LATTICE_FIXED_COHERENCE) {
                     let phase = w
                         .iter()
                         .enumerate()
@@ -492,11 +511,16 @@ impl ChannelAnalysis {
             })
             .collect();
         // Leave-one-out choice of the averaging half width.
+        // The same pilot values for every half width: the interior ones whose window of the
+        // smallest width (±p symbols, so every wider one too) holds another pilot.
         let mut best = (f64::INFINITY, 0usize);
         for half in [0, p, 2 * p, 3 * p, 5 * p, 8 * p] {
             let (mut e, mut r) = (0.0, 0.0);
             for (c, (_, ks, ys)) in car.iter().enumerate() {
                 for j in 1..ys.len().saturating_sub(1) {
+                    if window_mean(ks, &pre[c], j, p, true).is_none() {
+                        continue;
+                    }
                     let pred = if half == 0 {
                         // Linear interpolation of the neighbours.
                         let (k0, k1, k) = (ks[j - 1] as f64, ks[j + 1] as f64, ks[j] as f64);
@@ -648,6 +672,15 @@ mod tests {
         assert_eq!(
             (l.carrier_step, l.spacing, l.shift, l.first_bin),
             (3, 12, 3, 0)
+        );
+        // One off-grid carrier (bin 40) among the odd bins: the lattice stays.
+        let mut carriers: Vec<(i64, usize)> =
+            (0..36).map(|i| (9 + 2 * i, (i as usize) % 3)).collect();
+        carriers.push((40, 0));
+        let l = lattice_of(&carriers, 3).unwrap();
+        assert_eq!(
+            (l.carrier_step, l.spacing, l.shift, l.first_bin),
+            (2, 6, 2, 9)
         );
         // All carriers in one phase: no lattice.
         let carriers: Vec<(i64, usize)> = (0..10).map(|i| (2 * i, 1)).collect();

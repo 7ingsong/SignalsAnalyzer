@@ -1,7 +1,7 @@
 //! O-43 sweep (release): the pooled lattice search over seeds — the HF-modem-like pattern
 //! found on records whose pilot carriers have partly coherent data (the per-carrier test
 //! fails), and no scattered pilots reported on the same records without them, nor on plain
-//! records without pilots at 0…30 dB.
+//! records without pilots at 0…30 dB, nor on a small layout (20 channels, 200 symbols).
 
 #[path = "m6_scattered_common/mod.rs"]
 mod common;
@@ -35,6 +35,19 @@ fn slow_pooled_lattice_sweep() {
             let mut none = hf(600, seed, 1.0);
             none.scattered.clear();
             let ch = analyse(&none, snr, seed, None);
+            if ch.scattered.is_some() {
+                false_hits.push((seed, snr, ch.scattered.clone()));
+            }
+        }
+    }
+    // A small layout: 20 channels, 200 symbols, no pilots at all.
+    for seed in 30..60u64 {
+        for &snr in &[0.0, 10.0, 30.0] {
+            let mut small = hf(200, seed, 1.0);
+            small.scattered.clear();
+            small.pilots.clear();
+            small.channels = 20;
+            let ch = analyse(&small, snr, seed, None);
             if ch.scattered.is_some() {
                 false_hits.push((seed, snr, ch.scattered.clone()));
             }

@@ -2006,7 +2006,7 @@ impl ChannelAnalysis {
     /// coherent in the same symbols) or with fewer than [`SCATTER_MIN_SYMBOLS`] pilot symbols
     /// per carrier (short selections give chance hits). O-43: the carriers found are described
     /// by their lattice ([`lattice_of`]) and the lattice's carriers between the first and the
-    /// last found are added; when no cycle passes, the pooled lattice search
+    /// last found whose most coherent phase is the lattice's are added; when no cycle passes, the pooled lattice search
     /// (`search_lattice`) runs, and lattice carriers coherent in every phase join the fixed
     /// pilots.
     fn detect_scattered(&mut self) {
@@ -2062,14 +2062,25 @@ impl ChannelAnalysis {
             let lattice = lattice_of(&carriers, p);
             if let Some(l) = lattice {
                 // O-43: the lattice's carriers between the first and the last found that
-                // missed the per-carrier test (a noisy or faded carrier) are pilots too.
+                // missed the per-carrier test (a noisy or faded carrier) are pilots too, when
+                // the lattice phase is their most coherent one.
                 let lo = carriers.iter().map(|c| c.0).min().unwrap_or(0);
                 let hi = carriers.iter().map(|c| c.0).max().unwrap_or(0);
-                for (b, _) in &cand {
+                for (b, w) in &cand {
                     if *b < lo || *b > hi || carriers.iter().any(|c| c.0 == *b) {
                         continue;
                     }
-                    if let Some(ph) = l.phase_of(*b, p) {
+                    let Some(ph) = l.phase_of(*b, p) else {
+                        continue;
+                    };
+                    // Only when the lattice phase is the carrier's most coherent one.
+                    let cs: Vec<f64> = (0..p)
+                        .map(|s| {
+                            let sub: Vec<C64> = w.iter().skip(s).step_by(p).copied().collect();
+                            lag_coherence(&sub, 1).0
+                        })
+                        .collect();
+                    if (0..p).all(|t| t == ph || cs[t] < cs[ph]) {
                         carriers.push((*b, ph));
                     }
                 }

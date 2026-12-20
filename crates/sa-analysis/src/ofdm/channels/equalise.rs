@@ -380,6 +380,22 @@ fn smaller_error(r: &EqualisedChannel, q: &EqualisedChannel) -> bool {
     r2 > 0.0 && (r1 <= 0.0 || e2 / r2 < e1 / r1)
 }
 
+/// `r` leaves a smaller decision error over its data values at even symbols than `q`.
+fn smaller_error_even(r: &EqualisedChannel, q: &EqualisedChannel) -> bool {
+    let even = |c: &EqualisedChannel| {
+        let (mut e, mut d) = (0.0, 0.0);
+        for k in (0..c.points.len()).step_by(2) {
+            if c.used[k] {
+                e += (c.points[k] - c.decided[k]).norm_sqr();
+                d += c.decided[k].norm_sqr();
+            }
+        }
+        (e, d)
+    };
+    let ((e1, r1), (e2, r2)) = (even(q), even(r));
+    r2 > 0.0 && (r1 <= 0.0 || e2 / r2 < e1 / r1)
+}
+
 /// Equalise `v` with the gains of `half` (see [`gains`]).
 fn equalise(
     bin: i64,
@@ -623,7 +639,9 @@ impl ChannelAnalysis {
         {
             // O-43: also the tracked values equalised by the scattered pilots' channel
             // estimate (divided by it, its magnitude floored, or only its phase removed),
-            // then the same running gain: the one leaving the smallest decision error.
+            // then the same running gain: the one leaving the smallest decision error over
+            // the even symbols (the choice is not made on all the values the EVM reports;
+            // each gain leaves its own symbol out).
             let h: Vec<C64> = (0..self.nsym)
                 .map(|k| pc.at(k, b).unwrap_or_default())
                 .collect();
@@ -633,7 +651,7 @@ impl ChannelAnalysis {
             for zf in [true, false] {
                 let w = super::scatter::pilot_equalise(&raw, &h, zf);
                 let r = equalise(b, &w, used.clone(), reference, half);
-                if smaller_error(&r, &q) {
+                if smaller_error_even(&r, &q) {
                     q = r;
                 }
             }
@@ -698,6 +716,15 @@ impl ChannelAnalysis {
                 break;
             }
         }
+    }
+
+    /// Bin `b` equalised with (`pilot_channel`) or without the scattered pilots' channel
+    /// estimate among the inputs (O-43; for comparisons, not kept).
+    #[doc(hidden)]
+    pub fn equalised_channel_with(&self, b: i64, pilot_channel: bool) -> Option<EqualisedChannel> {
+        self.value(0, b)?;
+        let r = self.eq_reference(b)?;
+        Some(self.equalised_with(b, r, Some(EQ_HALF), None, pilot_channel))
     }
 
     /// O-42 Equalised value of every analysed symbol of bin `b`, indexed by symbol (the

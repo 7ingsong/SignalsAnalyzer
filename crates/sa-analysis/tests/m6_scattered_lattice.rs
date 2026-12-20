@@ -8,6 +8,7 @@ mod common;
 
 use common::*;
 use sa_analysis::ofdm::channels::PilotLattice;
+use sa_dsp::fir::C64;
 
 /// The pattern of the generator: odd bins, every 6 bins in a symbol, +2 bins per symbol.
 const HF_LATTICE: PilotLattice = PilotLattice {
@@ -126,14 +127,61 @@ fn pilot_channel_improves_equalised_evm_under_fading() {
     assert_eq!(a, b);
 }
 
-/// Without fading the estimate costs nothing: the equalised EVM stays within 0.5 dB.
+/// EVM (dB) of bin `b`'s equalised data values against the transmitted symbols `data`
+/// (channel `b − 9`), after one complex gain over the record.
+fn true_evm(ch: &sa_analysis::ofdm::ChannelAnalysis, data: &[Vec<C64>], b: i64, pc: bool) -> f64 {
+    let q = ch.equalised_channel_with(b, pc).unwrap();
+    let c = (b - 9) as usize;
+    let ks: Vec<usize> = (0..q.points.len().min(data.len()))
+        .filter(|&k| q.used[k])
+        .collect();
+    let num: C64 = ks.iter().map(|&k| q.points[k] * data[k][c].conj()).sum();
+    let den: f64 = ks.iter().map(|&k| data[k][c].norm_sqr()).sum();
+    let g = num / den;
+    let e: f64 = ks
+        .iter()
+        .map(|&k| (q.points[k] - g * data[k][c]).norm_sqr())
+        .sum();
+    10.0 * (e / (g.norm_sqr() * den)).log10()
+}
+
+/// Without fading the estimate costs nothing: the equalised EVM against the transmitted
+/// symbols stays within 0.5 dB of the one without it (pooled over the data channels).
 #[test]
 fn pilot_channel_neutral_without_fading() {
-    let ch = analyse(&hf(400, 6, 1.0), 20.0, 6, None);
-    let with = ch.evm_report_with(None, true).unwrap();
-    let without = ch.evm_report_with(None, false).unwrap();
-    assert!(
-        with.equalised_db <= without.equalised_db + 0.5,
-        "with {with:?} without {without:?}"
-    );
+    let p = hf(400, 6, 1.0);
+    let ch = analyse(&p, 20.0, 6, None);
+    let data = sa_gen::ofdm_data(&p);
+    let bins: Vec<i64> = (9..81).collect();
+    let mean = |pc: bool| {
+        let v: f64 = bins
+            .iter()
+            .map(|&b| 10f64.powf(true_evm(&ch, &data, b, pc) / 10.0))
+            .sum();
+        10.0 * (v / bins.len() as f64).log10()
+    };
+    let (with, without) = (mean(true), mean(false));
+    eprintln!("true EVM with {with:.2} without {without:.2} dB");
+    assert!(with <= without + 0.5, "with {with:.2} without {without:.2}");
+    // Under fading the improvement holds against the transmitted symbols too.
+    let fading = Fading {
+        echo: 0.65,
+        delay_s: 2.0e-3,
+        doppler_hz: 0.6,
+    };
+    let p = hf(600, 5, 1.0);
+    let ch = analyse(&p, 25.0, 5, Some(fading));
+    let data = sa_gen::ofdm_data(&p);
+    let w: f64 = bins
+        .iter()
+        .map(|&b| true_evm(&ch, &data, b, true))
+        .sum::<f64>()
+        / 72.0;
+    let wo: f64 = bins
+        .iter()
+        .map(|&b| true_evm(&ch, &data, b, false))
+        .sum::<f64>()
+        / 72.0;
+    eprintln!("fading: true EVM with {w:.2} without {wo:.2} dB");
+    assert!(w <= wo - 6.0, "with {w:.2} without {wo:.2}");
 }

@@ -1866,7 +1866,7 @@ tabs:
     the pilot values of every pilot carrier, averaged over a few symbols (the averaging chosen
     by how well each pilot value is predicted from its neighbours), are interpolated over the
     symbols and over the bins, and the data values divided by the estimate before the running
-    gain; whichever input leaves the smaller decision error is kept. This follows fading that
+    gain; whichever input leaves the smaller decision error on the even symbols is kept. This follows fading that
     is faster than the ±10-symbol gain (a synthetic two-path channel with a 0.6 Hz differential
     Doppler: equalised EVM −12.4 dB without the estimate, −20.7 dB with it). The scattered
     pilots' values are left out of the Equalised box and of the EVM (they are not data; show
@@ -1908,13 +1908,14 @@ cycle 3 symbols (pilot carriers every 2 bins; symbol 0 from bin 9), 36 carriers 
 pilots +0.0 dB re. the data` (JSON `scattered.lattice` {`carrier_step`, `spacing`, `shift`,
 `first_bin`}, `scattered.boost_db`; the Channels tab shows the same line under its header).
 Carriers of the pattern between the first and the last found that missed the test on their
-own (a faded or noisy carrier) are added. When no carrier passes on its own — a noisy record,
+own (a faded or noisy carrier) are added when the pattern's phase is their most coherent one. When no carrier passes on its own — a noisy record,
 or pilot carriers whose data symbols are partly coherent, as on the HF modem record of
 GitHub #34 — a **pooled search** tries every lattice (cycle 2…8, pilot carriers every 1…16
 bins, every phase step and start) and scores the coherence of its pilot symbols against its
 other symbols over all its carriers at once; the best lattice is taken only when it stands out
 far beyond chance (`found by the pooled lattice search`). A carrier of that lattice that is
-coherent in every symbol (the top tone of that modem) is a fixed pilot. With pilots, the phase of every symbol is tracked
+coherent in every phase of the cycle and from symbol to symbol (the top tone of that modem) is
+a fixed pilot. With pilots, the phase of every symbol is tracked
 from them (common phase, a phase slope over the bins for a timing drift, and with dense pilots
 the phase of each carrier from its neighbouring pilot carriers), and the modulation is judged
 on the tracked values as well: when most channels of the dominant class were judged on the
