@@ -3371,6 +3371,8 @@ mod ht_tester_tests;
 #[cfg(test)]
 mod isd_e_tests;
 #[cfg(test)]
+mod p11x_tester_tests;
+#[cfg(test)]
 mod p12t_pll_tests;
 #[cfg(test)]
 mod p49t_tester_tests;
