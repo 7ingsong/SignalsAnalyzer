@@ -634,8 +634,11 @@ pub fn nav_range(
         (lo, hi) = clamp_range((lo, hi), full, min_span);
     }
     // A pan of the full view does nothing (shifting it and clamping back could round its
-    // ends off 0 / 1 by an ulp).
-    if w.pan != 0.0 && hi - lo < (full.1 - full.0).abs() {
+    // ends off the full range's by an ulp): the view covers the full range, or its span is
+    // the full span to rounding.
+    let (fa, fb) = (full.0.min(full.1), full.0.max(full.1));
+    let full_view = (lo <= fa && hi >= fb) || (hi - lo) >= (fb - fa) * (1.0 - 1e-12);
+    if w.pan != 0.0 && !full_view {
         let d = -f64::from(w.pan) / f64::from(width.max(1.0)) * (hi - lo);
         (lo, hi) = clamp_range((lo + d, hi + d), full, min_span);
     }

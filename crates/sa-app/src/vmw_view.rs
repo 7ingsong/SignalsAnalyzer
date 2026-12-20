@@ -409,11 +409,12 @@ pub struct VmwPanel {
     /// raster's spread leaves [`DISPLAY_BAND`] display units.
     disp: Option<(f32, f64)>,
     strip: ColorStrip,
-    /// Width of the strip (points): at least [`color_strip::values_reserve`] (room for the
-    /// usual labels before the first raster: one raster pass when VMW opens), it only grows
-    /// to the labels' need, and goes back to the reserve when the source or the display unit
-    /// changes — a width that followed every frame's labels would resize the raster, start a
-    /// new raster job, change the labels again …
+    /// Width of the strip (points): each frame takes the max of this,
+    /// [`color_strip::values_reserve`] (room for the usual labels before the first raster: one
+    /// raster pass when VMW opens) and the labels' need, so it only grows. 0 when the panel
+    /// opens and when the source or the display unit changes: the next frame starts again
+    /// from the reserve — a width that followed every frame's labels would resize the
+    /// raster, start a new raster job, change the labels again …
     strip_w: f32,
     /// The raster whose histogram the strip shows (its key), `None` after `disp` changed.
     strip_key: Option<RasterView>,
@@ -696,7 +697,7 @@ impl VmwPanel {
             auto_levels: true,
             disp: None,
             strip,
-            strip_w: color_strip::STRIP_W,
+            strip_w: 0.0,
             strip_key: None,
             job: None,
             #[cfg(test)]
@@ -853,7 +854,7 @@ impl VmwPanel {
         self.raster = None;
         self.tex_key = None;
         self.disp = None;
-        self.strip_w = color_strip::STRIP_W;
+        self.strip_w = 0.0;
         self.strip_key = None;
         self.strip.axis = None;
         match &signal.samples {
@@ -1240,7 +1241,7 @@ impl VmwPanel {
         }
         let k = display_unit(ext);
         if self.disp.is_some_and(|(k0, _)| k0 != k) {
-            self.strip_w = color_strip::STRIP_W;
+            self.strip_w = 0.0;
         }
         self.disp = Some((k, f64::from(median)));
         self.strip.axis = None;

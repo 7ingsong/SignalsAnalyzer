@@ -646,6 +646,8 @@ pub mod harness {
         time: f64,
         /// Mouse cursor requested by the last frame.
         pub cursor: egui::CursorIcon,
+        /// Screen size (points); 1600 × 1000 by default.
+        pub size: egui::Vec2,
     }
 
     impl Harness {
@@ -654,6 +656,7 @@ pub mod harness {
                 ctx: egui::Context::default(),
                 time: 0.0,
                 cursor: egui::CursorIcon::Default,
+                size: vec2(1600.0, 1000.0),
             }
         }
 
@@ -661,7 +664,7 @@ pub mod harness {
         pub fn frame(&mut self, events: Vec<Event>, f: &mut dyn FnMut(&mut egui::Ui)) {
             self.time += 0.05;
             let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 time: Some(self.time),
                 events,
                 ..Default::default()

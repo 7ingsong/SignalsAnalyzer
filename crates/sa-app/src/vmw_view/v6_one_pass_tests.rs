@@ -12,10 +12,11 @@ const SR: f64 = 8000.0;
 /// Open VMW on `s` and draw frames until the raster is settled and shown with its strip
 /// for several frames in a row (a strip that widens after the first raster starts another
 /// job); returns the panel.
-fn open_and_settle(name: &str, s: &Signal, comp: usize, hz: bool) -> VmwPanel {
+fn open_and_settle(name: &str, s: &Signal, comp: usize, hz: bool, size: egui::Vec2) -> VmwPanel {
     let mut p = VmwPanel::new(1, s, comp, Some(0.02), 0.0);
     p.set_hz_units(hz);
     let mut h = Harness::new();
+    h.size = size;
     let marks = VmwMarkers::default();
     let t0 = Instant::now();
     let mut calm = 0;
@@ -39,8 +40,12 @@ fn open_and_settle(name: &str, s: &Signal, comp: usize, hz: bool) -> VmwPanel {
 }
 
 fn assert_one_pass(s: &Signal, comp: usize, hz: bool) {
-    let name = s.info.source.to_string();
-    let p = open_and_settle(&name, s, comp, hz);
+    assert_one_pass_at(s, comp, hz, egui::vec2(1600.0, 1000.0));
+}
+
+fn assert_one_pass_at(s: &Signal, comp: usize, hz: bool, size: egui::Vec2) {
+    let name = format!("{} at {size:?}", s.info.source);
+    let p = open_and_settle(&name, s, comp, hz, size);
     assert_eq!(
         p.raster_jobs, 1,
         "{name}: raster jobs from opening until settled"
@@ -104,4 +109,22 @@ fn v6_one_raster_pass_on_a_real_source() {
         .map(|k| (20_000.0 * (k as f32 * 0.05).sin()).round())
         .collect();
     assert_one_pass(&Signal::new(pcm.into(), SR, "pcm16"), 0, false);
+}
+
+/// A tall panel (finer ticks: one more decimal on the labels) and a short one: the reserve
+/// still fits the labels, one raster pass.
+#[test]
+fn v6_one_raster_pass_on_a_tall_and_a_short_panel() {
+    let flat: Vec<f32> = (0..40_000)
+        .map(|k| 1500.0 + if k % 7 == 0 { 1.5e-4 } else { 0.0 })
+        .collect();
+    let s = Signal::new(flat.into(), SR, "carrier_hz");
+    let quiet: Vec<f32> = (0..40_000)
+        .map(|k| 3e-4 + 1e-4 * (k as f32 * 0.37).sin())
+        .collect();
+    let q = Signal::new(quiet.into(), SR, "quiet");
+    for size in [egui::vec2(1600.0, 2400.0), egui::vec2(1600.0, 420.0)] {
+        assert_one_pass_at(&s, 0, true, size);
+        assert_one_pass_at(&q, 0, false, size);
+    }
 }
