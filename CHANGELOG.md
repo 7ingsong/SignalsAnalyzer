@@ -4,6 +4,8 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-20
+
 ### Added
 - **Busy indicator** (U-38, GitHub issue #38; not in SA). A long operation was shown only by a small progress bar at the right of the status bar, hard to see from another desk. Two new options, both **off by default** and remembered in settings.json (`busy`): **Options ▸ Busy indicator** gives an operation running longer than a second a floating panel (normal font size) at the top of the main window: its name, a wide progress bar with the percentage, elapsed time, a smoothed **ETA** (`—` until it is reliable: 3 s and 2 % of progress) and a **Stop** button; several operations are listed (three, then "and N more"). The panel is non-modal, can be dragged and collapsed to one line (remembered), and takes no clicks while a dialog is open. An operation that ran 10 s or more writes `Done: … in 1 m 23 s` (or Failed, or Cancelled when the user stopped it) on the status bar, and with the indicator on keeps it as a notice in the panel until clicked. **Options ▸ Sound when a long job finishes** plays a short chime for such an operation that finished or failed (one per moment) and asks the OS for attention when the window is not active (taskbar flash / Dock bounce); jobs that finish while the window is minimized are noticed at once. Screenshot mode `--show busy` shows the panel with sample jobs.
 - **Open file: Drives ▾ menu and a This PC level** (U-37, GitHub issue #41). A `Drives ▾` menu next to ⬅ ⬆ lists the drives and volumes of the computer (Windows: the drive letters; macOS: `/` and `/Volumes/…`; Linux: `/`, `/media/$USER/…`, `/run/media/$USER/…`, `/mnt/…`) and the home folder; ⬆ at the root of a drive goes to `This PC`, which lists the same volumes (double-click or Enter opens one). Handy for external SSDs and pen drives. Volumes are read in the background, so an ejected drive or a dead network share never freezes the window.
@@ -370,6 +372,7 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 See the [GitHub releases](https://github.com/7ingsong/SignalsAnalyzer/releases).
 
+[0.14.0]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.11.0...v0.12.0
