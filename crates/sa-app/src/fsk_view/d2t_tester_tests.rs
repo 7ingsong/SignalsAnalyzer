@@ -3,7 +3,7 @@
 //! * stepping the Br toward the truth with the phase only raises the eye contrast and clears
 //!   the "Eye nearly closed … check Br" line of the text panel;
 //! * a session with manual colour levels survives a JSON round trip; one saved with the
-//!   short-lived `Track` on (and one saved before it) opens with the automatic phase at its Br;
+//!   `Track` on (development builds) (and one saved before it) opens with the automatic phase at its Br;
 //! * the colour strip: a double-click goes back to Auto; it is drawn only in the Levels
 //!   display;
 //! * rapid real Br changes (no fake job): never more than one job running plus one draining,
@@ -120,8 +120,8 @@ fn stepping_the_br_toward_the_truth_opens_the_eye() {
 }
 
 /// E-5 with D-2 / #43: manual colour levels and a palette survive a JSON round trip of the
-/// session; the window has no Br tracking, so a session saved with `track` on (0.13.x builds
-/// with the Track check box) and one saved before it (no `track` field) both open with the
+/// session; the window has no Br tracking, so a session saved with `track` on (development
+/// builds with the Track check box) and one saved before it (no `track` field) both open with the
 /// automatic phase at the session's Br.
 #[test]
 fn session_round_trip_with_colour_levels_and_old_track() {

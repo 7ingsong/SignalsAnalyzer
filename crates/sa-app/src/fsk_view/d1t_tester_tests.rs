@@ -286,7 +286,9 @@ fn rrc_filter_near_the_limit_in_the_window() {
 /// The forum record (READ-ONLY, path in `SA_TEST_HFT_OQPSK`, `--ignored`) on the I/Q path at
 /// 48 kHz (Copy, Filter, Phase detector as `hft_oqpsk_record_at_48k_two_samples_per_symbol`),
 /// entered Br off by ±0.5 % and ±1 % (inside the ±2 % coarse search): tracked 24 000.256,
-/// locked; and the decisions of a Br entered 10 Bd off equal those of the exact Br.
+/// locked; and the decisions of a Br entered 10 Bd off equal those of the exact Br. This
+/// covers the library's Br tracking (`FskDemodParams::track`, `sa demod --track`), not the
+/// window, which has none (as SA).
 #[test]
 #[ignore = "needs the HF OQPSK record: SA_TEST_HFT_OQPSK=<path>"]
 fn hft_record_at_48k_br_off_by_one_percent() {
@@ -325,7 +327,8 @@ fn hft_record_at_48k_br_off_by_one_percent() {
     let sr = s.info.sample_rate;
     let sel = Selection::default().with_time((0.58 * sr) as usize, (14.387 * sr) as usize);
     let dem = |br: f64| {
-        let dp = FskDemodParams::new(br, 2, -4000.0, 4800.0);
+        let mut dp = FskDemodParams::new(br, 2, -4000.0, 4800.0);
+        dp.track = true;
         fsk::demodulate(&s, &sel, &dp, &sa_dsp::no_progress).unwrap()
     };
     let exact = dem(24_000.256);

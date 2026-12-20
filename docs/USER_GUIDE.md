@@ -1419,8 +1419,7 @@ earlier versions, where the phase detector opened a WaveForm directly, restore a
   (I/Q → Real) if the record allows it. Br tracking (the clock line of the transitions with a
   Br search ±2 %, bursts timed segment by segment, the upsampled path below 4 samples per
   symbol with its check of the mirror rate Fd − Br) is available only in the CLI:
-  `sa demod fsk2|mfsk --track` (see below). Sessions saved by 0.13.x builds with the
-  short-lived `Track` check box on open with the auto phase at their Br.
+  `sa demod fsk2|mfsk --track` (see below).
 * Or a coarse phase slider, plus a fine phase. Unticking the check box keeps
   the phase the automatic synchronization found (as `A`); then a Br change (▲▼ per digit or
   the field) keeps the symbol grid at the left edge of the level display, so a Br error shows as

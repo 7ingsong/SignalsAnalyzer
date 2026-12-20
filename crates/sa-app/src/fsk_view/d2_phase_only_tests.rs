@@ -1,6 +1,6 @@
 //! D-2 / D-3 / GitHub #43 in the FSK dem window, driven through `FskWin::ui`: the automatic
 //! phase is SA's (phase only at the Br in the box, no Br estimation) and the window has no Br
-//! tracking (no `Track`, no tracked Br, no `Use`; a session saved with the short-lived `Track`
+//! tracking (no `Track`, no tracked Br, no `Use`; a session saved by development builds with `Track`
 //! on opens without it); the level display's colour control is the sonogram's colour strip
 //! (Auto, a drag makes the levels manual, sessions keep them); rapid Br changes never start a
 //! job while a cancelled one is still running.
@@ -89,7 +89,7 @@ fn result(w: &FskWin) -> &FskDemodResult {
 
 /// The automatic phase is SA's `A`: phase only at the Br in the box (a wrong Br stays, no
 /// tracked Br anywhere); the window has no `Track` / `Use` controls; `A` adopts the phase at
-/// the entered Br. A session saved with the short-lived `Track` on opens with the automatic
+/// the entered Br. A session saved by development builds with `Track` on opens with the automatic
 /// phase at its Br (phase only).
 #[test]
 fn auto_phase_is_phase_only_and_there_is_no_track() {
@@ -120,7 +120,7 @@ fn auto_phase_is_phase_only_and_there_is_no_track() {
     settle(&mut h, &mut w);
     assert_eq!(result(&w).params.timing_mode(), demod::TimingMode::Manual);
     assert_eq!(result(&w).params.br, wrong);
-    // A session with `track` on (saved by 0.13.x builds with the Track check box).
+    // A session with `track` on (saved by development builds with the Track check box).
     let mut st = w.session_state();
     st.params.auto_phase = true;
     st.params.track = true;

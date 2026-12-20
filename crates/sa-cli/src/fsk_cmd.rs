@@ -975,8 +975,8 @@ pub struct FskDemodOpts {
     /// FSK/MFSK: auto phase sync off (use --clock-phase / --fine).
     #[arg(long)]
     pub manual_phase: bool,
-    /// FSK/MFSK: track the symbol rate (the window's `Track`: clock line, Br search ±2 %,
-    /// bursts timed one by one). Default: SA's auto phase — only the best sampling instant at
+    /// FSK/MFSK: track the symbol rate — Br tracking, CLI only (the FSK dem window has none,
+    /// as in SA): clock line, Br search ±2 %, bursts timed one by one. Default: SA's auto phase — only the best sampling instant at
     /// the given Br, which is taken as correct.
     #[arg(long, conflicts_with_all = ["manual_phase", "no_clock"])]
     pub track: bool,

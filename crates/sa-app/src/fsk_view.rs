@@ -789,8 +789,8 @@ impl FskWin {
     pub fn restore_session(&mut self, st: &FskState) {
         self.sel = st.sel;
         self.params = st.params.clone();
-        // The window has no Br tracking (as SA, D-2): a session saved with the short-lived
-        // `Track` check box on opens with the automatic phase at the entered Br.
+        // The window has no Br tracking (as SA, D-2): a session saved by development builds
+        // with the `Track` check box on opens with the automatic phase at the entered Br.
         self.params.track = false;
         self.preset = st.preset;
         self.map_text = st.map_text.clone();
