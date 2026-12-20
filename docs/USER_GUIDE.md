@@ -35,7 +35,9 @@ Shortcuts are written for macOS. On Linux and Windows, ⌘ is Ctrl and ⌥ is Al
   "after" side by side. **Tools ▸ History** shows the document graph; click a node to focus
   its window.
 * **Long operations run in the background.** The status bar shows progress and a **Stop**
-  button; the interface stays responsive.
+  button (with **Options ▸ Busy indicator** on, an operation that runs longer than a
+  second also gets a large [busy indicator](#busy-indicator)); the interface stays
+  responsive.
 * **Markers are the input.** The V markers (time) and H markers (frequency) of the active
   window are the input of every function. Buttons that need markers are disabled until you
   set them, and their tooltip says what is missing.
@@ -561,6 +563,43 @@ WF, Spectrum, Harmonics, PhasePlane, AOF, FSK dem, bit viewers, OFDM) are drawn 
 History panel shows it next to each entry. A file keeps its colour while the session lasts
 (also through Undo and Save / Open Session); a new file gets the colour used least by the
 other open files. **Options ▸ Colour windows by file** turns the colours off.
+
+### Busy indicator
+
+**Options ▸ Busy indicator** and **Options ▸ Sound when a long job finishes** (both off by
+default, remembered between runs) make long operations easy to follow from another desk.
+
+With **Busy indicator** on, an operation that runs in the background for more than a second
+(I/Q → Real, Resample, a phase detector, ISD corrector, opening a large file…) gets a large
+panel floating over the windows, centred at the top of the main window and readable from
+across the room: the operation's name, a wide progress bar with the percentage, the
+**Elapsed** time, the **ETA** and a large **Stop** button. The ETA is the remaining time at
+the average speed so far, smoothed so it does not jump; it shows `—` during the first 3
+seconds and while the operation has not yet made 2 % of progress. Several operations at once
+are listed under the main one (up to three, then "and N more"), each with its own Stop. The
+status bar keeps its small progress bars as before.
+
+The panel does not block anything: the windows under it work as usual, it can be dragged
+anywhere in the main window, and **▴** collapses it to one line (percentage, ETA, name,
+Stop; **▾** expands it again). The collapsed state is remembered between runs. In a narrow
+main window the panel gets narrower. While a dialog is open the panel is still shown but
+takes no clicks.
+
+When an operation that ran **10 seconds or more** finishes, its result is written on the
+status bar: `Done: I/Q → Real (starlink.wav) in 1 m 23 s`, `Failed: … after …: <error>`, or
+`Cancelled: … after …` when you stopped it (Stop on the panel or the status bar, or the lower
+toolbar's stop). Operations the program cancels itself (a request replaced by a newer one, a
+window closed) end without a message. With **Busy indicator** on, the same text also stays
+in the panel as a notice (✔ / ⚠) until you click its text or its **×**, so it is still there
+when you come back from another computer; up to five are kept; hovering it shows the whole
+text when it is cut.
+
+With **Sound when a long job finishes** on, an operation of 10 seconds or more that finished
+or failed also plays a short chime and, if the program is not the active window, asks the
+operating system for attention (the taskbar button flashes on Windows, the Dock icon bounces
+on macOS) until you switch to it. Several operations ending at the same moment give one
+chime. A stopped operation never chimes. The chime is played on the default audio output
+device; without one there is no sound. This option works also with Busy indicator off.
 
 ## Signal preparation
 
@@ -2138,7 +2177,7 @@ signals-analyzer --screenshot out.png --size 1400x900 [options] files...
 | `--open WINDOW` | spectrum, wf, acf, ccf, phaseplane, harmonics, wfhist, aof, fsk2, mfsk, vmw, bits, ofdm, multitone (alias mt) |
 | `--measure freq\|adp` | Run a measurement |
 | `--demod KEY=VALUE` | Settings of the opened window, e.g. `fc=1800`, `br=1200`, `n=4`, `display=eye`, `relative=1`, `isd=am`; OFDM `tab=findct\|adp\|calck\|channels`, `auto=findct\|adp\|channels` (see `signals-analyzer --help`) |
-| `--show WHAT` | Also show `popup`, `presets`, `open` (the explorer), `generator`, `history`, `info` (Signal info), `metadata` (Signal info with Metadata expanded), `info-overlay` (Options ▸ Info by default On for this run: the Info overlay in every window), `shortcuts`, `help` (the User Guide) or a menu (`menu-file`, `menu-tools`, `menu-help-tours`..., `menu-options-palette`: Options ▸ Default palette) |
+| `--show WHAT` | Also show `popup`, `presets`, `open` (the explorer), `generator`, `history`, `busy` (the busy indicator with two sample operations and a finish notice), `info` (Signal info), `metadata` (Signal info with Metadata expanded), `info-overlay` (Options ▸ Info by default On for this run: the Info overlay in every window), `shortcuts`, `help` (the User Guide) or a menu (`menu-file`, `menu-tools`, `menu-help-tours`..., `menu-options-palette`: Options ▸ Default palette) |
 | `--help-section SLUG` | The section of `--show help`: its anchor, e.g. `phaseplane` or `ofdm-analysis` |
 | `--tour NAME --tour-step N` | Start a tour (`first-steps`, `psk`, `fsk`, `ofdm`) and show step N; the steps before it are done with "Do it for me" |
 | `--generate "SA GEN ARGS"` | Open a generated signal, e.g. `--generate "psk --order 4 --baud 1200 --freq 1800"` |

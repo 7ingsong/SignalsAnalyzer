@@ -2,7 +2,7 @@
 //! windows open and whether windows are coloured by source file (G-10), the theme and the
 //! bright toolbar icons (U-12), markers that stay on screen when scrolling (U-13), Info by
 //! default, Show scales (U-21), Cursor marks (U-34), Default palette (U-35),
-//! Help ▸ Show tooltips (U-36), the last used filter rows of the WF window
+//! Help ▸ Show tooltips (U-36), the busy indicator and its sound (U-38), the last used filter rows of the WF window
 //! and of the FSK dem (U-32), the Open Recent list (U-31). Unknown or missing fields take their defaults, so
 //! older and newer files both load.
 
@@ -83,6 +83,11 @@ pub struct Settings {
     /// also for a file written before this option or with a value that is not a boolean.
     #[serde(deserialize_with = "lenient")]
     pub show_tooltips: bool,
+    /// Options ▸ Busy indicator / Sound when a long job finishes and the panel's collapsed
+    /// state (U-38, GitHub #38). Indicator and sound off by default; each broken field takes
+    /// its default.
+    #[serde(deserialize_with = "lenient")]
+    pub busy: crate::busy::BusyOptions,
     /// The last used filter row of the WF window (U-32: LPF / RRC, values, α, cycles); `None`
     /// until one is used (new windows copy Br). A broken value is dropped (not the file).
     #[serde(deserialize_with = "lenient")]
@@ -120,6 +125,7 @@ impl Default for Settings {
             sonogram_palette: sa_render::Palette::Sa,
             vmw_palette: None,
             show_tooltips: false,
+            busy: crate::busy::BusyOptions::default(),
             wf_filter: None,
             fsk_filter: None,
             recent: crate::recent::RecentFiles::default(),
@@ -255,6 +261,11 @@ mod tests {
             sonogram_palette: sa_render::Palette::Bipolar,
             vmw_palette: Some(sa_render::Palette::Viridis),
             show_tooltips: true,
+            busy: crate::busy::BusyOptions {
+                indicator: false,
+                sound: false,
+                collapsed: true,
+            },
             wf_filter: Some(crate::wave_view::WfFilterMemory {
                 filter: crate::wave_view::WfFilter::Rrc,
                 lpf_fc: 300.0,
@@ -504,6 +515,46 @@ mod tests {
         std::fs::write(&f, r#"{"show_scales": false, "show_tooltips": "yes"}"#).unwrap();
         let bad = Settings::load_from(&f);
         assert!(!bad.show_tooltips && !bad.show_scales);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// U-38 (GitHub #38): the busy options round-trip; off / off / expanded for a fresh
+    /// install or a file written before them; a broken field takes its default (off) and keeps
+    /// the others.
+    #[test]
+    fn busy_options_round_trip_and_defaults() {
+        let dir = std::env::temp_dir().join(format!("sa-settings-u38-{}", std::process::id()));
+        let f = dir.join("settings.json");
+        let d = Settings::default().busy;
+        assert!(!d.indicator && !d.sound && !d.collapsed);
+        for (indicator, sound, collapsed) in [(true, true, false), (true, false, true)] {
+            let s = Settings {
+                busy: crate::busy::BusyOptions {
+                    indicator,
+                    sound,
+                    collapsed,
+                },
+                ..Settings::default()
+            };
+            s.save_to(&f).unwrap();
+            assert_eq!(Settings::load_from(&f), s);
+        }
+        std::fs::write(&f, r#"{"show_scales": false}"#).unwrap();
+        let old = Settings::load_from(&f);
+        assert_eq!(old.busy, d);
+        assert!(!old.show_scales);
+        std::fs::write(
+            &f,
+            r#"{"show_scales": false, "busy": {"indicator": 1, "sound": true}}"#,
+        )
+        .unwrap();
+        let bad = Settings::load_from(&f);
+        assert!(!bad.busy.indicator && bad.busy.sound && !bad.busy.collapsed);
+        assert!(!bad.show_scales);
+        std::fs::write(&f, r#"{"show_scales": false, "busy": "yes"}"#).unwrap();
+        let bad = Settings::load_from(&f);
+        assert_eq!(bad.busy, d);
+        assert!(!bad.show_scales);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

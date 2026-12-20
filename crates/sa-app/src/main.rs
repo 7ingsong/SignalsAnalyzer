@@ -9,6 +9,7 @@ mod aof_view;
 mod app;
 mod audio;
 mod bits_view;
+mod busy;
 mod color_strip;
 mod commands;
 mod explorer;
@@ -193,6 +194,7 @@ struct Args {
     /// `open` (the Open file explorer with the first file selected and previewed; RAW options
     /// such as --raw / --sr / --data-start switch its Use options on) or
     /// `generator` (the File › Generate signal… dialog), `history` (the History panel),
+    /// `busy` (the busy indicator with sample jobs and a finish notice, U-38),
     /// `info` (the Signal info window), `metadata` (Signal info with its Metadata section
     /// expanded), `info-overlay` (Options › Info by default on for this run: the Info overlay
     /// of the sonogram, Harmonics and WF windows),
@@ -377,6 +379,7 @@ fn main() -> eframe::Result {
         (false, false, false, false);
     let (mut show_shortcuts, mut show_menu) = (false, None);
     let mut show_history = false;
+    let mut show_busy = false;
     let mut show_info = false;
     let mut show_metadata = false;
     let mut info_overlay = false;
@@ -404,6 +407,7 @@ fn main() -> eframe::Result {
             "open" | "explorer" => show_open = true,
             "generator" | "gen" => show_generator = true,
             "history" => show_history = true,
+            "busy" => show_busy = true,
             "info" => show_info = true,
             "metadata" => show_metadata = true,
             "info-overlay" | "overlay" => info_overlay = true,
@@ -415,7 +419,7 @@ fn main() -> eframe::Result {
             _ if menu.is_some() => show_menu = menu,
             _ => {
                 eprintln!(
-                    "unknown --show '{s}' (popup, presets, open, generator, history, info, metadata, \
+                    "unknown --show '{s}' (popup, presets, open, generator, history, busy, info, metadata, \
                      info-overlay, shortcuts, \
                      help, menu-file, menu-windows, menu-tools, menu-tools-sonogram, \
                      menu-tools-toolbar, menu-help, menu-help-tours, menu-options-palette)"
@@ -553,6 +557,7 @@ fn main() -> eframe::Result {
         prescale: args.prescale.filter(|v| v.is_finite() && *v > 0.0),
         show_generator,
         show_history,
+        show_busy,
         show_info,
         show_metadata,
         info_overlay,

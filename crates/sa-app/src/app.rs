@@ -142,6 +142,10 @@ mod u35_tests;
 mod u35t_tester_tests;
 #[cfg(test)]
 mod u36_tests;
+#[cfg(test)]
+mod u38_tests;
+#[cfg(test)]
+mod u38t_tester_tests;
 #[cfg(all(test, unix))]
 mod u7_tests;
 #[cfg(test)]
@@ -266,6 +270,9 @@ pub struct StartupOptions {
     pub session: Option<PathBuf>,
     /// Show the History panel (`--show history`).
     pub show_history: bool,
+    /// Screenshot mode: show the busy indicator (U-38) with sample jobs and a finish notice
+    /// on a fixed clock (`--show busy`).
+    pub show_busy: bool,
     /// Show the Signal info window (`--show info`); with `--show metadata` also its
     /// Metadata section expanded.
     pub show_info: bool,
@@ -559,6 +566,18 @@ pub struct SaApp {
     tint_sig: Option<u64>,
     /// Options are remembered between runs (not in screenshot mode and tests).
     persist_settings: bool,
+    /// Busy indicator (U-38): the followed jobs and the finish notices.
+    busy: crate::busy::BusyTracker,
+    /// Clock of the busy indicator (fixed in tests and `--show busy`).
+    busy_clock: crate::busy::Clock,
+    /// Finish alerts raised (chime + attention request, at most one per frame; with Options
+    /// ▸ Sound when a long job finishes on) — counted also where nothing is played (tests,
+    /// screenshot mode).
+    busy_alerts: u32,
+    /// Jobs stopped by the user (the panel's or the status bar's Stop, the lower toolbar's
+    /// stop): only these leave a "Cancelled" notice (U-38); jobs the program cancels itself
+    /// (superseded requests, closed windows) end silently.
+    busy_user_stops: std::collections::HashSet<u64>,
     /// The remembered options as last loaded / chosen in the Options menu (command-line
     /// overrides such as `--new-windows` are not written back).
     settings: crate::settings::Settings,
@@ -756,6 +775,10 @@ impl SaApp {
             file_colors_on: true,
             tint_sig: None,
             persist_settings: false,
+            busy: Default::default(),
+            busy_clock: crate::busy::Clock::Real(std::time::Instant::now()),
+            busy_alerts: 0,
+            busy_user_stops: Default::default(),
             settings: Default::default(),
             startup_layout: opts.layout,
             layout_wait: 0,
@@ -802,6 +825,12 @@ impl SaApp {
             if let Some(tour) = &mut app.tour {
                 tour.run_to = (step > 0).then_some(step);
             }
+        }
+        // Screenshot of the busy indicator (U-38): sample jobs on a fixed clock.
+        if opts.show_busy {
+            app.busy_clock = crate::busy::Clock::Fixed(100.0);
+            app.busy.demo(100.0);
+            app.settings.busy.indicator = true;
         }
         // ⌘+ / ⌘- / ⌘0 are the sonogram zoom commands (SA functions 1–3), not egui's UI zoom.
         app.ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -1269,6 +1298,106 @@ impl SaApp {
         }
     }
 
+    /// Busy indicator (U-38): job `id` ended. A job that ran ≥ `busy::NOTIFY_AFTER` seconds
+    /// writes its notice text on the status bar and, with Options ▸ Busy indicator on, keeps
+    /// the notice in the panel. Returns whether it asks for the alert (a done or failed job,
+    /// with Options ▸ Sound when a long job finishes on).
+    fn busy_finish(&mut self, id: u64, fin: crate::busy::Finish) -> bool {
+        let now = self.busy_clock.now();
+        let Some(n) = self.busy.finish(id, fin, now) else {
+            return false;
+        };
+        let (nid, alerts) = (n.id, n.finish.alerts());
+        self.status_msg = Some(n.text());
+        if !self.settings.busy.indicator {
+            self.busy.dismiss(nid);
+        }
+        alerts && self.settings.busy.sound
+    }
+
+    /// Busy indicator (U-38): the finish alert — the chime, and the OS attention request when
+    /// the window is not focused (taskbar flash / Dock bounce until the window is
+    /// activated). Both follow Options ▸ Sound when a long job finishes; never in tests or
+    /// screenshot mode.
+    fn busy_alert(&mut self) {
+        self.busy_alerts += 1;
+        if self.screenshot.is_some() || cfg!(test) {
+            return;
+        }
+        crate::audio::play_chime();
+        if self.ctx.input(|i| i.viewport().focused) == Some(false) {
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Critical,
+                ));
+        }
+    }
+
+    /// Busy indicator (U-38): follow this frame's jobs and show the panel (Options ▸ Busy
+    /// indicator); apply Stop / Dismiss / collapse.
+    fn busy_frame(&mut self, ctx: &egui::Context) {
+        let now = self.busy_clock.now();
+        self.busy.update(
+            now,
+            self.jobs
+                .iter()
+                .filter(|j| !j.audio)
+                .map(|j| (j.handle.id(), j.label.as_str(), j.handle.progress())),
+        );
+        if !self.settings.busy.indicator {
+            return;
+        }
+        // Above an open modal dialog the panel takes no clicks (both are foreground layers).
+        let blocked = ctx.memory(|m| m.top_modal_layer()).is_some();
+        let actions = crate::busy::overlay(
+            ctx,
+            self.doc_area,
+            &self.busy,
+            now,
+            self.settings.busy.collapsed,
+            !blocked,
+        );
+        for a in actions {
+            match a {
+                crate::busy::BusyAction::Stop(id) => {
+                    if let Some(j) = self.jobs.iter().find(|j| j.handle.id() == id) {
+                        j.handle.cancel();
+                        self.busy_user_stops.insert(id);
+                    }
+                }
+                crate::busy::BusyAction::Dismiss(id) => self.busy.dismiss(id),
+                crate::busy::BusyAction::Collapse(c) => {
+                    self.settings.busy.collapsed = c;
+                    if self.persist_settings {
+                        self.settings.save();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Options ▸ Busy indicator / Sound when a long job finishes (U-38).
+    fn busy_options(&mut self, ui: &mut egui::Ui) {
+        let mut b = self.settings.busy;
+        ui.checkbox(&mut b.indicator, "Busy indicator")
+            .on_hover_text(
+                "A large floating panel while a long operation runs (progress, elapsed time, ETA, \
+             Stop) and a notice when one that took 10 s or more finishes (remembered)",
+            );
+        ui.checkbox(&mut b.sound, "Sound when a long job finishes")
+            .on_hover_text(
+                "A short chime when an operation that took 10 s or more finishes or fails, and \
+                 a taskbar flash / Dock bounce when the program is not the active window \
+                 (remembered)",
+            );
+        if b != self.settings.busy {
+            self.settings.busy = b;
+            if self.persist_settings {
+                self.settings.save();
+            }
+        }
+    }
+
     fn win_id(&mut self) -> u64 {
         self.next_win += 1;
         self.next_win
@@ -1682,6 +1811,7 @@ impl SaApp {
             ViewAction::StopJobs => {
                 for j in self.jobs.iter().filter(|j| !j.audio) {
                     j.handle.cancel();
+                    self.busy_user_stops.insert(j.handle.id());
                 }
             }
         }
@@ -1864,6 +1994,15 @@ impl SaApp {
     }
 
     fn poll_jobs(&mut self) {
+        let mut busy_alert = false;
+        self.poll_jobs_inner(&mut busy_alert);
+        // One chime / attention request even if several long jobs ended together.
+        if busy_alert {
+            self.busy_alert();
+        }
+    }
+
+    fn poll_jobs_inner(&mut self, busy_alert: &mut bool) {
         let mut finished = Vec::new();
         self.jobs.retain_mut(|j| {
             // Keep the job until its result has actually been taken: `is_finished` may become
@@ -1871,6 +2010,7 @@ impl SaApp {
             if let Some(outcome) = j.handle.take_result() {
                 let cancelled = j.handle.is_cancel_requested();
                 finished.push((
+                    j.handle.id(),
                     j.label.clone(),
                     j.spectrum,
                     j.win,
@@ -1883,7 +2023,24 @@ impl SaApp {
                 true
             }
         });
-        for (label, spectrum, win, follow, outcome, cancelled) in finished {
+        for (job_id, label, spectrum, win, follow, outcome, cancelled) in finished {
+            // Busy indicator (U-38): a long job leaves a notice (and the chime).
+            let user_stop = self.busy_user_stops.remove(&job_id);
+            let fin = match &outcome {
+                JobOutcome::Cancelled if user_stop => Some(crate::busy::Finish::Cancelled),
+                _ if cancelled && user_stop => Some(crate::busy::Finish::Cancelled),
+                // Cancelled by the program itself (superseded, window closed): no notice.
+                JobOutcome::Cancelled => None,
+                _ if cancelled => None,
+                JobOutcome::Done(Ok(_)) => Some(crate::busy::Finish::Done),
+                JobOutcome::Done(Err(m)) => Some(crate::busy::Finish::Failed(m.clone())),
+                JobOutcome::Panicked(m) => {
+                    Some(crate::busy::Finish::Failed(format!("internal error: {m}")))
+                }
+            };
+            if let Some(fin) = fin {
+                *busy_alert |= self.busy_finish(job_id, fin);
+            }
             // The FSK dem's phase detector ended without a document: its button is free again.
             if let Some(Follow::Fsk { replace, .. }) = &follow
                 && !matches!(outcome, JobOutcome::Done(Ok(JobResult::Loaded(_))))
@@ -3795,6 +3952,9 @@ impl SaApp {
                         }
                     }
                 });
+                ui.separator();
+                self.busy_options(ui);
+                ui.separator();
                 ui.menu_button("Size of start SA", |ui| {
                     for (w, h) in [
                         (800.0, 600.0),
@@ -4539,6 +4699,7 @@ impl SaApp {
         for j in &self.jobs {
             if ui.small_button("Stop").clicked() {
                 j.handle.cancel();
+                self.busy_user_stops.insert(j.handle.id());
             }
             ui.add(
                 egui::ProgressBar::new(j.handle.progress())
@@ -6172,6 +6333,17 @@ impl eframe::App for SaApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint();
         }
+        // Busy indicator (U-38): while the window is minimized or covered eframe skips `ui`,
+        // where jobs are polled. Keep checking here, and when a job has finished run one
+        // full frame so that its result is taken and a long job's chime / attention request
+        // is not delayed until the window is shown again.
+        if !self.jobs.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+            if self.jobs.iter().any(|j| j.handle.is_finished()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+                ctx.request_repaint();
+            }
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -6331,6 +6503,8 @@ impl eframe::App for SaApp {
                 Err(e) => self.errors.push(format!("Export image: {e}")),
             }
         }
+        // The busy indicator over the windows (U-38).
+        self.busy_frame(&ctx);
         // Help ▸ Tours: the callout over everything, on this frame's windows (X-1).
         self.tour_frame(&ctx);
 
