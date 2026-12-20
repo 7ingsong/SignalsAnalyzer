@@ -496,6 +496,15 @@ fn psk8_lines_above_half_height_at_the_default_gain() {
         // The first line is the view's maximum.
         let pk = max_frac(&w.preview.as_ref().unwrap().spec.db, w.sp_scale);
         assert!((scale.frac(live_db_near(&w, lines[0].1, 2.0 * df)) - pk).abs() < 1e-3);
+        // Absolute bounds (#44 stage 2): AM Br at 10 dB in 0.5…0.7, X^8 at 20 dB in 0.6…0.85.
+        let (lo, hi) = if am { (0.5, 0.7) } else { (0.6, 0.85) };
+        for (name, f) in &lines {
+            let fr = scale.frac(live_db_near(&w, *f, 2.0 * df));
+            assert!(
+                (lo..=hi + 1e-4).contains(&fr),
+                "am {am}: {name} at {fr:.3}, want {lo}…{hi}"
+            );
+        }
         if am {
             // Above 3.3 kHz: noise only, on the floor.
             let out = live_median(&w, 1650.0, 1650.0, false);
@@ -651,9 +660,8 @@ fn scale_recomputed_after_a_frequency_zoom() {
 }
 
 /// The corrector's X^N spectrum after Auto uses the same scale: the drawn peak at 85 % (a
-/// strong line) at
-/// the default gain, every drawn point on `GraphScale` of the visible corrector bins, and
-/// the gain bar clips it at the top.
+/// strong line) at the default gain, every drawn point on `GraphScale` of the visible
+/// corrector bins, and the gain bar clips it at the top.
 #[test]
 fn corrector_spectrum_after_auto_uses_the_scale() {
     let s = bpsk(96_000);
@@ -805,4 +813,60 @@ fn click_to_snap_still_sets_br_and_carrier() {
             v.spec.freq(k) + off
         );
     }
+}
+
+/// "Spectrum of the signal" (Upper::Signal) keeps the 10th-percentile floor: on the 8-PSK
+/// record (1800 Hz, 2400 Bd RRC 0.35, 8 kHz, Es/N0 10 dB) the hump's top (1300…2300 Hz)
+/// is drawn above half height (the drawn, max-pooled trace; its bins' median above 0.4)
+/// and the noise outside the RRC band 1800 ± 1620 Hz (under 150 Hz, above 3450 Hz) low.
+/// With the median floor the hump, which fills ≈ 80 % of 0…4 kHz, would sit on the floor.
+#[test]
+fn signal_spectrum_hump_above_half_height() {
+    let s = psk8(40_000, 10.0, 19);
+    let mut w = win(1800.0, 2400.0, 8);
+    w.mode = PpMode::Spectrum;
+    let p = sa_dsp::spectrum::WelchParams {
+        fft_size: s.info.len.next_power_of_two().clamp(1024, 1 << 16),
+        zero_pad: 2,
+        ..Default::default()
+    };
+    let spec = sa_analysis::measure::spectrum(&s, &w.sel, &p, &sa_dsp::no_progress).unwrap();
+    w.spectrum = Some(Arc::new(spec));
+    w.sp_dirty = false;
+    let mut d = Drv::new();
+    let sh = d.settle(&mut w, &s);
+    assert_eq!(w.upper(), Upper::Signal);
+    let r = w.graph_rect;
+    let t = trace(&sh, r);
+    assert!(t.len() > 100, "signal trace of {} points", t.len());
+    let sp = w.spectrum.clone().unwrap();
+    let scale = GraphScale::with_floor(&sp.db, w.sp_scale, GraphScale::FLOOR_Q_SIGNAL);
+    let band = |a: f64, b: f64| {
+        median(
+            (0..sp.db.len())
+                .filter(|&k| (a..b).contains(&sp.freq(k)))
+                .map(|k| sp.db[k])
+                .filter(|v| v.is_finite())
+                .collect(),
+        )
+    };
+    let hump = scale.frac(band(1300.0, 2300.0));
+    let out = scale
+        .frac(band(0.0, 400.0))
+        .max(scale.frac(band(3400.0, 4000.0)));
+    // The drawn trace agrees (x of 1800 Hz on the trace).
+    let x = r.left() + ((1800.0 - sp.f0) / (sp.df * sp.db.len() as f64)) as f32 * r.width();
+    let drawn = t
+        .iter()
+        .min_by(|a, b| (a.x - x).abs().total_cmp(&(b.x - x).abs()))
+        .map(|q| yfrac(r, q.y))
+        .unwrap();
+    eprintln!(
+        "signal: floor {:.1} dB span {:.1} dB; hump median {hump:.3}, out of band {out:.3}, \
+         drawn hump median {drawn:.3}",
+        scale.floor, scale.span
+    );
+    assert!(hump > 0.4, "hump bins at {hump:.3}");
+    assert!(drawn > 0.5, "drawn hump at {drawn:.3}");
+    assert!(out < 0.2, "out-of-band noise at {out:.3}");
 }

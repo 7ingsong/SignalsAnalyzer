@@ -1669,7 +1669,12 @@ impl PhasePlaneWin {
         // scroll bar is the vertical gain that stretches the trace upwards.
         let k0 = (((fa - s0) / s.df).floor().max(0.0) as usize).min(n.saturating_sub(1));
         let k1 = (((fb - s0) / s.df).ceil().max(0.0) as usize).clamp(k0 + 1, n.max(k0 + 1));
-        let scale = GraphScale::new(&s.db[k0..k1.min(n)], self.sp_scale);
+        let q = if upper == Upper::Signal {
+            GraphScale::FLOOR_Q_SIGNAL
+        } else {
+            GraphScale::FLOOR_Q
+        };
+        let scale = GraphScale::with_floor(&s.db[k0..k1.min(n)], self.sp_scale, q);
         let y_of = |db: f32| scale.y(db, rect.top(), rect.bottom());
         let w = rect.width() as usize;
         let pts = crate::plot_util::max_pool(&s.db, s0, s.df, (fa, fb), w.max(16), &|v| v);
@@ -3370,6 +3375,8 @@ const SP_SCALE_MAX: f64 = 0.9;
 /// * Floor: the median of the finite dB values of the view (robust: a deep null or `-inf`
 ///   bin does not pull it down, the lines do not lift it). The noise (or the AM envelope's
 ///   continuum) sits at the bottom; the half of it under the median clamps to the baseline.
+///   "Spectrum of the signal" uses the 10th percentile ([`Self::FLOOR_Q_SIGNAL`]): the
+///   signal's hump fills most of its band, so the median would lie on the hump's top.
 /// * Height: at gain 1 (the default position) the full height is
 ///   `max(max − floor, MIN_SPAN_DB) / TOP_FRAC` dB: a line more than [`Self::MIN_SPAN_DB`]
 ///   above the floor reaches [`Self::TOP_FRAC`] of the height, a weaker line (or plain
@@ -3399,8 +3406,20 @@ impl GraphScale {
     const BOTTOM_PX: f32 = 3.0;
     const TOP_PX: f32 = 2.0;
 
-    /// The scale of the visible dB values `db` at the gain bar position `pos`.
+    /// Floor quantile of the AM / X^N / corrector spectra (the median).
+    const FLOOR_Q: f64 = 0.5;
+    /// Floor quantile of "Spectrum of the signal" (the 10th percentile).
+    const FLOOR_Q_SIGNAL: f64 = 0.1;
+
+    /// The scale of the visible dB values `db` at the gain bar position `pos`, floor at the
+    /// median ([`Self::FLOOR_Q`]). The window passes the quantile per source.
+    #[cfg(test)]
     fn new(db: &[f32], pos: f64) -> Self {
+        Self::with_floor(db, pos, Self::FLOOR_Q)
+    }
+
+    /// As [`Self::new`] with the floor at quantile `q` (0…1) of the finite values.
+    fn with_floor(db: &[f32], pos: f64, q: f64) -> Self {
         let mut v: Vec<f32> = db.iter().copied().filter(|x| x.is_finite()).collect();
         if v.is_empty() {
             return Self {
@@ -3409,7 +3428,7 @@ impl GraphScale {
             };
         }
         let max = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let k = v.len() / 2;
+        let k = ((v.len() as f64 * q.clamp(0.0, 1.0)) as usize).min(v.len() - 1);
         let (_, floor, _) = v.select_nth_unstable_by(k, f32::total_cmp);
         let floor = *floor;
         let pos = if pos.is_finite() {
