@@ -264,10 +264,18 @@ pub const CW_KC_MAX: f64 = 1.12;
 /// K-4: AOF's frequency track repeating with an image line's period
 /// ([`super::AofSummary::track_period`]) at this autocorrelation or more, two or more AOF tones
 /// (good blocks ≥ 50 %), no ADP clock (< 0.5) and no X^N line: an analog FM (facsimile /
-/// SSTV) reading. An FM facsimile off-air (120 lines per minute) reads 0.86, a synthetic one
-/// 0.8–0.9; random FSK / MFSK data has a keying clock anyway (an ITA-2 with its repeated idle
-/// characters 0.40).
+/// SSTV) reading, when that period is the track's fundamental (at least the shortest image
+/// line of [`super::TRACK_PERIOD_S`]) and a real peak ([`FM_PEAK_MARGIN`]). An FM facsimile
+/// off-air (120 lines per minute) reads 0.86, a synthetic one 0.8–0.9. An ITA-2 idling on a
+/// repeated character repeats too, but every character (0.15 s at 50 Bd, 1.5 stop bits):
+/// its multiples inside the image range are no fundamental.
 pub const FM_TRACK_MIN: f64 = 0.5;
+/// K-4: the analog FM reading needs the fundamental period of the track
+/// ([`super::track_period`]) to stand this much above the autocorrelation at half of it (a
+/// real peak, not the slope of a shorter repetition).
+pub const FM_PEAK_MARGIN: f64 = 0.15;
+/// The label of the analog FM reading.
+pub const FM_LABEL: &str = "Analog FM (fax-like)";
 /// K-4: the analog FM reading is confirmed from this autocorrelation of the frequency track.
 pub const FM_TRACK_CONFIRM: f64 = 0.7;
 /// K-4: FSK-2 / MFSK readings of a frequency track that repeats with an image line's period
@@ -1484,9 +1492,10 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             ));
         }
         // K-4: the line of a periodic part of the symbols (a sync / probes) does not give the
-        // data's n-Ary.
-        let periodic = periodic_symbols(f, x, t);
+        // data's n-Ary: the order measured on the equalized symbols does.
+        let periodic = periodic_reading(f, x, t);
         let mut periodic_note: Option<String> = None;
+        let mut periodic_ok = false;
         if let Some(p) = periodic {
             unsettled.retain(|e| !e.starts_with("ADP: the clock is a weak envelope line"));
             let br_note = if p.br_from_pair {
@@ -1497,7 +1506,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             let mut note = format!(
                 "X^{n}: the line holds {:.1} % of z^{n}'s power and is flanked by a frame comb \
                  {:.3} Hz apart (within {:.1} dB of it; {br_note}: {:.1} symbols per frame): \
-                 periodic symbols (a sync / probes) between data of a higher order, n-Ary ≥ {}",
+                 periodic symbols (a sync / probes) between data of a higher order, n-Ary >= {}",
                 100.0 * x.line_share.unwrap_or(0.0),
                 p.frame_hz,
                 x.side_pair.map_or(0.0, |s| s.below_line_db()),
@@ -1505,18 +1514,39 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 2 * p.n,
                 n = p.n
             );
-            if p.s4285 {
-                note.push_str(
-                    "; 256-symbol frames at 2400 Bd: STANAG 4285 framing (80-symbol BPSK sync, \
-                     data and probes scrambled onto 8-PSK)",
-                );
+            if let Some(so) = &t.symbols {
+                let rd = &so.reading;
+                note.push_str(&format!(
+                    "; equalized symbols (blind CMA → LMS at {:.3} Bd, {:.1} Hz; {} data symbols, \
+                     {} periodic frame positions dropped): |E[s^M]|/E[|s|^M] = {:.2} / {:.2} / \
+                     {:.2} for M = 2 / 4 / 8 — {}",
+                    so.br,
+                    so.carrier,
+                    rd.symbols,
+                    rd.periodic_positions,
+                    rd.r(2),
+                    rd.r(4),
+                    rd.r(8),
+                    match measured_order(t) {
+                        Some(m) => format!("the data are {}", psk_label(m)),
+                        None => "no clear order: the n-Ary is open".into(),
+                    }
+                ));
+                if so.s4285 {
+                    note.push_str(&format!(
+                        "; the STANAG 4285 probe found on {} of {} frames",
+                        so.s4285_hits.0, so.s4285_hits.1
+                    ));
+                }
             }
-            // The Br is settled when ADP's clock agrees with the one the comb was measured
-            // against; the order only by STANAG 4285's framing.
-            let periodic_ok = p.s4285
-                && adp_conf >= 0.5
+            // Settled by a clear order on the symbols (which a wrong Br or carrier would not
+            // give), unless ADP's clock disagrees with the Br — a line of the frame comb (a
+            // multiple of the frame rate) is no disagreement.
+            let adp_disagrees = adp_conf >= 0.5
                 && !weak_envelope_clock(t)
-                && adp_br.is_some_and(|b| rel_err(b, p.br) <= 0.01);
+                && adp_br
+                    .is_some_and(|b| rel_err(b, p.br) > 0.01 && !frame_multiple(b, p.frame_hz));
+            periodic_ok = measured_order(t).is_some() && !adp_disagrees;
             if periodic_ok {
                 periodic_note = Some(note);
             } else {
@@ -1536,7 +1566,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             if pi4_linear {
                 base = base.max(0.65);
             }
-            // STANAG 4285 framing names the order as a medium line would.
+            // The order measured on the symbols names it as a medium line would.
             if periodic.is_some() {
                 base = base.min(0.65);
             }
@@ -1584,7 +1614,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             c.push(Cand {
                 class: SignalClass::Psk,
                 label: if let Some(p) = periodic {
-                    p.label()
+                    p.label(t)
                 } else if pi4_linear {
                     "π/4-DQPSK".into()
                 } else {
@@ -1594,7 +1624,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 evidence: ev,
                 // An FM comb's tooth off the centre is no PSK carrier; the π/4 line pair
                 // without the hump's carrier leaves the carrier (and so the class) open.
-                confirmed: br_confirmed
+                confirmed: (br_confirmed || periodic_ok)
                     && !fsk_grid_on_carrier
                     && !fsk_pair_on_carrier
                     && !off_centre
@@ -2046,7 +2076,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
         }
         c.push(Cand {
             class: SignalClass::Analog,
-            label: "Analog FM (fax-like)".into(),
+            label: FM_LABEL.into(),
             support: 0.6 * clamp01((corr - 0.3) / 0.4),
             evidence: ev,
             confirmed: corr >= FM_TRACK_CONFIRM,
@@ -2154,7 +2184,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
         r.confidence = (r.confidence * 1000.0).round() / 1000.0;
         r.support = (r.support * 1000.0).round() / 1000.0;
     }
-    let params = parameters(ranked[0].class, f, t);
+    let params = parameters(ranked[0].class, &ranked[0].label, f, t);
     (ranked, params)
 }
 
@@ -2307,26 +2337,39 @@ fn unsettled_line(
 /// K-4: the symmetric pair around X^N's line of [`periodic_symbols`] lies at most this far
 /// (× Br) from it: a frame comb, not the clock sidelines (±Br).
 pub const FRAME_COMB_MAX_BR: f64 = 0.05;
-/// K-4: both lines of the frame comb's pair within this (dB) of X^N's line (STANAG 4285, 80 of
-/// its 256 symbols a BPSK sync: 2.4–4.2 dB off-air, 4.4–5.8 dB synthetic through multipath);
-/// a frame comb of the cross terms of periodic BPSK data through an echo stays ≥ 12 dB under
-/// the line.
+/// K-4: the stronger line of the frame comb's pair within this (dB) of X^N's line (STANAG
+/// 4285, 80 of its 256 symbols a BPSK sync: 2.4–4.2 dB off-air, 4.4–5.8 dB synthetic through
+/// multipath); a frame comb of the cross terms of periodic BPSK data through an echo stays
+/// ≥ 12 dB under the line. Not both: at 10 dB X^N can take a tooth next to the line for it
+/// (a QPSK under a BPSK sync: the carrier one tooth / 2 off, the line on one side, the next
+/// tooth 11 dB under it on the other).
 pub const FRAME_COMB_DB: f64 = 8.0;
 /// K-4: the frame comb's lines stand at least this far (dB) out of the local floor.
 const FRAME_COMB_MIN_DB: f64 = 10.0;
-/// K-4: [`periodic_symbols`] needs X^N's line to hold less than this share of `z^N`'s power,
-/// times the envelope's duty (the noise of the off time holds the rest): a modulation whose
-/// every symbol has the order's symmetry puts most of it into the line (BPSK 0.82–0.92 at
-/// 20 dB, RRC and rect; QPSK's X⁴ 0.31; gated, the duty times that), a periodic part alone
-/// does not (STANAG 4285's X²: 0.025–0.034 off-air at duty 0.54–1, 0.05–0.11 synthetic).
-pub const FRAME_LINE_SHARE_MAX: f64 = 0.25;
+/// K-4: [`periodic_symbols`] needs X^N's line to hold less than this share of what a line of
+/// every symbol would hold at the in-band SNR ([`FULL_LINE_SHARE`]), times the envelope's duty
+/// (the noise of the off time holds the rest): a modulation whose every symbol has the order's
+/// symmetry puts most of `z^N`'s power into the line (BPSK 0.82–0.92 at 20 dB, RRC and rect;
+/// QPSK's X⁴ 0.31; gated, the duty times that), a periodic part alone does not (STANAG 4285's
+/// X²: 0.025–0.034 off-air at duty 0.54–1, 0.05–0.11 synthetic). 0.3 of the full share is
+/// 0.25 at 20 dB, as the fixed bound it replaces.
+pub const FRAME_LINE_SHARE_MAX: f64 = 0.3;
 /// K-4: [`periodic_symbols`] needs the envelope on for at least this share of the time (short
 /// bursts modulate `z^N` at their own rate).
 const FRAME_MIN_DUTY: f64 = 0.35;
-/// STANAG 4285: 256 symbols per frame (80 sync, 3 × 16 probes, 4 × 32 data).
-pub const S4285_FRAME_SYMBOLS: f64 = 256.0;
-/// STANAG 4285: the symbol rate, Bd.
-pub const S4285_BR: f64 = 2400.0;
+/// K-4: [`periodic_symbols`] needs X^N's line to hold less than [`FRAME_LINE_SHARE_MAX`]
+/// of the share a line of every symbol would hold at the measured in-band SNR: the noiseless
+/// share of the order ([`FULL_LINE_SHARE`]) times `(S/(S+N))^N` (the noise's power in
+/// `z^N`), times the duty.
+const FULL_LINE_SHARE: [(u32, f64); 2] = [(2, 0.85), (4, 0.31)];
+/// K-4: with a clear order measured on the symbols, the demodulator's carrier replaces X^N's
+/// when they differ by more than this share of a frame-comb tooth (`frame rate / N` in Hz of
+/// the carrier): X^N took a tooth next to the line.
+const CARRIER_TOOTH_SHARE: f64 = 0.5;
+/// K-4: [`periodic_symbols`] is no PSK reading of two or more AOF tones each dwelling at
+/// least this many of the line's symbols (the 90th percentile of its runs): a PSK's
+/// frequency does not dwell (an FSK whose idle characters make a frame comb of X²).
+const FSK_DWELL_SYMBOLS: f64 = 8.0;
 
 /// X^N's chosen line comes from periodic symbols only ([`periodic_symbols`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2342,25 +2385,56 @@ pub(super) struct PeriodicSymbols {
     pub br_from_pair: bool,
     /// Br / frame rate, the symbols per frame.
     pub frame_symbols: f64,
-    /// STANAG 4285 framing: 256-symbol frames at 2400 Bd (within 0.5 % and 1 %).
-    pub s4285: bool,
 }
 
 impl PeriodicSymbols {
-    /// The label: STANAG 4285 framing is a scrambled 8-PSK; otherwise only the order's lower
-    /// bound is known.
-    pub fn label(&self) -> String {
-        if self.s4285 {
-            "PSK-8".into()
-        } else {
-            format!("PSK (n-Ary ≥ {})", 2 * self.n)
+    /// The label: the order measured on the symbols ([`measured_order`]); without a clear one
+    /// only its lower bound.
+    pub fn label(&self, t: &Tools) -> String {
+        match measured_order(t) {
+            Some(m) => psk_label(m),
+            None => format!("PSK (n-Ary >= {})", 2 * self.n),
         }
     }
 
-    /// The n-Ary of the report: 8 with STANAG 4285 framing, else open.
-    pub fn n_ary(&self) -> Option<u32> {
-        self.s4285.then_some(8)
+    /// The n-Ary of the report: the order measured on the symbols, else open.
+    pub fn n_ary(&self, t: &Tools) -> Option<u32> {
+        measured_order(t)
     }
+}
+
+/// The clear order of the data measured on the equalized symbols
+/// ([`super::symbol_order`]), when higher than 2.
+fn measured_order(t: &Tools) -> Option<u32> {
+    t.symbols
+        .as_ref()
+        .and_then(|s| s.reading.clear_order())
+        .filter(|&m| m > 2)
+}
+
+/// `b` is a multiple of the frame rate `frame_hz` (within a tenth of the frame rate, at most
+/// 0.2 % of `b`): a line of the frame comb.
+fn frame_multiple(b: f64, frame_hz: f64) -> bool {
+    frame_hz > 0.0 && {
+        let k = (b / frame_hz).round();
+        k >= 1.0 && (b - k * frame_hz).abs() <= (0.1 * frame_hz).min(0.002 * b)
+    }
+}
+
+/// [`periodic_symbols`] unless the symbols measured the line's own order or lower (the data
+/// have the line's symmetry: no periodic part needed).
+pub(super) fn periodic_reading(
+    f: &Features,
+    x: &super::XnSummary,
+    t: &Tools,
+) -> Option<PeriodicSymbols> {
+    let p = periodic_symbols(f, x, t)?;
+    let low = t
+        .symbols
+        .as_ref()
+        .and_then(|s| s.reading.clear_order())
+        .is_some_and(|m| m <= p.n);
+    (!low).then_some(p)
 }
 
 /// K-4: X^N's chosen line of order N = 2 or 4 is the line of a periodic part of the symbols
@@ -2371,11 +2445,11 @@ impl PeriodicSymbols {
 /// leaves the cross terms without a line next to the carrier). When only some symbols have
 /// the symmetry (STANAG 4285: an 80-symbol BPSK sync in each 256-symbol frame of scrambled
 /// 8-PSK), `z^N` is switched at the frame rate: its line holds a small share
-/// ([`FRAME_LINE_SHARE_MAX`]) and is flanked by a frame comb as strong as itself
-/// ([`FRAME_COMB_DB`]) at a spacing far below Br ([`FRAME_COMB_MAX_BR`]), on a signal that is
-/// mostly on ([`FRAME_MIN_DUTY`]). The rest of the symbols then have a higher order: the n-Ary
-/// is at least 2·N (no line of a higher order survives an HF channel to settle it), and with
-/// STANAG 4285 framing it is 8.
+/// ([`FRAME_LINE_SHARE_MAX`] of a full line's at the SNR, [`FULL_LINE_SHARE`]) and is flanked
+/// by a frame comb as strong as itself ([`FRAME_COMB_DB`]) at a spacing far below Br
+/// ([`FRAME_COMB_MAX_BR`]), on a signal that is mostly on ([`FRAME_MIN_DUTY`]) and is no FSK
+/// ([`FSK_DWELL_SYMBOLS`]). The rest of the symbols then have a higher order, at least 2·N;
+/// which one is measured on the equalized symbols ([`super::symbol_order`]).
 pub(super) fn periodic_symbols(
     f: &Features,
     x: &super::XnSummary,
@@ -2387,33 +2461,56 @@ pub(super) fn periodic_symbols(
     if x.msk_like.is_some() || x.qam_hint || f.duty < FRAME_MIN_DUTY {
         return None;
     }
+    let snr = 10f64.powf(f.snr_db.clamp(-30.0, 60.0) / 10.0);
+    let full = FULL_LINE_SHARE
+        .iter()
+        .find(|(k, _)| *k == n)
+        .map_or(0.85, |(_, v)| *v)
+        * (snr / (1.0 + snr)).powi(n as i32);
     if x.line_share
-        .is_none_or(|s| s >= FRAME_LINE_SHARE_MAX * f.duty.min(1.0))
+        .is_none_or(|s| s >= FRAME_LINE_SHARE_MAX * full * f.duty.min(1.0))
     {
         return None;
     }
     let sp = x.side_pair?;
-    if sp.sides_db.0.min(sp.sides_db.1) < FRAME_COMB_MIN_DB || sp.below_line_db() > FRAME_COMB_DB {
+    if sp.weaker_db() < FRAME_COMB_MIN_DB
+        || sp.line_db - sp.lower_db.max(sp.upper_db) > FRAME_COMB_DB
+    {
         return None;
     }
-    let (br, br_from_pair) = match x.clock_pair {
-        Some(c) => (c.spacing, true),
-        None => (x.br.or(t.adp.as_ref().and_then(|a| a.br))?, false),
+    // X^N's own clock sidelines, unless a strong ADP clock is within 1 % of them (the
+    // sidelines are flanked by the frame comb too, and its tooth can win: 2388 for 2400 Bd
+    // with 12 Hz frames).
+    let adp_strong = t
+        .adp
+        .as_ref()
+        .filter(|a| a.confidence >= 0.5 && !weak_envelope_clock(t))
+        .and_then(|a| a.br);
+    let (br, br_from_pair) = match (x.clock_pair, adp_strong) {
+        (Some(c), Some(b)) if rel_err(b, c.spacing) <= 0.01 => (b, false),
+        (Some(c), _) => (c.spacing, true),
+        (None, _) => (x.br.or(t.adp.as_ref().and_then(|a| a.br))?, false),
     };
     if !(br.is_finite() && br > 0.0 && sp.spacing > 0.0 && sp.spacing <= FRAME_COMB_MAX_BR * br) {
         return None;
     }
-    let frame_symbols = br / sp.spacing;
-    let s4285 = n == 2
-        && rel_err(frame_symbols, S4285_FRAME_SYMBOLS) <= 0.005
-        && rel_err(br, S4285_BR) <= 0.01;
+    // Two AOF tones dwelling for many symbols: an FSK, whose idle characters repeat.
+    let dwelling = t.aof.as_ref().map_or(0, |a| {
+        a.tone_run_p90_s
+            .iter()
+            .flatten()
+            .filter(|&&d| d * br >= FSK_DWELL_SYMBOLS)
+            .count()
+    });
+    if dwelling >= 2 {
+        return None;
+    }
     Some(PeriodicSymbols {
         n,
         frame_hz: sp.spacing,
         br,
         br_from_pair,
-        frame_symbols,
-        s4285,
+        frame_symbols: br / sp.spacing,
     })
 }
 
@@ -2426,8 +2523,11 @@ fn fm_image(t: &Tools) -> Option<(f64, f64, f64, f64)> {
         .as_ref()
         .filter(|a| a.br.is_some())
         .map_or(0.0, |a| a.confidence);
-    let (per, corr) = a.track_period?;
+    let tp = a.track_period?;
+    let (per, corr) = (tp.period_s, tp.corr);
     (a.good_fraction >= 0.5
+        && per >= super::TRACK_PERIOD_S.0
+        && corr >= tp.half_corr + FM_PEAK_MARGIN
         && a.tones.len() >= 2
         && adp_conf < 0.5
         && t.harmonics
@@ -2656,7 +2756,7 @@ fn on_c4fm_grid(tones: &[f64], o: XnOffset) -> bool {
 }
 
 /// The parameters of the report for the top class.
-fn parameters(class: SignalClass, f: &Features, t: &Tools) -> Parameters {
+fn parameters(class: SignalClass, label: &str, f: &Features, t: &Tools) -> Parameters {
     let mut p = Parameters::default();
     if let Some(a) = t.adp.as_ref().filter(|a| a.br.is_some()) {
         p.br = a.br;
@@ -2702,11 +2802,19 @@ fn parameters(class: SignalClass, f: &Features, t: &Tools) -> Parameters {
                     p.br_confidence = None;
                     p.br_source = None;
                 }
-                // The line of periodic symbols: the n-Ary is open (8 with STANAG 4285
-                // framing), and X^N's own clock sidelines give the Br when ADP's clock does
-                // not agree with them (a frame comb's line).
-                if let Some(ps) = periodic_symbols(f, x, t) {
-                    p.n_ary = ps.n_ary();
+                // The line of periodic symbols: the n-Ary is the order measured on the
+                // symbols (else open), and X^N's own clock sidelines give the Br when ADP's
+                // clock does not agree with them (a frame comb's line).
+                if let Some(ps) = periodic_reading(f, x, t) {
+                    p.n_ary = ps.n_ary(t);
+                    // X^N's line can be a tooth of the frame comb next to the carrier; the
+                    // demodulator that measured a clear order tracked the carrier itself.
+                    if let (Some(so), Some(_), Some(fc)) = (&t.symbols, ps.n_ary(t), p.carrier)
+                        && (so.final_carrier_hz - fc).abs()
+                            > CARRIER_TOOTH_SHARE * ps.frame_hz / f64::from(ps.n)
+                    {
+                        p.carrier = Some(so.final_carrier_hz);
+                    }
                     let adp_agrees = !weak_envelope_clock(t)
                         && t.adp
                             .as_ref()
@@ -2855,8 +2963,7 @@ fn parameters(class: SignalClass, f: &Features, t: &Tools) -> Parameters {
             }
             // An analog FM (facsimile): the extreme frequencies (black / white) and their
             // centre. An AM reading (a carrier with sidebands) keeps its carrier line.
-            if f.sideband_symmetry < SIDEBAND_SYMMETRY_MIN
-                && f.am_symmetry < 0.6
+            if label == FM_LABEL
                 && let Some((_, _, lo, hi)) = fm_image(t)
             {
                 p.tones = vec![lo, hi];

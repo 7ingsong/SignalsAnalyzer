@@ -1,11 +1,14 @@
 //! K-4 fixes after 0.14.0 (GitHub #10 follow-up), on synthetic signals with known parameters:
 //!
-//! * a STANAG 4285-like serial-tone modem (an 80-symbol BPSK-like sync in each 256-symbol
-//!   frame of 8-PSK, RRC 0.35 at 2400 Bd, 8000 Hz) has an X² line from its periodic symbols
-//!   only: PSK-8 (the framing), never a confident BPSK; a BPSK whose frames repeat a BPSK
+//! * a serial-tone modem whose frames repeat a BPSK sync (an X² line from its periodic symbols
+//!   only) is read by the order measured on its equalized symbols: a STANAG 4285-like record
+//!   (80-symbol sync in each 256-symbol frame of 8-PSK, RRC 0.35 at 2400 Bd, 8000 Hz) is a
+//!   PSK-8 with the STANAG 4285 probe found, the same framing with QPSK data a QPSK (never a
+//!   PSK-8), another frame length with 8-PSK data a PSK-8; a BPSK whose frames repeat a BPSK
 //!   probe stays a BPSK;
 //! * an FM facsimile (120 lines per minute) is an analog FM, confirmed from its frequency
-//!   track repeating with the image lines; FSK data never reads so;
+//!   track repeating with the image lines; FSK data, an ITA-2 idling on a repeated character
+//!   and voice (SSB or FM) never read so;
 //! * a lightly modulated AM is no confident CW; a carrier under QSB is a confirmed CW.
 
 mod k_common;
@@ -15,6 +18,7 @@ mod p57t_common;
 use k_common::*;
 use rayon::prelude::*;
 use sa_analysis::classify::{ClassifyResult, GUESS_CAP, SignalClass};
+use sa_core::Signal;
 
 fn no_confident(r: &ClassifyResult, class: SignalClass, what: &str) {
     for x in r.ranked.iter().filter(|x| x.class == class) {
@@ -49,6 +53,148 @@ fn stanag_4285_like_frames_are_psk8() {
         assert!((fc - 1800.0).abs() <= 0.03 * 2400.0, "{what}: carrier {fc}");
         assert!(
             r.ranked.iter().all(|x| x.label != "BPSK"),
+            "{what}: {}",
+            summary(&r)
+        );
+        let ev = &r.ranked[0].evidence;
+        assert!(
+            ev.iter().any(|e| e.contains("the data are PSK-8")),
+            "{what}: {}",
+            summary(&r)
+        );
+        assert!(
+            ev.iter().any(|e| e.contains("STANAG 4285 probe found")),
+            "{what}: {}",
+            summary(&r)
+        );
+    }
+}
+
+/// The reviewer's case: QPSK data with an 80-symbol BPSK sync in each 256-symbol frame (the
+/// STANAG 4285 frame length at 2400 Bd) — the order is measured on the symbols, so it is a
+/// QPSK, never a PSK-8 (clean at 20 and 10 dB; through multipath at least no PSK-8); 8-PSK
+/// data under a 40-symbol sync in 200-symbol frames (no STANAG framing) is a PSK-8.
+#[test]
+fn the_order_under_a_periodic_sync_is_measured_on_the_symbols() {
+    use sa_gen::Constellation;
+    let cases: Vec<(&str, Constellation, usize, f64, bool)> = vec![
+        (
+            "QPSK + BPSK sync, 20 dB",
+            Constellation::Qpsk,
+            176,
+            20.0,
+            false,
+        ),
+        (
+            "QPSK + BPSK sync, 10 dB",
+            Constellation::Qpsk,
+            176,
+            10.0,
+            false,
+        ),
+        (
+            "QPSK + BPSK sync, multipath",
+            Constellation::Qpsk,
+            176,
+            20.0,
+            true,
+        ),
+        (
+            "8-PSK + BPSK sync, 200-symbol frames",
+            Constellation::Psk8,
+            160,
+            20.0,
+            false,
+        ),
+    ];
+    let rs: Vec<(&str, Constellation, bool, ClassifyResult)> = cases
+        .par_iter()
+        .map(|&(what, c, data, snr, mp)| {
+            let sync = if data == 160 { 40 } else { 80 };
+            let (pts, _) = p57t_common::framed(c, Constellation::Bpsk, data, sync, 120, 21);
+            (what, c, mp, auto(&p57t_common::record(&pts, snr, mp)))
+        })
+        .collect();
+    for (what, c, mp, r) in rs {
+        println!("{what}: {}", summary(&r));
+        if c == Constellation::Qpsk {
+            assert_ne!(r.label, "PSK-8", "{what}: {}", summary(&r));
+            assert_ne!(r.params.n_ary, Some(8), "{what}");
+            no_confident_label(&r, "PSK-8", what);
+            if !mp {
+                assert_eq!(r.label, "QPSK", "{what}: {}", summary(&r));
+                assert_eq!(r.params.n_ary, Some(4), "{what}");
+            }
+        } else {
+            assert_eq!(r.label, "PSK-8", "{what}: {}", summary(&r));
+            assert_eq!(r.params.n_ary, Some(8), "{what}");
+        }
+    }
+}
+
+fn no_confident_label(r: &ClassifyResult, label: &str, what: &str) {
+    for x in r.ranked.iter().filter(|x| x.label == label) {
+        assert!(
+            x.confidence <= GUESS_CAP + 1e-9,
+            "{what}: confident {label}: {}",
+            summary(r)
+        );
+    }
+}
+
+/// The reviewer's idle-RTTY cases: an ITA-2 at 50 Bd (1.5 stop bits) idling on a repeated
+/// character repeats its frequency track every character (0.15 s) — no image line, so no
+/// analog FM (it read a confirmed one with ×0.3 on its FSK-2), and no frame-comb PSK reading
+/// of its X² comb; voice, SSB or narrow-band FM, is no facsimile either.
+#[test]
+fn idle_rtty_and_voice_are_no_analog_fm() {
+    const ALT: [u8; 5] = [1, 0, 1, 0, 1];
+    const RY: [u8; 5] = [0, 1, 0, 1, 0];
+    const LTRS: [u8; 5] = [1; 5];
+    let mut cases: Vec<(String, Signal)> = [
+        (ALT, 170.0, 20.0),
+        (ALT, 170.0, 8.0),
+        (ALT, 450.0, 3.0),
+        (RY, 850.0, 8.0),
+        (RY, 450.0, 8.0),
+        (LTRS, 450.0, 6.0),
+        (LTRS, 450.0, 20.0),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, &(bits, shift, snr))| {
+        (
+            format!("ITA-2 idle {bits:?} shift {shift} at {snr} dB"),
+            noisy(
+                &real(ita2_idle(8000.0, 15.0, 1500.0, shift, 50.0, bits), 8000.0),
+                snr,
+                30 + i as u64,
+            ),
+        )
+    })
+    .collect();
+    cases.push((
+        "SSB voice".into(),
+        noisy(&real(voice_like(8000.0, 15.0, 7), 8000.0), 25.0, 7),
+    ));
+    for seed in [8u64, 9] {
+        cases.push((
+            format!("FM voice seed {seed}"),
+            noisy(
+                &real(fm_voice(8000.0, 15.0, 1500.0, 600.0, seed), 8000.0),
+                20.0,
+                seed,
+            ),
+        ));
+    }
+    let rs: Vec<(String, ClassifyResult)> =
+        cases.into_par_iter().map(|(w, s)| (w, auto(&s))).collect();
+    for (what, r) in rs {
+        println!("{what}: {}", summary(&r));
+        assert_ne!(r.label, "Analog FM (fax-like)", "{what}: {}", summary(&r));
+        no_confident_label(&r, "Analog FM (fax-like)", &what);
+        assert!(
+            r.ranked.iter().all(|x| !x.label.contains("n-Ary")),
             "{what}: {}",
             summary(&r)
         );

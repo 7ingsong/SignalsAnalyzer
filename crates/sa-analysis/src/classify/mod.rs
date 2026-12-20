@@ -27,6 +27,9 @@
 //!      [`XN_MAX_KURTOSIS`] or a clock found), not pulsed;
 //!    * AOF ([`crate::fsk::aof`], A-1…A-3) on [`AOF_MAX_S`] s — for a near-constant envelope
 //!      (kurtosis below [`AOF_MAX_KURTOSIS`]), or when X^N saw an FSK-like pair of tones;
+//!    * the order of the data on the equalized symbols ([`symbol_order`], PhasePlane's blind
+//!      equalizer, P-46) — only when X^N's line is that of periodic symbols
+//!      ([`rules::periodic_symbols`]: a serial-tone modem's sync and probes);
 //!    * Find CT and ADP for OFDM ([`crate::ofdm`], O-1…O-11) on [`CT_MAX_S`] s — for a wide
 //!      ([`CT_MIN_BW_HZ`]), Gaussian-like (kurtosis ≥ [`CT_MIN_KURTOSIS`]), line-less band;
 //!    * pseudo-OFDM ([`crate::ofdm::pseudo_ofdm`], O-35) — for a comb of at least 3 lines in
@@ -51,6 +54,7 @@ pub mod hump;
 mod report;
 pub mod rules;
 pub mod select;
+pub mod symbol_order;
 
 use std::time::Instant;
 
@@ -284,9 +288,10 @@ pub struct XnSummary {
     pub order_lines: Vec<XnLine>,
     /// Share of the power of `z^N` in the chosen line (0…1).
     pub line_share: Option<f64>,
-    /// The strongest symmetric pair of lines around the chosen line, whatever its spacing
-    /// (the X^N tool's measured sidelines): with periodic data a frame comb at a spacing far
-    /// below Br ([`rules::periodic_symbols`]).
+    /// The X^N tool's measured sidelines around the chosen line, or, when they are its clock's
+    /// (spaced more than [`FRAME_PAIR_MAX_BW`] × the active band), the strongest symmetric
+    /// pair of peaks closer than that: with periodic data a frame comb at a spacing far below
+    /// Br ([`rules::periodic_symbols`]).
     pub side_pair: Option<SidePair>,
     /// The strongest symmetric pair of lines `N·Fc ± Δ` around the chosen line with Δ a
     /// plausible Br for the active band (0.4…1.1 × its width): the clock sidelines of X^N's
@@ -304,8 +309,10 @@ pub struct XnSummary {
 pub struct SidePair {
     /// Spacing from the line, Hz of `z^N`.
     pub spacing: f64,
-    /// Prominence (dB) of the lower and the upper line over the local floor.
-    pub sides_db: (f64, f64),
+    /// Prominence (dB) of the lower line over the local floor.
+    pub lower_db: f64,
+    /// Prominence (dB) of the upper line over the local floor.
+    pub upper_db: f64,
     /// Prominence (dB) of the chosen line measured the same way.
     pub line_db: f64,
 }
@@ -313,7 +320,12 @@ pub struct SidePair {
 impl SidePair {
     /// The weaker side line, dB under the chosen line.
     pub fn below_line_db(&self) -> f64 {
-        self.line_db - self.sides_db.0.min(self.sides_db.1)
+        self.line_db - self.weaker_db()
+    }
+
+    /// Prominence (dB) of the weaker side line.
+    pub fn weaker_db(&self) -> f64 {
+        self.lower_db.min(self.upper_db)
     }
 }
 
@@ -321,6 +333,9 @@ impl SidePair {
 pub const CLOCK_PAIR_MIN_BW: f64 = 0.4;
 /// Highest plausible Br of [`XnSummary::clock_pair`], × the width of the active band.
 pub const CLOCK_PAIR_MAX_BW: f64 = 1.1;
+/// Widest spacing (× the active band) of a frame comb's pair looked for among the peaks when
+/// the X^N tool's own sidelines are its clock's ([`XnSummary::side_pair`]).
+pub const FRAME_PAIR_MAX_BW: f64 = 0.05;
 /// Lines of a [`SidePair`] need at least this prominence, dB.
 const SIDE_PAIR_MIN_DB: f64 = 6.0;
 
@@ -338,40 +353,52 @@ fn side_pairs(
     let line_db = prom(l);
     let side = r.sidelines.map(|(lo, hi)| SidePair {
         spacing: 0.5 * (hi - lo),
-        sides_db: (prom(lo - r.offset_hz), prom(hi - r.offset_hz)),
+        lower_db: prom(lo - r.offset_hz),
+        upper_db: prom(hi - r.offset_hz),
         line_db,
     });
     let peaks = s.peaks(48, None, None);
-    let (dmin, dmax) = (CLOCK_PAIR_MIN_BW * active_bw, CLOCK_PAIR_MAX_BW * active_bw);
     let tol = |d: f64| (3.0 * s.df).max(1e-3 * d);
-    let mut best: Option<SidePair> = None;
-    for lo in peaks
-        .iter()
-        .filter(|p| p.freq < l && p.prominence_db >= SIDE_PAIR_MIN_DB)
-    {
-        let d1 = l - lo.freq;
-        if !(dmin..=dmax).contains(&d1) {
-            continue;
-        }
-        for hi in peaks
+    // The strongest symmetric pair of prominent peaks `l ± d` with d in `dmin..=dmax`.
+    let best_pair = |dmin: f64, dmax: f64| -> Option<SidePair> {
+        let mut best: Option<SidePair> = None;
+        for lo in peaks
             .iter()
-            .filter(|p| p.freq > l && p.prominence_db >= SIDE_PAIR_MIN_DB)
+            .filter(|p| p.freq < l && p.prominence_db >= SIDE_PAIR_MIN_DB)
         {
-            let d2 = hi.freq - l;
-            if (d1 - d2).abs() > tol(d1) {
+            let d1 = l - lo.freq;
+            if !(dmin..=dmax).contains(&d1) {
                 continue;
             }
-            let c = SidePair {
-                spacing: 0.5 * (d1 + d2),
-                sides_db: (lo.prominence_db, hi.prominence_db),
-                line_db,
-            };
-            if best.is_none_or(|b| c.sides_db.0.min(c.sides_db.1) > b.sides_db.0.min(b.sides_db.1))
+            for hi in peaks
+                .iter()
+                .filter(|p| p.freq > l && p.prominence_db >= SIDE_PAIR_MIN_DB)
             {
-                best = Some(c);
+                let d2 = hi.freq - l;
+                if (d1 - d2).abs() > tol(d1) {
+                    continue;
+                }
+                let c = SidePair {
+                    spacing: 0.5 * (d1 + d2),
+                    lower_db: lo.prominence_db,
+                    upper_db: hi.prominence_db,
+                    line_db,
+                };
+                if best.is_none_or(|b| c.weaker_db() > b.weaker_db()) {
+                    best = Some(c);
+                }
             }
         }
-    }
+        best
+    };
+    // The tool's sidelines are its clock's when it found them at ±Br; a frame comb next to
+    // the line is then looked for among the peaks.
+    let comb_max = FRAME_PAIR_MAX_BW * active_bw;
+    let side = match side {
+        Some(p) if p.spacing <= comb_max => Some(p),
+        other => best_pair(2.0 * s.df, comb_max).or(other),
+    };
+    let best = best_pair(CLOCK_PAIR_MIN_BW * active_bw, CLOCK_PAIR_MAX_BW * active_bw);
     (side, best)
 }
 
@@ -418,11 +445,11 @@ pub struct AofSummary {
     /// often than its rare inner symbols are sent (usage 0.15: median one block, the long
     /// runs a symbol).
     pub tone_run_p90_s: Vec<Option<f64>>,
-    /// The period (s) at which AOF's frequency track repeats best, from [`TRACK_PERIOD_S`]
-    /// lags, and its normalised autocorrelation there ([`track_period`]): the lines of an
+    /// The fundamental period at which AOF's frequency track repeats and its normalised
+    /// autocorrelation there ([`track_period`]): the lines of an
     /// image (facsimile 60–240 lines per minute, SSTV) repeat with the picture; random data
     /// does not.
-    pub track_period: Option<(f64, f64)>,
+    pub track_period: Option<TrackPeriod>,
     /// Block length, samples.
     pub block: usize,
     /// Seconds analysed.
@@ -521,6 +548,9 @@ pub struct Tools {
     pub pseudo: Option<PseudoSummary>,
     /// Multitone grid (T-25).
     pub multitone: Option<MultitoneSummary>,
+    /// The order of the data measured on the equalized symbols ([`symbol_order`], K-4): only
+    /// for X^N's line of periodic symbols ([`rules::periodic_symbols`]).
+    pub symbols: Option<symbol_order::SymbolOrder>,
     /// Tools not run, or failed: `tool: reason`.
     pub skipped: Vec<String>,
 }
@@ -776,17 +806,41 @@ pub fn tone_run_p90s(r: &crate::fsk::aof::AofResult) -> Vec<Option<f64>> {
         .collect()
 }
 
-/// Lags of [`track_period`], s: 0.2…1.1 s (facsimile at 240…60 lines per minute: 0.25…1 s;
-/// SSTV lines 0.15…0.5 s from 0.2 s).
+/// Periods of an image line read by [`track_period`], s: 0.2…1.1 s (facsimile at 240…60 lines
+/// per minute: 0.25…1 s; SSTV lines 0.15…0.5 s from 0.2 s). A shorter fundamental is no image
+/// line (the repeated idle character of an ITA-2 at 50 Bd: 0.15 s).
 pub const TRACK_PERIOD_S: (f64, f64) = (0.2, 1.1);
+/// Shortest lag of the autocorrelation of [`track_period`], s: the fundamental is looked for
+/// from here, so a short repetition whose multiples fall into [`TRACK_PERIOD_S`] is seen as
+/// the short one.
+pub const TRACK_MIN_LAG_S: f64 = 0.02;
+/// A peak of [`track_period`] within this share of the best one counts for the fundamental.
+pub const TRACK_FUNDAMENTAL: f64 = 0.9;
+/// Each lag of [`track_period`] needs bin pairs both holding points over at least this share
+/// of the `bins − lag` pairs (a gappy track correlates a few lucky pairs).
+pub const TRACK_MIN_OVERLAP: f64 = 0.5;
 /// Bin of the frequency track of [`track_period`], s.
 const TRACK_BIN_S: f64 = 0.005;
 
+/// The repetition of AOF's frequency track ([`AofSummary::track_period`], [`track_period`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct TrackPeriod {
+    /// The fundamental period, s.
+    pub period_s: f64,
+    /// The normalised autocorrelation there.
+    pub corr: f64,
+    /// The autocorrelation at half the period (a real period is a peak above it).
+    pub half_corr: f64,
+}
+
 /// [`AofSummary::track_period`]: AOF's good points averaged into [`TRACK_BIN_S`] bins (empty
-/// bins left out), the mean removed, and the normalised autocorrelation over the lags of
-/// [`TRACK_PERIOD_S`] (over the bin pairs both holding points); the best lag and its value.
-/// `None` when the track is shorter than three of the longest lags or flat.
-pub fn track_period(r: &crate::fsk::aof::AofResult) -> Option<(f64, f64)> {
+/// bins left out), the mean removed, and the normalised autocorrelation over the lags from
+/// [`TRACK_MIN_LAG_S`] to the longest of [`TRACK_PERIOD_S`], each over the bin pairs both
+/// holding points (at least [`TRACK_MIN_OVERLAP`] of them). After the decay from lag 0 (up to
+/// its first minimum) the local maxima are the candidate periods; the fundamental is the
+/// shortest whose value is within [`TRACK_FUNDAMENTAL`] of the best. `None` when the track is
+/// shorter than three of the longest lags, flat, or without a peak.
+pub fn track_period(r: &crate::fsk::aof::AofResult) -> Option<TrackPeriod> {
     let good: Vec<&crate::fsk::aof::AofPoint> = r
         .points
         .iter()
@@ -813,28 +867,60 @@ pub fn track_period(r: &crate::fsk::aof::AofResult) -> Option<(f64, f64)> {
     let mean = valid.iter().sum::<f64>() / valid.len().max(1) as f64;
     let x: Vec<Option<f64>> = x.iter().map(|v| v.map(|v| v - mean)).collect();
     let (l0, l1) = (
-        (TRACK_PERIOD_S.0 / TRACK_BIN_S).round() as usize,
-        (TRACK_PERIOD_S.1 / TRACK_BIN_S).round() as usize,
+        ((TRACK_MIN_LAG_S / TRACK_BIN_S).round() as usize).max(1),
+        ((TRACK_PERIOD_S.1 / TRACK_BIN_S).round() as usize).min(nb.saturating_sub(1)),
     );
-    let mut best: Option<(f64, f64)> = None;
-    for lag in l0..=l1.min(nb.saturating_sub(1)) {
-        let (mut sxy, mut sxx, mut syy) = (0.0f64, 0.0f64, 0.0f64);
-        for i in 0..nb - lag {
-            if let (Some(a), Some(b)) = (x[i], x[i + lag]) {
-                sxy += a * b;
-                sxx += a * a;
-                syy += b * b;
-            }
-        }
-        if sxx <= 0.0 || syy <= 0.0 {
-            continue;
-        }
-        let c = sxy / (sxx * syy).sqrt();
-        if best.is_none_or(|b| c > b.1) {
-            best = Some((lag as f64 * TRACK_BIN_S, c));
-        }
+    if l1 <= l0 + 2 {
+        return None;
     }
-    best
+    // c[lag − l0]: the autocorrelation, None without enough overlap.
+    let c: Vec<Option<f64>> = (l0..=l1)
+        .map(|lag| {
+            let (mut sxy, mut sxx, mut syy, mut pairs) = (0.0f64, 0.0f64, 0.0f64, 0usize);
+            for i in 0..nb - lag {
+                if let (Some(a), Some(b)) = (x[i], x[i + lag]) {
+                    sxy += a * b;
+                    sxx += a * a;
+                    syy += b * b;
+                    pairs += 1;
+                }
+            }
+            (sxx > 0.0 && syy > 0.0 && pairs as f64 >= TRACK_MIN_OVERLAP * (nb - lag) as f64)
+                .then(|| sxy / (sxx * syy).sqrt())
+        })
+        .collect();
+    let at = |lag: usize| -> Option<f64> {
+        lag.checked_sub(l0)
+            .and_then(|i| c.get(i).copied().flatten())
+    };
+    // The decay from lag 0 ends at the first local minimum.
+    let start = (l0 + 1..l1).find(|&l| match (at(l - 1), at(l), at(l + 1)) {
+        (Some(a), Some(b), Some(d)) => b <= a && b <= d,
+        _ => false,
+    })?;
+    // Local maxima over ±2 bins after it.
+    let peaks: Vec<(usize, f64)> = (start + 1..l1)
+        .filter_map(|l| {
+            let v = at(l)?;
+            let lo = l.saturating_sub(2).max(start);
+            let hi = (l + 2).min(l1);
+            (lo..=hi)
+                .all(|k| k == l || at(k).is_none_or(|w| w <= v))
+                .then_some((l, v))
+        })
+        .collect();
+    let best = peaks.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+    let &(lag, corr) = peaks
+        .iter()
+        .find(|p| best > 0.0 && p.1 >= TRACK_FUNDAMENTAL * best)?;
+    let half_corr = at(((lag as f64) / 2.0).round() as usize)
+        .or_else(|| at((lag / 2).max(l0)))
+        .unwrap_or(1.0);
+    Some(TrackPeriod {
+        period_s: lag as f64 * TRACK_BIN_S,
+        corr,
+        half_corr,
+    })
 }
 
 /// Serialises an ADP detector by its UI name ("Envelope", "MFSK clock", "X² line pair").
@@ -1249,6 +1335,28 @@ pub fn classify(
         tools
             .skipped
             .push("AOF: not run (envelope not constant)".into());
+    }
+    // The order of the data under a line of periodic symbols, measured on the symbols.
+    if let Some(x) = &tools.harmonics
+        && let Some(ps) = rules::periodic_symbols(&feats, x, &tools)
+        && let Some(fc) = x.carrier
+    {
+        let t = Instant::now();
+        tools.symbols = tool(
+            &mut tools.skipped,
+            "symbol order",
+            symbol_order::measure(
+                &frag,
+                ps.br,
+                fc,
+                Some(ps.frame_symbols),
+                &stage(progress, 0.7, 0.72),
+            ),
+        )?;
+        timings.push(Timing {
+            stage: "symbol_order",
+            ms: ms(t),
+        });
     }
     // Find CT and ADP for OFDM.
     let line_less = feats.line_share < 0.3;

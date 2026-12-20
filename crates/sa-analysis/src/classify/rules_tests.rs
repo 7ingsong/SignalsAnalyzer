@@ -1742,7 +1742,7 @@ fn tone_runs_longer_than_adp_symbols_confirm_no_fsk() {
         msk_like: Some((1500.0, 150.0, 1462.5, 1537.5)),
         ..xn(None, false)
     });
-    let p = parameters(SignalClass::Msk, &f, &msk);
+    let p = parameters(SignalClass::Msk, "MSK/GMSK", &f, &msk);
     assert_eq!(p.br, Some(150.0), "{p:?}");
     assert_eq!(p.br_source.as_deref(), Some("X^N line pair"));
     assert_eq!(p.h, Some(0.5), "{p:?}");
@@ -2344,12 +2344,14 @@ fn s4285_xn() -> XnSummary {
         line_share: Some(0.034),
         side_pair: Some(SidePair {
             spacing: 9.375,
-            sides_db: (27.5, 29.3),
+            lower_db: 27.5,
+            upper_db: 29.3,
             line_db: 31.7,
         }),
         clock_pair: Some(SidePair {
             spacing: 2400.03,
-            sides_db: (23.3, 24.5),
+            lower_db: 23.3,
+            upper_db: 24.5,
             line_db: 31.7,
         }),
         ..xn(Some(2), false)
@@ -2362,63 +2364,118 @@ fn weak_env_adp(br: f64) -> AdpSummary {
     a
 }
 
+/// The order measured on the equalized symbols (`clear` or not), with the STANAG 4285 probe
+/// found or not.
+fn measured(order: u32, clear: bool, s4285: bool) -> crate::classify::symbol_order::SymbolOrder {
+    use crate::classify::symbol_order::{Moment, OrderReading, SymbolOrder};
+    let r = |m: u32| if m >= order { 0.6 } else { 0.03 };
+    SymbolOrder {
+        reading: OrderReading {
+            symbols: 4200,
+            frame_symbols: Some(256),
+            periodic_positions: 128,
+            moments: [2, 4, 8].iter().map(|&m| Moment { m, r: r(m) }).collect(),
+            order: Some(order),
+            clear,
+        },
+        br: 2400.03,
+        carrier: 1817.72,
+        mer_db: 14.0,
+        final_carrier_hz: 1817.7,
+        s4285_hits: if s4285 { (20, 24) } else { (0, 24) },
+        window_s: (12.0, 14.1),
+        windows: 8,
+        s4285,
+    }
+}
+
 /// K-4: an X² line flanked by a frame comb, holding a small share of z²'s power, is the line
-/// of periodic symbols: with STANAG 4285 framing (256 symbols at 2400 Bd) a PSK-8, a guess
-/// against ADP's frame-comb clock, with X^N's own clock sidelines as Br.
+/// of periodic symbols: without a measurement of the symbols only the order's lower bound (a
+/// guess, no n-Ary), with X^N's own clock sidelines as Br; the order measured clearly on the
+/// equalized symbols names the PSK and confirms it, whatever the frame length — ADP's clock
+/// on a line of the frame comb (1387.5 Bd = 148 × 9.375 Hz) does not contradict it, a clock
+/// at another rate does.
 #[test]
 fn x2_line_of_periodic_symbols_is_no_bpsk() {
     let f = feats();
-    let t = Tools {
+    let base = Tools {
         adp: Some(weak_env_adp(1387.5)),
         harmonics: Some(s4285_xn()),
         ..Tools::default()
     };
+    let (ranked, p) = decide(&f, &base);
+    assert_eq!(ranked[0].label, "PSK (n-Ary >= 4)", "{ranked:?}");
+    assert!(ranked[0].confidence <= GUESS_CAP + 1e-9, "{ranked:?}");
+    assert!(!ranked.iter().any(|r| r.label == "BPSK"), "{ranked:?}");
+    assert_eq!(p.n_ary, None);
+    assert!((p.br.unwrap() - 2400.03).abs() < 1e-6, "{p:?}");
+    assert_eq!(p.br_source.as_deref(), Some("X^N clock sidelines"));
+    assert_eq!(p.carrier, Some(1817.72));
+    // A clear 8-PSK on the symbols, the STANAG 4285 probe found: confirmed PSK-8.
+    let t = Tools {
+        symbols: Some(measured(8, true, true)),
+        ..base.clone()
+    };
     let (ranked, p) = decide(&f, &t);
     assert_eq!(ranked[0].label, "PSK-8", "{ranked:?}");
-    assert!(ranked[0].confidence <= GUESS_CAP + 1e-9, "{ranked:?}");
+    assert!(ranked[0].confidence > GUESS_CAP, "{ranked:?}");
     assert!(
         ranked[0]
             .evidence
             .iter()
-            .any(|e| e.contains("STANAG 4285 framing")),
+            .any(|e| e.contains("STANAG 4285 probe found on 20 of 24 frames")),
         "{ranked:?}"
     );
-    assert!(!ranked.iter().any(|r| r.label == "BPSK"), "{ranked:?}");
     assert_eq!(p.n_ary, Some(8));
-    assert!((p.br.unwrap() - 2400.03).abs() < 1e-6, "{p:?}");
     assert_eq!(p.br_source.as_deref(), Some("X^N clock sidelines"));
-    assert_eq!(p.carrier, Some(1817.72));
-    // ADP's clock agrees with the clock sidelines (the record's other stretches): confirmed.
+    // The same frame comb with QPSK data: QPSK, never PSK-8.
+    let t = Tools {
+        symbols: Some(measured(4, true, false)),
+        ..base.clone()
+    };
+    let (ranked, p) = decide(&f, &t);
+    assert_eq!(ranked[0].label, "QPSK", "{ranked:?}");
+    assert_eq!(p.n_ary, Some(4));
+    assert!(!ranked.iter().any(|r| r.label == "PSK-8"), "{ranked:?}");
+    // No clear order: a guess without n-Ary.
+    let t = Tools {
+        symbols: Some(measured(8, false, false)),
+        ..base.clone()
+    };
+    let (ranked, p) = decide(&f, &t);
+    assert_eq!(ranked[0].label, "PSK (n-Ary >= 4)", "{ranked:?}");
+    assert!(ranked[0].confidence <= GUESS_CAP + 1e-9, "{ranked:?}");
+    assert_eq!(p.n_ary, None);
+    // A strong ADP clock at another rate: the Br is not settled, a guess.
+    let t = Tools {
+        adp: Some(adp(Some(2000.0), 1.0)),
+        symbols: Some(measured(8, true, false)),
+        ..base.clone()
+    };
+    let (ranked, _) = decide(&f, &t);
+    assert_eq!(ranked[0].label, "PSK-8", "{ranked:?}");
+    assert!(ranked[0].confidence <= GUESS_CAP + 1e-9, "{ranked:?}");
+    // ADP's clock agrees with the clock sidelines: confirmed, ADP's Br.
     let t = Tools {
         adp: Some(adp(Some(2400.0), 1.0)),
         harmonics: Some(XnSummary {
             br: Some(2400.0),
             ..s4285_xn()
         }),
+        symbols: Some(measured(8, true, false)),
         ..Tools::default()
     };
     let (ranked, p) = decide(&f, &t);
     assert_eq!(ranked[0].label, "PSK-8", "{ranked:?}");
     assert!(ranked[0].confidence > GUESS_CAP, "{ranked:?}");
     assert_eq!(p.br_source.as_deref(), Some("ADP"));
-    // Another frame (200 symbols): only the lower bound of the order, a guess, no n-Ary.
+    // The symbols measured the line's own order (BPSK data): no periodic reading.
     let t = Tools {
-        adp: Some(adp(Some(2400.0), 1.0)),
-        harmonics: Some(XnSummary {
-            br: Some(2400.0),
-            side_pair: Some(crate::classify::SidePair {
-                spacing: 12.0,
-                sides_db: (27.5, 29.3),
-                line_db: 31.7,
-            }),
-            ..s4285_xn()
-        }),
-        ..Tools::default()
+        symbols: Some(measured(2, true, false)),
+        ..t
     };
-    let (ranked, p) = decide(&f, &t);
-    assert_eq!(ranked[0].label, "PSK (n-Ary ≥ 4)", "{ranked:?}");
-    assert!(ranked[0].confidence <= GUESS_CAP + 1e-9, "{ranked:?}");
-    assert_eq!(p.n_ary, None);
+    let (ranked, _) = decide(&f, &t);
+    assert_eq!(ranked[0].label, "BPSK", "{ranked:?}");
 }
 
 /// K-4: the frame-comb reading needs all of its evidence — a BPSK's line (most of z²'s
@@ -2451,7 +2508,8 @@ fn periodic_symbols_need_a_weak_line_and_a_strong_fine_comb() {
         with(XnSummary {
             side_pair: Some(SidePair {
                 spacing: 2400.0,
-                sides_db: (35.0, 35.0),
+                lower_db: 35.0,
+                upper_db: 35.0,
                 line_db: 57.0,
             }),
             ..x0.clone()
@@ -2460,7 +2518,8 @@ fn periodic_symbols_need_a_weak_line_and_a_strong_fine_comb() {
         with(XnSummary {
             side_pair: Some(SidePair {
                 spacing: 9.375,
-                sides_db: (15.0, 16.0),
+                lower_db: 15.0,
+                upper_db: 16.0,
                 line_db: 31.7,
             }),
             ..x0.clone()
@@ -2488,7 +2547,11 @@ fn line_periodic_frequency_track_is_analog_fm() {
         aof: Some(AofSummary {
             counts: vec![800, 8500],
             good_fraction: 0.73,
-            track_period: per,
+            track_period: per.map(|(period_s, corr)| super::super::TrackPeriod {
+                period_s,
+                corr,
+                half_corr: 0.1,
+            }),
             ..aof(&[1309.0, 2148.0])
         }),
         ..Tools::default()
@@ -2521,6 +2584,16 @@ fn line_periodic_frequency_track_is_analog_fm() {
         fax(Some((0.5, 0.86)), adp(Some(50.0), 1.0)),
         fax(Some((0.44, 0.1)), adp(None, 0.0)),
         fax(None, adp(None, 0.0)),
+        // A repetition shorter than an image line (an ITA-2's idle character), or no peak
+        // above half its period.
+        fax(Some((0.15, 0.9)), adp(None, 0.0)),
+        {
+            let mut t = fax(Some((0.5, 0.86)), adp(None, 0.0));
+            if let Some(tp) = t.aof.as_mut().and_then(|a| a.track_period.as_mut()) {
+                tp.half_corr = 0.8;
+            }
+            t
+        },
     ] {
         let (ranked, _) = decide(&f, &t);
         assert!(

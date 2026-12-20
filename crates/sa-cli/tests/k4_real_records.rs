@@ -47,20 +47,20 @@ fn stanag_4285_is_no_confident_bpsk_at_a_frame_line() {
     }
 }
 
-/// K-4 (0.15): the X² line of its 80-symbol BPSK sync is no BPSK — a PSK-8 by its STANAG 4285
-/// framing, or at least an M-PSK with M ≥ 4, with the carrier and, when reported, Br 2400.
+/// K-4 (0.15): the X² line of its 80-symbol BPSK sync is no BPSK — the order measured on the
+/// equalized symbols makes it a PSK-8 (n-Ary 8, the STANAG 4285 probe found), with the carrier
+/// and Br 2400.
 #[test]
 #[ignore = "needs SA_TEST_S4285"]
 fn stanag_4285_is_psk8_with_its_br_and_carrier() {
     let Some(j) = classify("SA_TEST_S4285") else {
         return;
     };
-    let label = j["label"].as_str().unwrap();
-    assert!(
-        label == "PSK-8" || label.starts_with("PSK (n-Ary ≥"),
-        "{}",
-        j["ranked"]
-    );
+    assert_eq!(j["label"], "PSK-8", "{}", j["ranked"]);
+    assert_eq!(j["params"]["n_ary"], 8, "{}", j["params"]);
+    let ev = j["ranked"][0]["evidence"].to_string();
+    assert!(ev.contains("the data are PSK-8"), "{ev}");
+    assert!(ev.contains("STANAG 4285 probe found"), "{ev}");
     assert!(
         j["ranked"]
             .as_array()

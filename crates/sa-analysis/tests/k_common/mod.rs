@@ -253,6 +253,40 @@ pub fn fax_fm(sr: f64, secs: f64, fc: f64, seed: u64) -> Vec<f32> {
         .collect()
 }
 
+/// An ITA-2 FSK idling on one repeated character `bits` (5 bits; LTRS = all ones): start bit,
+/// the 5 bits, 1.5 stop bits at `baud`, mark `fc + shift/2`, space `fc − shift/2`, phase
+/// continuous. The frequency track repeats every character (7.5 bits: 0.15 s at 50 Bd).
+pub fn ita2_idle(sr: f64, secs: f64, fc: f64, shift: f64, baud: f64, bits: [u8; 5]) -> Vec<f32> {
+    let mut half = vec![0u8, 0];
+    for b in bits {
+        half.extend([b, b]);
+    }
+    half.extend([1, 1, 1]);
+    let n = (sr * secs) as usize;
+    let mut ph = 0.0f64;
+    (0..n)
+        .map(|i| {
+            let k = ((i as f64 / sr * baud * 2.0) as usize) % half.len();
+            let f = fc + if half[k] == 1 { 0.5 } else { -0.5 } * shift;
+            ph += TAU * f / sr;
+            (0.4 * ph.cos()) as f32
+        })
+        .collect()
+}
+
+/// Narrow-band FM of voice-like audio ([`voice_like`]) on `fc`, peak deviation about `dev` Hz.
+pub fn fm_voice(sr: f64, secs: f64, fc: f64, dev: f64, seed: u64) -> Vec<f32> {
+    let v = voice_like(sr, secs, seed);
+    let peak = v.iter().fold(0.0f32, |m, x| m.max(x.abs())).max(1e-9);
+    let mut ph = 0.0f64;
+    v.iter()
+        .map(|&x| {
+            ph += TAU * (fc + dev * f64::from(x / peak)) / sr;
+            (0.4 * ph.cos()) as f32
+        })
+        .collect()
+}
+
 /// Sawtooth LFM: sweeps `f0 → f1` every `period` s, amplitude `amp`.
 pub fn lfm(sr: f64, secs: f64, f0: f64, f1: f64, period: f64, amp: f64) -> Vec<f32> {
     let n = (sr * secs) as usize;

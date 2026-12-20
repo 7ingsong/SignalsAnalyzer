@@ -2021,7 +2021,7 @@ not run and why, and the time each stage took.
 | Analog FM (fax-like) | AOF's frequency track repeats with the lines of an image (facsimile 60–240 lines per minute, SSTV) and ADP finds no keying clock; the parameters give the extreme frequencies (black / white) and their centre |
 | FSK-2, MFSK | AOF finds 2 (or ≥ 3, on a grid) tones; ADP finds a clock; the envelope is constant |
 | MSK/GMSK | X^N's line pair without a centre line (or two tones with h ≈ ½), constant envelope |
-| PSK | X^N suggests the n-Ary (BPSK, QPSK, PSK-8…) on the centre of the band and ADP's Br agrees; an X² (or X⁴) line that holds little of the power and is flanked by a frame comb (a serial-tone modem's sync and probes) gives only a lower bound, "PSK (n-Ary ≥ 4)", and STANAG 4285's framing (256-symbol frames at 2400 Bd) "PSK-8", with the Br from X^N's own clock sidelines when ADP locked on a frame-comb line; "MSK/OQPSK-like" when the line pair comes with a varying envelope; "π/4-DQPSK" from the X⁴ line pair Br/8 off the centre when the steep edges (or sinc nulls) of the band put the carrier there — confident only from steep edges measured at two heights that agree and a single-path envelope, else a guess that also names the QPSK-through-an-echo reading (with a multipath-like envelope a QPSK guess with the carrier on the line, the π/4 reading in the evidence); without them it stays a QPSK guess (a QPSK through a tilted channel looks the same) |
+| PSK | X^N suggests the n-Ary (BPSK, QPSK, PSK-8…) on the centre of the band and ADP's Br agrees; an X² (or X⁴) line that holds little of the power and is flanked by a frame comb (a serial-tone modem's sync and probes) is no BPSK: the classifier then demodulates a few windows through PhasePlane's blind equalizer, drops the frame positions that repeat and measures the order of the data on the symbols ("QPSK", "PSK-8"; without a clear order only the lower bound "PSK (n-Ary >= 4)", a guess), with the Br from X^N's own clock sidelines when ADP locked on a frame-comb line and the STANAG 4285 probe named in the evidence when it is found; "MSK/OQPSK-like" when the line pair comes with a varying envelope; "π/4-DQPSK" from the X⁴ line pair Br/8 off the centre when the steep edges (or sinc nulls) of the band put the carrier there — confident only from steep edges measured at two heights that agree and a single-path envelope, else a guess that also names the QPSK-through-an-echo reading (with a multipath-like envelope a QPSK guess with the carrier on the line, the π/4 reading in the evidence); without them it stays a QPSK guess (a QPSK through a tilted channel looks the same) |
 | QAM | X^N's QAM hint (weak X⁴ line, confirmed by the equalized constellation) |
 | CP-OFDM | Find CT finds a reliable correlation triangle; ADP for OFDM gives N, Δf, Br |
 | Parallel multitone | a confident multitone grid (N, Br, spacing from it), a plausible pseudo-OFDM comb, or several steady lines with a varying envelope |
@@ -2065,9 +2065,10 @@ the envelope is also measured against its own 0.1 s average; a keying does count
 mirror-symmetric sidebands above the floor (a lightly modulated AM is no CW); for analog, AM
 sidebands mirrored about the carrier on at least 0.5 s (an AM whose carrier fades to the floor
 in 3 % or more of the short blocks stays a guess: a deep fade looks like keying); for analog
-FM, the frequency track repeating with its line period (autocorrelation 0.7 or more) without a
-keying clock; for a PSK-8 from STANAG 4285 framing, ADP's clock at the Br of X^N's clock
-sidelines; for noise, an in-band SNR below 1 dB. Noise-like never gets more than 0.45. Below
+FM, the frequency track repeating with its line period (autocorrelation 0.7 or more; a
+repetition shorter than 0.2 s, such as an RTTY idling on one character, does not count)
+without a keying clock; for a PSK under a frame comb, a clear order measured on its equalized
+symbols; for noise, an in-band SNR below 1 dB. Noise-like never gets more than 0.45. Below
 0.3 the answer is "unknown", listed with at least 0.3 so that no class after it shows more
 (and at most 0.45). Treat 0.3–0.5 as a hint to
 check with the module itself. Scrambled voice, mixed signals and very short or weak
