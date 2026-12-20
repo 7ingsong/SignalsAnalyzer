@@ -129,8 +129,8 @@ pub struct FskDemodParams {
     /// cosine 4-level FSK (C4FM) gains from 0.5 at low SNR (SER 0.10 → 0.04 at 16 dB).
     #[serde(default)]
     pub integrate: f64,
-    /// Track the symbol rate (the FSK dem's `Track` check box, CLI `--track`; off by default,
-    /// also in older sessions): with `auto_phase`, the clock line with a Br search over ±2 %
+    /// Track the symbol rate (CLI `--track`; off by default; the FSK dem window never sets it —
+    /// as SA it has no Br tracking, and a session's value is ignored): with `auto_phase`, the clock line with a Br search over ±2 %
     /// and segment-by-segment timing ([`symbol_timing_with`]). Off (with `auto_phase`): SA's
     /// `A` — only the sampling instant is found, at the entered Br ([`TimingMode`]). Without
     /// `auto_phase` it has no effect (the manual phase).
@@ -172,8 +172,7 @@ impl FskDemodParams {
 
     /// How the decision instants are found: the manual phase without `auto_phase` (a phase
     /// set by hand always wins), Br tracking with `auto_phase` and `track`, else SA's
-    /// phase-only `A`. (The FSK dem window ticks the auto phase when Track is ticked, and
-    /// unticks Track with it.)
+    /// phase-only `A` (the FSK dem window's only automatic mode).
     pub fn timing_mode(&self) -> TimingMode {
         match (self.auto_phase, self.track) {
             (false, _) => TimingMode::Manual,

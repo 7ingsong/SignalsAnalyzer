@@ -1411,32 +1411,16 @@ earlier versions, where the phase detector opened a WaveForm directly, restore a
   panel says "Eye nearly closed (contrast …): check Br (or few transitions in the fragment)".
   Smooth-pulse 4-level keying such as C4FM at moderate SNR can read near that threshold even
   at the right Br.
-* **Track** (under the auto phase check box; off by default, remembered for new windows and
-  kept by sessions) also tracks the Br: the clock line of the transitions with a coarse Br
-  search ±2 %; bursts and idle runs are timed segment by segment; "Clock line weak: check Br"
-  when it is not clear. The tracked Br is shown next to the Br box with **Use**, which copies
-  it into the box (the text panel also shows `Br tracked: …`). Ticking Track ticks the auto
-  phase; unticking the auto phase (or `A`) unticks Track, and new windows then open without it
-  (the remembered Track follows the last window's check box). Below 4 samples per symbol the
-  clock is found on a band-limited copy of the fragment upsampled to at least 8 samples per symbol, and the candidate rates (the entered
-  Br, a grid over ±2 %, the mirror Fd − Br of each) are compared by the eye opening; below 3
-  samples per symbol the values at the instants are band-limited
-  interpolations. On a long fragment (over 200 000 symbols) the candidates are compared on two
-  windows and the winner is then timed over the whole fragment (15 minutes at 48 kHz take a
-  few seconds). Near 2 samples per symbol the mirror rate Fd − Br is a real rival only for
-  keying that is aliased at the record's rate (rectangular FSK / MFSK, C4FM: the phase
-  detector's output reaches beyond Fd/2, and the copy shows a clock line at the mirror as
-  strong as the true one) or over a fragment too short for the two timings to drift apart; a
-  band-limited signal (GMSK) is told from its mirror. When the mirror cannot be ruled out the
-  timing follows the entered Br and the text panel says "Br and its mirror Fd − Br fit alike
-  (≈ 2 samples per symbol): following the entered Br" instead of "Clock line weak" — enter
-  the Br as exactly as you can, or resample up first (I/Q → Real) if the record allows it. A
-  mirror-ambiguous result holds one fixed rate per segment (no rate tracking), so for a
-  transmitter whose clock drifts use a shorter fragment or resample up to ≥ 4 samples per
-  symbol first. Known limits of Track at 4 samples per symbol and more: GMSK B·T 0.3 at 4…8
-  samples per symbol with the Br entered 0.5 % off can lock about 0.1 % off with slips, and
-  the weak clock line of C4FM may not lock; enter the Br closely, or use the auto phase
-  without Track at the right Br.
+* **No Br tracking in the window**, as in SA: the auto phase (and `A`, which adopts its
+  phase and switches to manual) assumes the Br in the box is correct. Find the Br by looking
+  at the level display: step it with the ▲▼ arrows (or type it) until the level lines are
+  straight and the eye opens, then let the auto phase (or `A`) place the sampling instant.
+  Near 2 samples per symbol enter the Br as exactly as you can, or resample up first
+  (I/Q → Real) if the record allows it. Br tracking (the clock line of the transitions with a
+  Br search ±2 %, bursts timed segment by segment, the upsampled path below 4 samples per
+  symbol with its check of the mirror rate Fd − Br) is available only in the CLI:
+  `sa demod fsk2|mfsk --track` (see below). Sessions saved by 0.13.x builds with the
+  short-lived `Track` check box on open with the auto phase at their Br.
 * Or a coarse phase slider, plus a fine phase. Unticking the check box keeps
   the phase the automatic synchronization found (as `A`); then a Br change (▲▼ per digit or
   the field) keeps the symbol grid at the left edge of the level display, so a Br error shows as

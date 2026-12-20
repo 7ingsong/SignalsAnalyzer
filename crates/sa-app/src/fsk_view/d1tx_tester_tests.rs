@@ -4,9 +4,8 @@
 //! * CP-FSK-2 h 1 at 1.8 samples per symbol: auto phase found (locked, true Br, bits right);
 //!   the auto check box unticked (the auto phase adopted: the same decisions at the entered
 //!   Br); ticked again (the first result back); the `A` button (the same as unticking).
-//! * At 1.99 samples per symbol (mirror ambiguous): the text panel names the ambiguity with
-//!   auto phase, not after the check box is unticked; the manual result at the true Br decides
-//!   right.
+//! * At 1.99 samples per symbol: no Br tracking in the window, so no mirror note (auto or
+//!   manual phase); the manual result at the true Br decides right.
 //! * MFSK-4 h 0.3 at 2.5 samples per symbol in a 4-level window: locked, symbols right, bits.
 
 use super::*;
@@ -281,62 +280,56 @@ fn ui_auto_off_on_and_a_above_half_rate() {
     assert_eq!(r3.instants, r1.instants);
 }
 
-/// D-1 at 1.99 samples per symbol (rectangular FSK-2: mirror ambiguous with auto phase): the
-/// text panel names the ambiguity; with the check box unticked the note goes (no auto phase)
-/// and the result at the true Br decides right.
+/// D-1 at 1.99 samples per symbol (rectangular FSK-2, the true Br typed in): the window has
+/// no Br tracking, so the text panel never names the Br / mirror ambiguity of the tracking;
+/// with the check box unticked the result at the true Br decides right.
 #[test]
-fn ui_mirror_note_goes_with_manual_phase() {
+fn ui_no_mirror_note_and_manual_phase_at_1_99_sps() {
     let (s, p, br, truth, m) = pd(2, 1.0, 1.99, 3000, 22);
     let mut w = win(&s, &p, 2, br, m);
-    // The mirror ambiguity is the Br tracking's (Track).
-    w.set_track(true);
     let mut rig = Rig::new();
     rig.settle(&mut w);
     let r0 = w.result.clone().expect("auto result");
     eprintln!(
-        "auto 1.99 sps: tracked {:.4} (true {br:.4}, mirror {:.4}), locked {}, mirror ambiguous {}, match {:.5}",
-        r0.timing.br_tracked,
-        SR - br,
+        "auto 1.99 sps: locked {}, contrast {:?}, match {:.5}",
         r0.timing.locked,
-        r0.timing.mirror_ambiguous,
+        r0.timing.eye_contrast,
         match_rate(&r0, br, &truth)
     );
-    assert!(r0.timing.mirror_ambiguous && !r0.timing.locked);
-    // Following the entered (true) Br.
-    assert!(((r0.timing.br_tracked - br) / br).abs() < 1e-4);
-    assert!(w.header().contains(fsk::MIRROR_AMBIGUOUS_MSG));
+    assert_eq!(r0.params.timing_mode(), demod::TimingMode::Phase);
+    assert_eq!(r0.timing.br_tracked, br, "the entered Br");
+    let hd = w.header();
+    assert!(!hd.contains(fsk::MIRROR_AMBIGUOUS_MSG), "{hd}");
+    assert!(!hd.contains("Clock line weak"), "{hd}");
     rig.click(&mut w, rig.auto_box());
     assert!(!w.params.auto_phase);
     rig.settle(&mut w);
     let r1 = w.result.clone().expect("manual result");
     let hd = w.header();
     assert!(!hd.contains(fsk::MIRROR_AMBIGUOUS_MSG), "{hd}");
-    assert!(!hd.contains("Clock line weak"), "{hd}");
     let m1 = match_rate(&r1, br, &truth);
     eprintln!("A off 1.99 sps: match {m1:.5}");
     assert!(m1 >= 0.999, "manual match {m1}");
 }
 
 /// D-1 / D-3: MFSK-4 h 0.3 at 2.5 samples per symbol (Br 3840 at 9600 Hz) in a 4-level
-/// window: auto phase locked on the true Br, symbols right, bits shown.
+/// window: auto phase at the true Br typed in, locked, symbols right, bits shown.
 #[test]
 fn ui_mfsk4_at_two_and_a_half_sps() {
     let (s, p, br, truth, m) = pd(4, 0.3, 2.5, 3000, 23);
-    let mut w = win(&s, &p, 4, br * 1.002, m);
-    // Track: the Br 0.2 % off is found.
-    w.set_track(true);
+    let mut w = win(&s, &p, 4, br, m);
     let mut rig = Rig::new();
     rig.settle(&mut w);
     assert!(w.error.is_none(), "{:?}", w.error);
     let r = w.result.clone().expect("result");
     let mr = match_rate(&r, br, &truth);
     eprintln!(
-        "MFSK-4 2.5 sps: tracked {:.4} (true {br:.4}), locked {}, match {mr:.5}",
-        r.timing.br_tracked, r.timing.locked
+        "MFSK-4 2.5 sps: Br {:.4} (true {br:.4}), locked {}, match {mr:.5}",
+        r.params.br, r.timing.locked
     );
     assert_eq!(r.params.levels, 4);
     assert!(r.timing.locked);
-    assert!(((r.timing.br_tracked - br) / br).abs() < 1e-4);
+    assert_eq!(r.timing.br_tracked, br, "the entered Br");
     assert!(mr >= 0.999, "match {mr}");
     assert!(w.bits().is_some());
 }

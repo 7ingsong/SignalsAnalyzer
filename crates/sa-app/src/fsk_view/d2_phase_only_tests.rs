@@ -1,9 +1,9 @@
 //! D-2 / D-3 / GitHub #43 in the FSK dem window, driven through `FskWin::ui`: the automatic
-//! phase is SA's (phase only at the Br in the box, no Br estimation) and `Track` is off by
-//! default; `Track` tracks the Br, shows it next to the Br box with `Use`, is remembered for
-//! new windows and is unticked with the automatic phase; the level display's colour control
-//! is the sonogram's colour strip (Auto, a drag makes the levels manual, sessions keep them);
-//! rapid Br changes never start a job while a cancelled one is still running.
+//! phase is SA's (phase only at the Br in the box, no Br estimation) and the window has no Br
+//! tracking (no `Track`, no tracked Br, no `Use`; a session saved with the short-lived `Track`
+//! on opens without it); the level display's colour control is the sonogram's colour strip
+//! (Auto, a drag makes the levels manual, sessions keep them); rapid Br changes never start a
+//! job while a cancelled one is still running.
 
 use super::*;
 use crate::ui_kit::harness::Harness;
@@ -87,16 +87,15 @@ fn result(w: &FskWin) -> &FskDemodResult {
     w.result.as_deref().expect("a result")
 }
 
-/// The automatic phase is SA's `A` by default: phase only at the Br in the box (a wrong Br
-/// stays, the tracked Br is not shown); `Track` tracks the Br, shows it with `Use`, and `Use`
-/// copies it into the box; the choice is remembered for new windows; unticking the
-/// automatic phase unticks `Track`, and new windows open without it.
+/// The automatic phase is SA's `A`: phase only at the Br in the box (a wrong Br stays, no
+/// tracked Br anywhere); the window has no `Track` / `Use` controls; `A` adopts the phase at
+/// the entered Br. A session saved with the short-lived `Track` on opens with the automatic
+/// phase at its Br (phase only).
 #[test]
-fn auto_phase_is_phase_only_and_track_tracks_the_br() {
+fn auto_phase_is_phase_only_and_there_is_no_track() {
     let (s, params) = fsk2_pd();
     let mut h = Harness::new();
     crate::tour::set_active(&h.ctx, true);
-    assert!(!remembered_fsk_track(&h.ctx), "off until set");
     // 0.15 % high: 0.6 symbol of drift over the record.
     let wrong = 100.15;
     let mut w = window(1, &s, &params, wrong);
@@ -106,57 +105,40 @@ fn auto_phase_is_phase_only_and_track_tracks_the_br() {
     assert_eq!(r.params.timing_mode(), demod::TimingMode::Phase);
     assert_eq!(r.timing.br_tracked, wrong, "the Br is not estimated");
     assert!(r.timing.eye_contrast.is_some());
-    assert_eq!(w.tracked_br(), None);
-    assert!(crate::tour::find_anchor(&h.ctx, "fsk:Use", None).is_none());
-    assert!(!w.header().contains("Br tracked"));
-    // Track.
-    click_anchor(&mut h, &mut w, "fsk:Track");
-    assert!(w.params.track && w.params.auto_phase);
-    assert!(remembered_fsk_track(&h.ctx), "remembered");
+    assert!(crate::tour::find_anchor(&h.ctx, "fsk:auto", None).is_some());
+    for gone in ["fsk:Track", "fsk:Use"] {
+        assert!(
+            crate::tour::find_anchor(&h.ctx, gone, None).is_none(),
+            "{gone}"
+        );
+    }
+    assert!(!w.header().contains("tracked"), "{}", w.header());
+    assert_eq!(w.params.br, wrong, "the Br box keeps the entered Br");
+    // Unticking the automatic phase: manual at the entered Br.
+    click_anchor(&mut h, &mut w, "fsk:auto");
+    assert!(!w.params.auto_phase && !w.params.track);
     settle(&mut h, &mut w);
-    let r = result(&w);
-    assert_eq!(r.params.timing_mode(), demod::TimingMode::Track);
-    let trk = w.tracked_br().expect("tracked Br");
-    assert!((trk - BR).abs() < 0.02, "tracked {trk}");
-    assert!(w.header().contains("Br tracked"), "{}", w.header());
-    // Use: the tracked Br into the box.
-    click_anchor(&mut h, &mut w, "fsk:Use");
-    assert!(
-        (w.params.br - trk).abs() <= 5e-6,
-        "{} vs {trk}",
-        w.params.br
-    );
-    assert_eq!(w.params.br, (w.params.br * 1e5).round() / 1e5);
-    settle(&mut h, &mut w);
-    assert!((result(&w).params.br - trk).abs() <= 5e-6);
-    // A new window opens with Track on.
-    let mut w2 = window(2, &s, &params, BR);
-    frame(&mut h, &mut w2, Vec::new());
-    assert!(w2.params.track && w2.params.auto_phase);
-    // Unticking the automatic phase unticks Track, also for new windows.
-    click_anchor(&mut h, &mut w2, "fsk:auto");
-    assert!(!w2.params.auto_phase && !w2.params.track);
-    assert!(!remembered_fsk_track(&h.ctx), "follows the window");
-    let mut w4 = window(4, &s, &params, BR);
-    frame(&mut h, &mut w4, Vec::new());
-    assert!(!w4.params.track && w4.params.auto_phase);
-    // Ticking Track again ticks the automatic phase and is remembered.
-    click_anchor(&mut h, &mut w2, "fsk:Track");
-    assert!(w2.params.track && w2.params.auto_phase);
-    assert!(remembered_fsk_track(&h.ctx));
-    // Track off by hand: new windows open without it; sessions keep their own.
-    settle(&mut h, &mut w);
-    click_anchor(&mut h, &mut w, "fsk:Track");
-    assert!(!w.params.track && !remembered_fsk_track(&h.ctx));
+    assert_eq!(result(&w).params.timing_mode(), demod::TimingMode::Manual);
+    assert_eq!(result(&w).params.br, wrong);
+    // A session with `track` on (saved by 0.13.x builds with the Track check box).
     let mut st = w.session_state();
+    st.params.auto_phase = true;
     st.params.track = true;
-    let mut w3 = window(3, &s, &params, BR);
-    w3.restore_session(&st);
-    frame(&mut h, &mut w3, Vec::new());
-    assert!(w3.params.track, "the session's Track");
+    let mut v = serde_json::to_value(&st).unwrap();
+    assert_eq!(v["params"]["track"], serde_json::json!(true));
+    v["params"]["br"] = serde_json::json!(BR);
+    let old: FskState = serde_json::from_value(v).unwrap();
+    let mut w3 = window(3, &s, &params, 77.0);
+    w3.restore_session(&old);
+    settle(&mut h, &mut w3);
+    assert!(w3.params.auto_phase && !w3.params.track, "no Track");
+    let r = result(&w3);
+    assert_eq!(r.params.timing_mode(), demod::TimingMode::Phase);
+    assert_eq!(r.params.br, BR);
+    assert!(!w3.session_state().params.track, "saved again without it");
 }
 
-/// D-2 as in SA: with the automatic phase (no Track) a wrong Br shows in the level display —
+/// D-2 as in SA: with the automatic phase a wrong Br shows in the level display —
 /// the instants run at the entered Br and the decided levels drift — and the right Br
 /// straightens it: the share of point samples between the levels drops.
 #[test]

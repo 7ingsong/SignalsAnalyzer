@@ -106,29 +106,27 @@ fn match_rate(r: &FskDemodResult, br: f64, truth: &[u32]) -> f64 {
     ok as f64 / r.instants.len().max(1) as f64
 }
 
-/// The window demodulates at 2.00001 and 1.7 samples per symbol (auto phase), tracks the true
-/// Br, locked, decisions right; 0.6·Fd exactly runs, 0.6·Fd + ε shows the refusal with no
+/// The window demodulates at 2.00001 and 1.7 samples per symbol (auto phase at the true Br
+/// typed in: the window has no Br tracking), locked, decisions right; 0.6·Fd exactly runs, 0.6·Fd + ε shows the refusal with no
 /// result (also through the screenshot-mode key `br`), and a valid Br afterwards clears it.
 #[test]
 fn window_br_limit_and_two_sps() {
     let mut h = Harness::new();
     for sps in [2.000_01, 1.7] {
         let (s, p, br, truth) = pd_2sps(sps, 3000, 7);
-        let mut w = win(&s, &p, br * 1.0005);
-        // The Br tracking (Track) finds the true Br.
-        w.set_track(true);
+        let mut w = win(&s, &p, br);
         settle(&mut h, &mut w);
         assert!(w.error.is_none(), "sps {sps}: {:?}", w.error);
         let r = w.result.clone().expect("a result");
         let m = match_rate(&r, br, &truth);
         eprintln!(
-            "window sps {sps}: tracked {:.4} (true {br:.4}), locked {}, {} symbols, match {m:.5}",
-            r.timing.br_tracked,
+            "window sps {sps}: Br {:.4} (true {br:.4}), locked {}, {} symbols, match {m:.5}",
+            r.params.br,
             r.timing.locked,
             r.symbols.len()
         );
         assert!(r.timing.locked, "sps {sps}");
-        assert!(((r.timing.br_tracked - br) / br).abs() < 1e-4, "sps {sps}");
+        assert_eq!(r.timing.br_tracked, br, "sps {sps}: the entered Br");
         assert!(m >= 0.999, "sps {sps}: {m}");
     }
     let (s, p, _, _) = pd_2sps(1.7, 2000, 8);
@@ -357,34 +355,4 @@ fn hft_record_at_48k_br_off_by_one_percent() {
         }
     }
     assert!(fails.is_empty(), "{}", fails.join("\n"));
-}
-
-/// D-1: rectangular FSK-2 h 1 at 1.99 samples per symbol (aliased keying, mirror inside the
-/// ±2 % search): the text panel says the Br and its mirror fit alike instead of "Clock line
-/// weak"; at 1.8 samples per symbol (mirror outside the search) neither note.
-#[test]
-fn text_panel_names_the_mirror_ambiguity() {
-    let mut h = Harness::new();
-    let (s, p, br, _) = pd_2sps(1.99, 3000, 11);
-    let mut w = win(&s, &p, br);
-    // The mirror ambiguity is the Br tracking's (Track).
-    w.set_track(true);
-    settle(&mut h, &mut w);
-    let r = w.result.clone().expect("a result");
-    assert!(r.timing.mirror_ambiguous && !r.timing.locked);
-    let hd = w.header();
-    assert!(hd.contains(fsk::MIRROR_AMBIGUOUS_MSG), "{hd}");
-    assert!(!hd.contains("Clock line weak"), "{hd}");
-    let (s, p, br, _) = pd_2sps(1.8, 3000, 11);
-    let mut w = win(&s, &p, br);
-    // The mirror ambiguity is the Br tracking's (Track).
-    w.set_track(true);
-    settle(&mut h, &mut w);
-    let r = w.result.clone().expect("a result");
-    assert!(r.timing.locked && !r.timing.mirror_ambiguous);
-    let hd = w.header();
-    assert!(
-        !hd.contains(fsk::MIRROR_AMBIGUOUS_MSG) && !hd.contains("Clock line weak"),
-        "{hd}"
-    );
 }
