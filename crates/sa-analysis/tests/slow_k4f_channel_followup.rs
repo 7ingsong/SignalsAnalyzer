@@ -264,6 +264,13 @@ fn one_tone_of_an_fsk2_at_0_db_is_no_confident_cw() {
         let r = auto(&make_args(&a));
         println!("seed {seed}: {}", summary(&r));
         no_confident(&r, &[SignalClass::Cw], "FSK-2 0 dB");
+        // The keyed tone stays above the CW bound also on its normalised kurtosis (the QSB
+        // relief of CW_KC_MAX must not let it through).
+        assert!(
+            r.features.kurtosis_normalised > sa_analysis::classify::rules::CW_KC_MAX,
+            "seed {seed}: normalised kurtosis {}",
+            r.features.kurtosis_normalised
+        );
     }
     for sr in ["8000", "9600"] {
         let r = auto(&make(&[

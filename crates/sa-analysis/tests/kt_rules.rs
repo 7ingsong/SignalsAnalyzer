@@ -44,6 +44,10 @@ fn feats() -> Features {
         chirp_share: 0.0,
         chirp_rate_hz_s: None,
         dropout_share: 0.0,
+        line_cluster_share: 0.0,
+        cluster_residual_snr_db: 99.0,
+        sideband_symmetry: 0.0,
+        kurtosis_normalised: 1.0,
     }
 }
 
@@ -73,6 +77,7 @@ fn aof(tones: &[f64]) -> AofSummary {
         min_element_s: None,
         run_p25_s: None,
         tone_run_p90_s: Vec::new(),
+        track_period: None,
         block: 64,
         seconds: 10.0,
     }
@@ -184,6 +189,9 @@ fn msk_h_against_half_the_adp_rate() {
         hump_carrier: None,
         pair_sinc_nulls: false,
         order_lines: Vec::new(),
+        line_share: None,
+        side_pair: None,
+        clock_pair: None,
         verdict: String::new(),
         seconds: 8.0,
     };
@@ -281,6 +289,9 @@ fn confidence_model_invariants_on_random_inputs() {
                 hump_carrier: None,
                 pair_sinc_nulls: false,
                 order_lines: Vec::new(),
+                line_share: None,
+                side_pair: None,
+                clock_pair: None,
                 verdict: String::new(),
                 seconds: 8.0,
             });

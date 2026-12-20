@@ -34,6 +34,10 @@ fn feats() -> Features {
         chirp_share: 0.0,
         chirp_rate_hz_s: None,
         dropout_share: 0.0,
+        line_cluster_share: 0.0,
+        cluster_residual_snr_db: 99.0,
+        sideband_symmetry: 0.0,
+        kurtosis_normalised: 1.0,
     }
 }
 
@@ -63,6 +67,7 @@ fn aof(tones: &[f64]) -> AofSummary {
         min_element_s: None,
         run_p25_s: None,
         tone_run_p90_s: Vec::new(),
+        track_period: None,
         block: 64,
         seconds: 10.0,
     }
@@ -88,6 +93,9 @@ fn xn(n_ary: Option<u32>, msk: bool) -> XnSummary {
         hump_carrier: None,
         pair_sinc_nulls: false,
         order_lines: Vec::new(),
+        line_share: None,
+        side_pair: None,
+        clock_pair: None,
         verdict: String::new(),
         seconds: 8.0,
     }
@@ -1734,7 +1742,7 @@ fn tone_runs_longer_than_adp_symbols_confirm_no_fsk() {
         msk_like: Some((1500.0, 150.0, 1462.5, 1537.5)),
         ..xn(None, false)
     });
-    let p = parameters(SignalClass::Msk, &f, &msk);
+    let p = parameters(SignalClass::Msk, "MSK/GMSK", &f, &msk);
     assert_eq!(p.br, Some(150.0), "{p:?}");
     assert_eq!(p.br_source.as_deref(), Some("X^N line pair"));
     assert_eq!(p.h, Some(0.5), "{p:?}");
@@ -2130,6 +2138,8 @@ fn cw_needs_a_steady_envelope_and_no_second_tone() {
     assert!(r.confidence > GUESS_CAP, "{r:?}");
     let mut keyed = carrier_feats();
     keyed.kurtosis_corrected = 1.25;
+    // A keying raises the normalised kurtosis too (only a slow fading leaves it at 1).
+    keyed.kurtosis_normalised = 1.25;
     let r = cw(&keyed, &Tools::default());
     assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
     assert!(r.evidence.iter().any(|e| e.contains("not steady")), "{r:?}");
@@ -2320,4 +2330,349 @@ fn transition_run_bounds_follow_the_aof_block() {
     assert!((AOF_STEP_SYMBOLS - p.step as f64 / 48.0).abs() < 1e-12);
     assert_eq!(TRANSITION_RUN_CONFIRM_SYMBOLS, 0.35);
     assert_eq!(TRANSITION_RUN_SYMBOLS, 0.5);
+}
+
+/// X^N's X² line of a STANAG 4285-like record (8000 Hz, 2400 Bd): 3.4 % of z²'s power, a
+/// frame comb 9.375 Hz apart 2.4–4.2 dB under the line, its own clock sidelines at ±2400 Hz;
+/// ADP locked on a frame-comb line (1387.5 Bd, Envelope 0.67), which X^N was given.
+fn s4285_xn() -> XnSummary {
+    use crate::classify::SidePair;
+    XnSummary {
+        carrier: Some(1817.72),
+        confidence: Some("medium"),
+        br: Some(1387.5),
+        line_share: Some(0.034),
+        side_pair: Some(SidePair {
+            spacing: 9.375,
+            lower_db: 27.5,
+            upper_db: 29.3,
+            line_db: 31.7,
+        }),
+        clock_pair: Some(SidePair {
+            spacing: 2400.03,
+            lower_db: 23.3,
+            upper_db: 24.5,
+            line_db: 31.7,
+        }),
+        ..xn(Some(2), false)
+    }
+}
+
+fn weak_env_adp(br: f64) -> AdpSummary {
+    let mut a = adp(Some(br), 0.67);
+    a.detector = Some(Detector::Envelope);
+    a
+}
+
+/// The order measured on the equalized symbols (`clear` or not), with the STANAG 4285 probe
+/// found or not.
+fn measured(order: u32, clear: bool, s4285: bool) -> crate::classify::symbol_order::SymbolOrder {
+    use crate::classify::symbol_order::{Moment, OrderReading, SymbolOrder};
+    let r = |m: u32| if m >= order { 0.6 } else { 0.03 };
+    SymbolOrder {
+        reading: OrderReading {
+            symbols: 4200,
+            frame_symbols: Some(256),
+            periodic_positions: 128,
+            moments: [2, 4, 8].iter().map(|&m| Moment { m, r: r(m) }).collect(),
+            order: Some(order),
+            clear,
+            radial_kurtosis: 3.0,
+            ring_split: 0.64,
+            qam_like: false,
+        },
+        br: 2400.03,
+        carrier: 1817.72,
+        mer_db: 14.0,
+        final_carrier_hz: 1817.7,
+        s4285_hits: if s4285 { 20 } else { 0 },
+        s4285_frames: 24,
+        window_start_s: 12.0,
+        window_end_s: 14.1,
+        windows: 8,
+        s4285,
+    }
+}
+
+/// K-4: an X² line flanked by a frame comb, holding a small share of z²'s power, is the line
+/// of periodic symbols: without a measurement of the symbols only the order's lower bound (a
+/// guess, no n-Ary), with X^N's own clock sidelines as Br; the order measured clearly on the
+/// equalized symbols names the PSK and confirms it, whatever the frame length — ADP's clock
+/// on a line of the frame comb (1387.5 Bd = 148 × 9.375 Hz) does not contradict it, a clock
+/// at another rate does.
+#[test]
+fn x2_line_of_periodic_symbols_is_no_bpsk() {
+    let f = feats();
+    let base = Tools {
+        adp: Some(weak_env_adp(1387.5)),
+        harmonics: Some(s4285_xn()),
+        ..Tools::default()
+    };
+    let (ranked, p) = decide(&f, &base);
+    assert_eq!(ranked[0].label, "PSK (n-Ary >= 4)", "{ranked:?}");
+    assert!(ranked[0].confidence <= GUESS_CAP + 1e-9, "{ranked:?}");
+    assert!(!ranked.iter().any(|r| r.label == "BPSK"), "{ranked:?}");
+    assert_eq!(p.n_ary, None);
+    assert!((p.br.unwrap() - 2400.03).abs() < 1e-6, "{p:?}");
+    assert_eq!(p.br_source.as_deref(), Some("X^N clock sidelines"));
+    assert_eq!(p.carrier, Some(1817.72));
+    // A clear 8-PSK on the symbols, the STANAG 4285 probe found: confirmed PSK-8.
+    let t = Tools {
+        symbols: Some(measured(8, true, true)),
+        ..base.clone()
+    };
+    let (ranked, p) = decide(&f, &t);
+    assert_eq!(ranked[0].label, "PSK-8", "{ranked:?}");
+    assert!(ranked[0].confidence > GUESS_CAP, "{ranked:?}");
+    assert!(
+        ranked[0]
+            .evidence
+            .iter()
+            .any(|e| e.contains("STANAG 4285 probe found on 20 of 24 frames")),
+        "{ranked:?}"
+    );
+    assert_eq!(p.n_ary, Some(8));
+    assert_eq!(p.br_source.as_deref(), Some("X^N clock sidelines"));
+    // The same frame comb with QPSK data: QPSK, never PSK-8.
+    let t = Tools {
+        symbols: Some(measured(4, true, false)),
+        ..base.clone()
+    };
+    let (ranked, p) = decide(&f, &t);
+    assert_eq!(ranked[0].label, "QPSK", "{ranked:?}");
+    assert_eq!(p.n_ary, Some(4));
+    assert!(!ranked.iter().any(|r| r.label == "PSK-8"), "{ranked:?}");
+    // No clear order: a guess without n-Ary.
+    let t = Tools {
+        symbols: Some(measured(8, false, false)),
+        ..base.clone()
+    };
+    let (ranked, p) = decide(&f, &t);
+    assert_eq!(ranked[0].label, "PSK (n-Ary >= 4)", "{ranked:?}");
+    assert!(ranked[0].confidence <= GUESS_CAP + 1e-9, "{ranked:?}");
+    assert_eq!(p.n_ary, None);
+    // A strong ADP clock at another rate: the Br is not settled, a guess.
+    let t = Tools {
+        adp: Some(adp(Some(2000.0), 1.0)),
+        symbols: Some(measured(8, true, false)),
+        ..base.clone()
+    };
+    let (ranked, _) = decide(&f, &t);
+    assert_eq!(ranked[0].label, "PSK-8", "{ranked:?}");
+    assert!(ranked[0].confidence <= GUESS_CAP + 1e-9, "{ranked:?}");
+    // A strong ADP clock on a line of the frame comb (148 × 2400.03 / 256): no disagreement.
+    let t = Tools {
+        adp: Some(adp(Some(1387.495), 1.0)),
+        symbols: Some(measured(8, true, false)),
+        ..base.clone()
+    };
+    let (ranked, _) = decide(&f, &t);
+    assert_eq!(ranked[0].label, "PSK-8", "{ranked:?}");
+    assert!(ranked[0].confidence > GUESS_CAP, "{ranked:?}");
+    // Rings in the modulus (16-QAM data under the sync, r₄ 0.36): QAM-like, a guess, no n-Ary.
+    let mut q = measured(4, false, false);
+    q.reading.qam_like = true;
+    q.reading.radial_kurtosis = 2.1;
+    let t = Tools {
+        symbols: Some(q),
+        ..base.clone()
+    };
+    let (ranked, p) = decide(&f, &t);
+    assert_eq!(ranked[0].label, "PSK (n-Ary >= 4)", "{ranked:?}");
+    assert!(ranked[0].confidence <= GUESS_CAP + 1e-9, "{ranked:?}");
+    assert!(
+        ranked[0].evidence.iter().any(|e| e.contains("QAM-like")),
+        "{ranked:?}"
+    );
+    assert_eq!(p.n_ary, None);
+    // ADP's clock agrees with the clock sidelines: confirmed, ADP's Br.
+    let t = Tools {
+        adp: Some(adp(Some(2400.0), 1.0)),
+        harmonics: Some(XnSummary {
+            br: Some(2400.0),
+            ..s4285_xn()
+        }),
+        symbols: Some(measured(8, true, false)),
+        ..Tools::default()
+    };
+    let (ranked, p) = decide(&f, &t);
+    assert_eq!(ranked[0].label, "PSK-8", "{ranked:?}");
+    assert!(ranked[0].confidence > GUESS_CAP, "{ranked:?}");
+    assert_eq!(p.br_source.as_deref(), Some("ADP"));
+    // The symbols measured the line's own order (BPSK data): no periodic reading.
+    let t = Tools {
+        symbols: Some(measured(2, true, false)),
+        ..t
+    };
+    let (ranked, _) = decide(&f, &t);
+    assert_eq!(ranked[0].label, "BPSK", "{ranked:?}");
+}
+
+/// K-4: the frame-comb reading needs all of its evidence — a BPSK's line (most of z²'s
+/// power), sidelines at ±Br (the clock, not a comb) or far under the line, or short bursts
+/// leave the BPSK as it was.
+#[test]
+fn periodic_symbols_need_a_weak_line_and_a_strong_fine_comb() {
+    use crate::classify::SidePair;
+    let f = feats();
+    let base = Tools {
+        adp: Some(adp(Some(2400.0), 1.0)),
+        harmonics: Some(XnSummary {
+            br: Some(2400.0),
+            ..s4285_xn()
+        }),
+        ..Tools::default()
+    };
+    let with = |x: XnSummary| Tools {
+        harmonics: Some(x),
+        ..base.clone()
+    };
+    let x0 = base.harmonics.clone().unwrap();
+    let cases = [
+        // A BPSK's line holds most of z²'s power.
+        with(XnSummary {
+            line_share: Some(0.82),
+            ..x0.clone()
+        }),
+        // The strongest pair is the clock (±Br).
+        with(XnSummary {
+            side_pair: Some(SidePair {
+                spacing: 2400.0,
+                lower_db: 35.0,
+                upper_db: 35.0,
+                line_db: 57.0,
+            }),
+            ..x0.clone()
+        }),
+        // A comb far under the line.
+        with(XnSummary {
+            side_pair: Some(SidePair {
+                spacing: 9.375,
+                lower_db: 15.0,
+                upper_db: 16.0,
+                line_db: 31.7,
+            }),
+            ..x0.clone()
+        }),
+    ];
+    for t in cases {
+        let (ranked, p) = decide(&f, &t);
+        assert_eq!(ranked[0].label, "BPSK", "{ranked:?}");
+        assert_eq!(p.n_ary, Some(2));
+    }
+    let mut bursts = feats();
+    bursts.duty = 0.2;
+    let (ranked, _) = decide(&bursts, &base);
+    assert!(ranked.iter().all(|r| r.label != "PSK-8"), "{ranked:?}");
+}
+
+/// K-4: two AOF tones without a keying clock whose frequency track repeats every 0.5 s are an
+/// analog FM facsimile (confirmed from an autocorrelation of 0.7), the FSK-2 damped; with a
+/// keying clock, or a track that does not repeat, nothing changes.
+#[test]
+fn line_periodic_frequency_track_is_analog_fm() {
+    let f = feats();
+    let fax = |per: Option<(f64, f64)>, a: AdpSummary| Tools {
+        adp: Some(a),
+        aof: Some(AofSummary {
+            counts: vec![800, 8500],
+            good_fraction: 0.73,
+            track_period: per.map(|(period_s, corr)| super::super::TrackPeriod {
+                period_s,
+                corr,
+                half_corr: 0.1,
+            }),
+            ..aof(&[1309.0, 2148.0])
+        }),
+        ..Tools::default()
+    };
+    let (ranked, p) = decide(&f, &fax(Some((0.5, 0.86)), adp(None, 0.0)));
+    assert_eq!(ranked[0].label, "Analog FM (fax-like)", "{ranked:?}");
+    assert!(ranked[0].confidence > GUESS_CAP, "{ranked:?}");
+    assert!(
+        ranked[0]
+            .evidence
+            .iter()
+            .any(|e| e.contains("120 lines per minute")),
+        "{ranked:?}"
+    );
+    assert_eq!(p.tones, vec![1309.0, 2148.0]);
+    assert_eq!(p.shift_hz, Some(839.0));
+    assert_eq!(p.carrier, Some(1728.5));
+    for r in ranked.iter().filter(|r| r.class == SignalClass::Fsk2) {
+        assert!(r.confidence < 0.2, "{ranked:?}");
+    }
+    // A weaker repetition: a guess.
+    let (ranked, _) = decide(&f, &fax(Some((0.5, 0.6)), adp(None, 0.0)));
+    let a = ranked
+        .iter()
+        .find(|r| r.label == "Analog FM (fax-like)")
+        .expect("an FM reading");
+    assert!(a.confidence <= GUESS_CAP + 1e-9, "{ranked:?}");
+    // A keying clock, or no repetition: no FM reading.
+    for t in [
+        fax(Some((0.5, 0.86)), adp(Some(50.0), 1.0)),
+        fax(Some((0.44, 0.1)), adp(None, 0.0)),
+        fax(None, adp(None, 0.0)),
+        // A repetition shorter than an image line (an ITA-2's idle character), or no peak
+        // above half its period.
+        fax(Some((0.15, 0.9)), adp(None, 0.0)),
+        {
+            let mut t = fax(Some((0.5, 0.86)), adp(None, 0.0));
+            if let Some(tp) = t.aof.as_mut().and_then(|a| a.track_period.as_mut()) {
+                tp.half_corr = 0.8;
+            }
+            t
+        },
+    ] {
+        let (ranked, _) = decide(&f, &t);
+        assert!(
+            ranked.iter().all(|r| r.label != "Analog FM (fax-like)"),
+            "{ranked:?}"
+        );
+    }
+}
+
+/// K-4: a carrier under QSB (corrected kurtosis 1.5, its normalised kurtosis 1.0; the fading's
+/// sidebands inside the line's cluster) is a confirmed CW; mirror-symmetric sidebands above
+/// the floor (a lightly modulated AM) withhold the confirmation and give an AM reading.
+#[test]
+fn cw_under_qsb_is_confirmed_and_weak_sidebands_are_am() {
+    let mut qsb = carrier_feats();
+    qsb.strongest_line_share = 0.89;
+    qsb.residual_snr_db = 24.0;
+    qsb.line_cluster_share = 1.0;
+    qsb.cluster_residual_snr_db = -9.0;
+    qsb.kurtosis_corrected = 1.61;
+    qsb.kurtosis_normalised = 0.99;
+    let r = cw(&qsb, &Tools::default());
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
+    let mut am = carrier_feats();
+    am.sideband_symmetry = 0.81;
+    let (ranked, _) = decide(&am, &Tools::default());
+    for r in &ranked {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{ranked:?}");
+    }
+    assert!(
+        ranked
+            .iter()
+            .any(|r| r.label == "Analog (AM)" && r.evidence.iter().any(|e| e.contains("lightly"))),
+        "{ranked:?}"
+    );
+    let r = cw(&am, &Tools::default());
+    assert!(
+        r.evidence
+            .iter()
+            .any(|e| e.contains("mirror-symmetric sidebands")),
+        "{r:?}"
+    );
+}
+
+/// K-4: a leading "unknown" is never above the guess cap (it read 0.50 with no support at all).
+#[test]
+fn leading_unknown_is_at_most_the_guess_cap() {
+    let (ranked, _) = decide(&feats(), &Tools::default());
+    assert_eq!(ranked[0].class, SignalClass::Unknown, "{ranked:?}");
+    assert!(ranked[0].confidence <= GUESS_CAP + 1e-9, "{ranked:?}");
+    assert!(ranked[0].confidence >= UNKNOWN_BELOW, "{ranked:?}");
 }

@@ -31,7 +31,8 @@
 //! `conf = s·(1 − κ·min(1, s_rival/s))` with the rival that costs the most (κ = ½ for an
 //! unrelated class, ¼ for a related one). "Unknown" leads when the best confidence is below
 //! [`UNKNOWN_BELOW`], with at least that confidence so no class
-//! listed after it shows more; otherwise it is listed after the best class with `0.5·(1 − s_best)`.
+//! listed after it shows more, and at most [`GUESS_CAP`] ("unknown" is no confirmed answer);
+//! otherwise it is listed after the best class with `0.5·(1 − s_best)`.
 
 use super::{Features, OfdmParams, OfdmReliability, Parameters, Ranked, SignalClass, Tools};
 use crate::measure::Detector;
@@ -241,12 +242,48 @@ const SECOND_TONE_SHARE: f64 = 0.1;
 /// floor ([`Features::dropout_share`]): an AM carrier keeps its level (synthetic AM speech
 /// 0 %), a keyed carrier does not (the mark tone of an FSK idling on mark 85 % of the time,
 /// alone in the band, 10–15 %).
+///
+/// By design an AM through deep selective fading (an HF path whose carrier fades 12 dB or
+/// more in 3 % of the blocks; the QSB of a carrier at 1 Hz, 90 % deep: 13 %) is therefore
+/// no confirmed AM but a guess (≤ [`GUESS_CAP`]): the envelope cannot tell a deep fade from
+/// keying, and a confident AM of a keyed mark tone is the worse error (K-4).
 pub const AM_DROPOUT_MAX: f64 = 0.03;
 /// K-4: a CW / carrier is confirmed only with a steady envelope, a corrected kurtosis up to
 /// this: a carrier in noise reads 0.96–1.02 (−6…10 dB, 8000–48000 Hz); one tone line of an
 /// FSK-2 at 0 dB that the automatic band isolated (h = 1, 1200 Bd: the tone is there half of
 /// the time) 1.25.
+///
+/// QSB caveat: the corrected kurtosis's blocks last 40 / bandwidth, seconds for a lone
+/// carrier, so a slow fading raises it (a carrier under QSB at 0.2–1 Hz, 50–90 % deep:
+/// 1.20–1.78) and alone it refused such a carrier. The bound therefore applies to the smaller
+/// of it and [`Features::kurtosis_normalised`] (the envelope over its own 0.1 s moving
+/// average: 0.92–1.00 under that QSB, a keyed tone stays high), so only a keying (faster than
+/// 0.1 s) withholds the confirmation; a fading so fast that it modulates within 0.1 s
+/// (flutter of several Hz) still does.
 pub const CW_KC_MAX: f64 = 1.12;
+/// K-4: AOF's frequency track repeating with an image line's period
+/// ([`super::AofSummary::track_period`]) at this autocorrelation or more, two or more AOF tones
+/// (good blocks ≥ 50 %), no ADP clock (< 0.5) and no X^N line: an analog FM (facsimile /
+/// SSTV) reading, when that period is the track's fundamental (at least the shortest image
+/// line of [`super::TRACK_PERIOD_S`]) and a real peak ([`FM_PEAK_MARGIN`]). An FM facsimile
+/// off-air (120 lines per minute) reads 0.86, a synthetic one 0.8–0.9. An ITA-2 idling on a
+/// repeated character repeats too, but every character (0.15 s at 50 Bd, 1.5 stop bits):
+/// its multiples inside the image range are no fundamental.
+pub const FM_TRACK_MIN: f64 = 0.5;
+/// K-4: the analog FM reading needs the fundamental period of the track
+/// ([`super::track_period`]) to stand this much above the autocorrelation at half of it (a
+/// real peak, not the slope of a shorter repetition).
+pub const FM_PEAK_MARGIN: f64 = 0.15;
+/// The label of the analog FM reading.
+pub const FM_LABEL: &str = "Analog FM (fax-like)";
+/// K-4: the analog FM reading is confirmed from this autocorrelation of the frequency track.
+pub const FM_TRACK_CONFIRM: f64 = 0.7;
+/// K-4: FSK-2 / MFSK readings of a frequency track that repeats with an image line's period
+/// are damped by this factor.
+const FM_FSK_DAMP: f64 = 0.3;
+/// K-4: the mirror symmetry of the gated sidebands ([`Features::sideband_symmetry`]) from
+/// which a carrier is modulated (AM): no CW confirmation, an AM reading.
+pub const SIDEBAND_SYMMETRY_MIN: f64 = 0.6;
 /// K-4: X^N's plain-spectrum FSK pair replaces AOF's two tones in the parameters when each line
 /// is within this share of the shift of an AOF tone: an integer-index FSK's tone lines are
 /// exact, AOF's estimates are pulled towards the centre by noise (h = 1 at 0–3 dB: the shift
@@ -719,11 +756,14 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
         });
     // CW.
     {
-        let share = f.strongest_line_share;
+        // The line with its cluster (a slow fading's sidebands, QSB, spread the line over
+        // a few Hz: its peak bin alone left them as a residual).
+        let share = f.strongest_line_share.max(f.line_cluster_share);
+        let residual = f.residual_snr_db.min(f.cluster_residual_snr_db);
         // Unmodulated: what is left without the lines is not above the floor's power.
         let mut s = clamp01((share - 0.5) / 0.4)
             * clamp01((f.snr_db - 3.0) / 6.0)
-            * clamp01((6.0 - f.residual_snr_db) / 6.0);
+            * clamp01((6.0 - residual) / 6.0);
         let mut ev = Vec::new();
         if let Some(l) = f.lines.first() {
             ev.push(format!(
@@ -748,11 +788,24 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 100.0 * sh
             ));
         }
-        let unsteady = kc > CW_KC_MAX;
+        // Steady: the corrected kurtosis, or the one of the envelope normalised by its
+        // moving average (a slow fading, QSB, raises the first, whose blocks are 40 / bandwidth
+        // long — seconds for a carrier —, not the second; a keying raises both).
+        let kn = f.kurtosis_normalised;
+        let unsteady = kc.min(kn) > CW_KC_MAX;
         if unsteady && s > GUESS_CAP {
             ev.push(format!(
-                "the envelope is not steady (corrected kurtosis {kc:.2} > {CW_KC_MAX}): a keyed \
-                 tone (one tone of an FSK in the band), not a carrier"
+                "the envelope is not steady (corrected kurtosis {kc:.2}, normalised {kn:.2} > \
+                 {CW_KC_MAX}): a keyed tone (one tone of an FSK in the band), not a carrier"
+            ));
+        }
+        // Mirror-symmetric sidebands above the floor: a modulated carrier (AM), however light.
+        let sidebands = f.sideband_symmetry >= SIDEBAND_SYMMETRY_MIN;
+        if sidebands && s > 0.0 {
+            ev.push(format!(
+                "mirror-symmetric sidebands above the floor around the line ({:.2}): a \
+                 modulated carrier (AM), not CW",
+                f.sideband_symmetry
             ));
         }
         c.push(Cand {
@@ -760,9 +813,10 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             label: SignalClass::Cw.name().into(),
             support: s.min(0.9),
             evidence: ev,
-            confirmed: (tone_only || (share >= 0.9 && f.residual_snr_db < 3.0))
+            confirmed: (tone_only || (share >= 0.9 && residual < 3.0))
                 && second_tone.is_none()
-                && !unsteady,
+                && !unsteady
+                && !sidebands,
         });
     }
 
@@ -1437,6 +1491,83 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 }
             ));
         }
+        // K-4: the line of a periodic part of the symbols (a sync / probes) does not give the
+        // data's n-Ary: the order measured on the equalized symbols does.
+        let periodic = periodic_reading(f, x, t);
+        let mut periodic_note: Option<String> = None;
+        let mut periodic_ok = false;
+        if let Some(p) = periodic {
+            unsettled.retain(|e| !e.starts_with("ADP: the clock is a weak envelope line"));
+            let br_note = if p.br_from_pair {
+                format!("X^N's own clock sidelines at ±{:.3} Hz", p.br)
+            } else {
+                format!("Br {:.3} Bd", p.br)
+            };
+            let mut note = format!(
+                "X^{n}: the line holds {:.1} % of z^{n}'s power and is flanked by a frame comb \
+                 {:.3} Hz apart (within {:.1} dB of it; {br_note}: {:.1} symbols per frame): \
+                 periodic symbols (a sync / probes) between data of a higher order, n-Ary >= {}",
+                100.0 * x.line_share.unwrap_or(0.0),
+                p.frame_hz,
+                x.side_pair.map_or(0.0, |s| s.below_line_db()),
+                p.frame_symbols,
+                2 * p.n,
+                n = p.n
+            );
+            if let Some(so) = &t.symbols {
+                let rd = &so.reading;
+                note.push_str(&format!(
+                    "; equalized symbols (blind CMA → LMS at {:.3} Bd, {:.1} Hz; {} data symbols, \
+                     {} periodic frame positions dropped): |E[s^M]|/E[|s|^M] = {:.2} / {:.2} / \
+                     {:.2} for M = 2 / 4 / 8 — {}",
+                    so.br,
+                    so.carrier,
+                    rd.symbols,
+                    rd.periodic_positions,
+                    rd.r(2),
+                    rd.r(4),
+                    rd.r(8),
+                    match measured_order(t) {
+                        Some(m) => format!("the data are {}", psk_label(m)),
+                        None if rd.qam_like => format!(
+                            "the modulus has rings (its kurtosis {:.2}, < {} for rings; its \
+                             two-ring split explains {:.2} of its spread, ≥ {} for rings): \
+                             QAM-like, no PSK order and no n-Ary",
+                            rd.radial_kurtosis,
+                            super::symbol_order::RADIAL_KURTOSIS_MIN,
+                            rd.ring_split,
+                            super::symbol_order::RING_SPLIT_MIN
+                        ),
+                        None => "no clear order: the n-Ary is open".into(),
+                    }
+                ));
+                if let Some(fc) = tooth_carrier(t, &p, x.carrier) {
+                    note.push_str(&format!(
+                        "; the demodulator's carrier {fc:.2} Hz replaces X^N's {:.2} Hz (a tooth \
+                         of the frame comb next to the line)",
+                        x.carrier.unwrap_or(0.0)
+                    ));
+                }
+                if so.s4285 {
+                    note.push_str(&format!(
+                        "; the STANAG 4285 probe found on {} of {} frames",
+                        so.s4285_hits, so.s4285_frames
+                    ));
+                }
+            }
+            // Settled by a clear order on the symbols (which a wrong Br or carrier would not
+            // give), unless ADP's clock disagrees with the Br — a line of the frame comb (a
+            // multiple of the frame rate) is no disagreement.
+            let adp_disagrees = adp_conf >= 0.5
+                && !weak_envelope_clock(t)
+                && adp_br.is_some_and(|b| rel_err(b, p.br) > 0.01 && !frame_multiple(b, &p));
+            periodic_ok = measured_order(t).is_some() && !adp_disagrees;
+            if periodic_ok {
+                periodic_note = Some(note);
+            } else {
+                unsettled.push(note);
+            }
+        }
         if let (Some(n), false) = (x.n_ary, qam) {
             let mut base: f64 = match x.confidence {
                 Some("high") => 0.85,
@@ -1449,6 +1580,10 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             // The X⁴ line pair of a π/4 rotation names the modulation: as a medium line.
             if pi4_linear {
                 base = base.max(0.65);
+            }
+            // The order measured on the symbols names it as a medium line would.
+            if periodic.is_some() {
+                base = base.min(0.65);
             }
             // A Gaussian-like envelope (k → 2) is not a single carrier; ADP without any
             // clock weakens the X^N Br.
@@ -1489,10 +1624,13 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                         .into(),
                 );
             }
+            ev.extend(periodic_note.iter().cloned());
             ev.extend(unsettled.iter().cloned());
             c.push(Cand {
                 class: SignalClass::Psk,
-                label: if pi4_linear {
+                label: if let Some(p) = periodic {
+                    p.label(t)
+                } else if pi4_linear {
                     "π/4-DQPSK".into()
                 } else {
                     psk_label(n)
@@ -1501,7 +1639,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 evidence: ev,
                 // An FM comb's tooth off the centre is no PSK carrier; the π/4 line pair
                 // without the hump's carrier leaves the carrier (and so the class) open.
-                confirmed: br_confirmed
+                confirmed: (br_confirmed || periodic_ok)
                     && !fsk_grid_on_carrier
                     && !fsk_pair_on_carrier
                     && !off_centre
@@ -1882,6 +2020,17 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                     100.0 * sh,
                     f.am_symmetry
                 ));
+            } else if sh >= 0.1 && f.sideband_symmetry >= SIDEBAND_SYMMETRY_MIN {
+                // A lightly modulated carrier: its 99 % band is the carrier alone, but the
+                // sidebands stand above the floor on both sides, mirrored.
+                s = s.max(0.5);
+                label = "Analog (AM)";
+                ev.push(format!(
+                    "carrier with {:.0} % of the power and weak mirror-symmetric sidebands above \
+                     the floor ({:.2}): a lightly modulated AM",
+                    100.0 * sh,
+                    f.sideband_symmetry
+                ));
             }
             if s > 0.0 {
                 ev.push(env_ev.clone());
@@ -1910,6 +2059,43 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 confirmed: label == "Analog (AM)" && f.duration_s >= AM_MIN_S && !dropouts,
             });
         }
+    }
+
+    // Analog FM: a facsimile / SSTV whose frequency track repeats with its image lines.
+    if let Some((per, corr, lo, hi)) = fm_image(t) {
+        let mut ev = vec![
+            format!(
+                "AOF: the frequency track repeats every {per:.3} s ({:.0} lines per minute; \
+                 autocorrelation {corr:.2}) between {lo:.1} and {hi:.1} Hz: the lines of an image \
+                 (facsimile / SSTV), not data",
+                60.0 / per
+            ),
+            env_ev.clone(),
+        ];
+        adp_ev(&mut ev);
+        if let Some(b) = adp.and_then(|a| a.burst_rate)
+            && rel_err(b * per, 1.0) <= 0.02
+        {
+            ev.push(format!("ADP: a line rate of {b:.3} Hz"));
+        }
+        // The keying of FSK data does not repeat with a line period: its readings are damped.
+        for x in c
+            .iter_mut()
+            .filter(|x| matches!(x.class, SignalClass::Fsk2 | SignalClass::Mfsk))
+        {
+            x.support *= FM_FSK_DAMP;
+            x.evidence.push(format!(
+                "AOF: the frequency track repeats every {per:.3} s without a keying clock: an \
+                 image's lines (facsimile), not FSK data"
+            ));
+        }
+        c.push(Cand {
+            class: SignalClass::Analog,
+            label: FM_LABEL.into(),
+            support: 0.6 * clamp01((corr - 0.3) / 0.4),
+            evidence: ev,
+            confirmed: corr >= FM_TRACK_CONFIRM,
+        });
     }
 
     // K-4: without a specific confirmation a class is a guess.
@@ -1979,8 +2165,12 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
         // Not leading, it is at most the top class's confidence (the support of a top class
         // the rivals pulled to UNKNOWN_BELOW can leave 0.5·(1 − s) above it): the list stays
         // ordered and the first line is the top class.
+        // Leading, it is never above GUESS_CAP: "unknown" is no confirmed answer (it read
+        // 0.50 when no class had any support, more than a confirmed class may show at 0.46).
         confidence: if unknown_leads {
-            (0.5 * (1.0 - top_support)).max((0.5 - top_conf).max(UNKNOWN_BELOW))
+            (0.5 * (1.0 - top_support))
+                .max((0.5 - top_conf).max(UNKNOWN_BELOW))
+                .min(GUESS_CAP)
         } else {
             (0.5 * (1.0 - top_support)).min(top_conf)
         },
@@ -2009,7 +2199,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
         r.confidence = (r.confidence * 1000.0).round() / 1000.0;
         r.support = (r.support * 1000.0).round() / 1000.0;
     }
-    let params = parameters(ranked[0].class, f, t);
+    let params = parameters(ranked[0].class, &ranked[0].label, f, t);
     (ranked, params)
 }
 
@@ -2159,6 +2349,222 @@ fn unsettled_line(
 
 /// ADP's clock is a weak line of the envelope detector alone (below [`ENVELOPE_CLOCK_MIN`],
 /// not seen by the MFSK clock): it can be a frame comb's line of periodic data.
+/// K-4: the symmetric pair around X^N's line of [`periodic_symbols`] lies at most this far
+/// (× Br) from it: a frame comb, not the clock sidelines (±Br).
+pub const FRAME_COMB_MAX_BR: f64 = 0.05;
+/// K-4: the stronger line of the frame comb's pair within this (dB) of X^N's line (STANAG
+/// 4285, 80 of its 256 symbols a BPSK sync: 2.4–4.2 dB off-air, 4.4–5.8 dB synthetic through
+/// multipath); a frame comb of the cross terms of periodic BPSK data through an echo stays
+/// ≥ 12 dB under the line. Not both: at 10 dB X^N can take a tooth next to the line for it
+/// (a QPSK under a BPSK sync: the carrier one tooth / 2 off, the line on one side, the next
+/// tooth 11 dB under it on the other).
+pub const FRAME_COMB_DB: f64 = 8.0;
+/// K-4: the frame comb's lines stand at least this far (dB) out of the local floor.
+const FRAME_COMB_MIN_DB: f64 = 10.0;
+/// K-4: [`periodic_symbols`] needs X^N's line to hold less than this share of what a line of
+/// every symbol would hold at the in-band SNR ([`FULL_LINE_SHARE`]), times the envelope's duty
+/// (the noise of the off time holds the rest): a modulation whose every symbol has the order's
+/// symmetry puts most of `z^N`'s power into the line (BPSK 0.82–0.92 at 20 dB, RRC and rect;
+/// QPSK's X⁴ 0.31; gated, the duty times that), a periodic part alone does not (STANAG 4285's
+/// X²: 0.025–0.034 off-air at duty 0.54–1, 0.05–0.11 synthetic). 0.3 of the full share is
+/// 0.25 at 20 dB, as the fixed bound it replaces.
+pub const FRAME_LINE_SHARE_MAX: f64 = 0.3;
+/// K-4: [`periodic_symbols`] needs the envelope on for at least this share of the time (short
+/// bursts modulate `z^N` at their own rate).
+const FRAME_MIN_DUTY: f64 = 0.35;
+/// K-4: [`periodic_symbols`] needs X^N's line to hold less than [`FRAME_LINE_SHARE_MAX`]
+/// of the share a line of every symbol would hold at the measured in-band SNR: the noiseless
+/// share of the order ([`FULL_LINE_SHARE`]) times `(S/(S+N))^N` (the noise's power in
+/// `z^N`), times the duty.
+const FULL_LINE_SHARE: [(u32, f64); 2] = [(2, 0.85), (4, 0.31)];
+/// K-4: with a clear order measured on the symbols, the demodulator's carrier replaces X^N's
+/// when they differ by more than this share of a frame-comb tooth (`frame rate / N` in Hz of
+/// the carrier): X^N took a tooth next to the line.
+const CARRIER_TOOTH_SHARE: f64 = 0.5;
+/// K-4: [`periodic_symbols`] is no PSK reading of two or more AOF tones each dwelling at
+/// least this many of the line's symbols (the 90th percentile of its runs): a PSK's
+/// frequency does not dwell (an FSK whose idle characters make a frame comb of X²).
+const FSK_DWELL_SYMBOLS: f64 = 8.0;
+
+/// X^N's chosen line comes from periodic symbols only ([`periodic_symbols`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct PeriodicSymbols {
+    /// The order N of the line.
+    pub n: u32,
+    /// The frame rate (the comb's spacing), Hz.
+    pub frame_hz: f64,
+    /// The Br the comb was measured against, Bd: X^N's own clock sidelines, else X^N's Br,
+    /// else ADP's.
+    pub br: f64,
+    /// The Br is X^N's own clock sidelines ([`super::XnSummary::clock_pair`]).
+    pub br_from_pair: bool,
+    /// Br / frame rate, the symbols per frame.
+    pub frame_symbols: f64,
+}
+
+impl PeriodicSymbols {
+    /// The label: the order measured on the symbols ([`measured_order`]); without a clear one
+    /// only its lower bound.
+    pub fn label(&self, t: &Tools) -> String {
+        match measured_order(t) {
+            Some(m) => psk_label(m),
+            None => format!("PSK (n-Ary >= {})", 2 * self.n),
+        }
+    }
+
+    /// The n-Ary of the report: the order measured on the symbols, else open.
+    pub fn n_ary(&self, t: &Tools) -> Option<u32> {
+        measured_order(t)
+    }
+}
+
+/// The clear order of the data measured on the equalized symbols
+/// ([`super::symbol_order`]), when higher than 2.
+fn measured_order(t: &Tools) -> Option<u32> {
+    t.symbols
+        .as_ref()
+        .and_then(|s| s.reading.clear_order())
+        .filter(|&m| m > 2)
+}
+
+/// `b` is a multiple of the frame rate (within 0.02 of a frame line): a line of the frame
+/// comb. The frame rate is `Br / symbols per frame` with the frame length rounded to whole
+/// symbols (STANAG 4285: 2400.03 / 256 = 9.3751 Hz, ADP's 1387.495 Bd 148.0 of it), not the
+/// comb's measured spacing.
+fn frame_multiple(b: f64, p: &PeriodicSymbols) -> bool {
+    let fs = p.frame_symbols.round();
+    fs >= 1.0 && p.br > 0.0 && {
+        let k = b / (p.br / fs);
+        k >= 0.5 && (k - k.round()).abs() <= 0.02
+    }
+}
+
+/// With a clear order measured on the symbols, the demodulator's carrier when X^N's `xc`
+/// differs from it by more than [`CARRIER_TOOTH_SHARE`] of a comb tooth.
+fn tooth_carrier(t: &Tools, ps: &PeriodicSymbols, xc: Option<f64>) -> Option<f64> {
+    let so = t.symbols.as_ref()?;
+    ps.n_ary(t)?;
+    let fc = xc?;
+    ((so.final_carrier_hz - fc).abs() > CARRIER_TOOTH_SHARE * ps.frame_hz / f64::from(ps.n))
+        .then_some(so.final_carrier_hz)
+}
+
+/// [`periodic_symbols`] unless the symbols measured the line's own order or lower (the data
+/// have the line's symmetry: no periodic part needed).
+pub(super) fn periodic_reading(
+    f: &Features,
+    x: &super::XnSummary,
+    t: &Tools,
+) -> Option<PeriodicSymbols> {
+    let p = periodic_symbols(f, x, t)?;
+    let low = t
+        .symbols
+        .as_ref()
+        .and_then(|s| s.reading.clear_order())
+        .is_some_and(|m| m <= p.n);
+    (!low).then_some(p)
+}
+
+/// K-4: X^N's chosen line of order N = 2 or 4 is the line of a periodic part of the symbols
+/// (a serial-tone modem's sync and probes), not of every symbol. A modulation whose every
+/// symbol has the order's symmetry makes `z^N` constant apart from the clock (BPSK: `z²` = 1
+/// at every symbol): its line holds most of `z^N`'s power and has no neighbours closer than
+/// the clock sidelines ±Br (an RRC pulse is orthogonal to its shifts, so even periodic data
+/// leaves the cross terms without a line next to the carrier). When only some symbols have
+/// the symmetry (STANAG 4285: an 80-symbol BPSK sync in each 256-symbol frame of scrambled
+/// 8-PSK), `z^N` is switched at the frame rate: its line holds a small share
+/// ([`FRAME_LINE_SHARE_MAX`] of a full line's at the SNR, [`FULL_LINE_SHARE`]) and is flanked
+/// by a frame comb as strong as itself ([`FRAME_COMB_DB`]) at a spacing far below Br
+/// ([`FRAME_COMB_MAX_BR`]), on a signal that is mostly on ([`FRAME_MIN_DUTY`]) and is no FSK
+/// ([`FSK_DWELL_SYMBOLS`]). The rest of the symbols then have a higher order, at least 2·N;
+/// which one is measured on the equalized symbols ([`super::symbol_order`]).
+pub(super) fn periodic_symbols(
+    f: &Features,
+    x: &super::XnSummary,
+    t: &Tools,
+) -> Option<PeriodicSymbols> {
+    let n = x
+        .order
+        .filter(|&n| (n == 2 || n == 4) && x.n_ary == Some(n))?;
+    if x.msk_like.is_some() || x.qam_hint || f.duty < FRAME_MIN_DUTY {
+        return None;
+    }
+    let snr = 10f64.powf(f.snr_db.clamp(-30.0, 60.0) / 10.0);
+    let full = FULL_LINE_SHARE
+        .iter()
+        .find(|(k, _)| *k == n)
+        .map_or(0.85, |(_, v)| *v)
+        * (snr / (1.0 + snr)).powi(n as i32);
+    if x.line_share
+        .is_none_or(|s| s >= FRAME_LINE_SHARE_MAX * full * f.duty.min(1.0))
+    {
+        return None;
+    }
+    let sp = x.side_pair?;
+    if sp.weaker_db() < FRAME_COMB_MIN_DB
+        || sp.line_db - sp.lower_db.max(sp.upper_db) > FRAME_COMB_DB
+    {
+        return None;
+    }
+    // X^N's own clock sidelines, unless a strong ADP clock is within 1 % of them (the
+    // sidelines are flanked by the frame comb too, and its tooth can win: 2388 for 2400 Bd
+    // with 12 Hz frames).
+    let adp_strong = t
+        .adp
+        .as_ref()
+        .filter(|a| a.confidence >= 0.5 && !weak_envelope_clock(t))
+        .and_then(|a| a.br);
+    let (br, br_from_pair) = match (x.clock_pair, adp_strong) {
+        (Some(c), Some(b)) if rel_err(b, c.spacing) <= 0.01 => (b, false),
+        (Some(c), _) => (c.spacing, true),
+        (None, _) => (x.br.or(t.adp.as_ref().and_then(|a| a.br))?, false),
+    };
+    if !(br.is_finite() && br > 0.0 && sp.spacing > 0.0 && sp.spacing <= FRAME_COMB_MAX_BR * br) {
+        return None;
+    }
+    // Two AOF tones dwelling for many symbols: an FSK, whose idle characters repeat.
+    let dwelling = t.aof.as_ref().map_or(0, |a| {
+        a.tone_run_p90_s
+            .iter()
+            .flatten()
+            .filter(|&&d| d * br >= FSK_DWELL_SYMBOLS)
+            .count()
+    });
+    if dwelling >= 2 {
+        return None;
+    }
+    Some(PeriodicSymbols {
+        n,
+        frame_hz: sp.spacing,
+        br,
+        br_from_pair,
+        frame_symbols: br / sp.spacing,
+    })
+}
+
+/// The analog FM reading of [`FM_TRACK_MIN`]: `(period s, autocorrelation, lowest and highest
+/// AOF tone Hz)`.
+fn fm_image(t: &Tools) -> Option<(f64, f64, f64, f64)> {
+    let a = t.aof.as_ref()?;
+    let adp_conf = t
+        .adp
+        .as_ref()
+        .filter(|a| a.br.is_some())
+        .map_or(0.0, |a| a.confidence);
+    let tp = a.track_period?;
+    let (per, corr) = (tp.period_s, tp.corr);
+    (a.good_fraction >= 0.5
+        && per >= super::TRACK_PERIOD_S.0
+        && corr >= tp.half_corr + FM_PEAK_MARGIN
+        && a.tones.len() >= 2
+        && adp_conf < 0.5
+        && t.harmonics
+            .as_ref()
+            .is_none_or(|x| x.n_ary.is_none() && x.msk_like.is_none())
+        && corr >= FM_TRACK_MIN)
+        .then(|| (per, corr, a.tones[0], a.tones[a.tones.len() - 1]))
+}
+
 fn weak_envelope_clock(t: &Tools) -> bool {
     t.adp.as_ref().is_some_and(|a| {
         a.br.is_some()
@@ -2378,7 +2784,7 @@ fn on_c4fm_grid(tones: &[f64], o: XnOffset) -> bool {
 }
 
 /// The parameters of the report for the top class.
-fn parameters(class: SignalClass, f: &Features, t: &Tools) -> Parameters {
+fn parameters(class: SignalClass, label: &str, f: &Features, t: &Tools) -> Parameters {
     let mut p = Parameters::default();
     if let Some(a) = t.adp.as_ref().filter(|a| a.br.is_some()) {
         p.br = a.br;
@@ -2423,6 +2829,27 @@ fn parameters(class: SignalClass, f: &Features, t: &Tools) -> Parameters {
                     p.br = None;
                     p.br_confidence = None;
                     p.br_source = None;
+                }
+                // The line of periodic symbols: the n-Ary is the order measured on the
+                // symbols (else open), and X^N's own clock sidelines give the Br when ADP's
+                // clock does not agree with them (a frame comb's line).
+                if let Some(ps) = periodic_reading(f, x, t) {
+                    p.n_ary = ps.n_ary(t);
+                    // X^N's line can be a tooth of the frame comb next to the carrier; the
+                    // demodulator that measured a clear order tracked the carrier itself.
+                    if let Some(fc) = tooth_carrier(t, &ps, p.carrier) {
+                        p.carrier = Some(fc);
+                    }
+                    let adp_agrees = !weak_envelope_clock(t)
+                        && t.adp
+                            .as_ref()
+                            .and_then(|a| a.br.filter(|_| a.confidence >= 0.5))
+                            .is_some_and(|b| rel_err(b, ps.br) <= 0.01);
+                    if ps.br_from_pair && !adp_agrees {
+                        p.br = Some(ps.br);
+                        p.br_confidence = None;
+                        p.br_source = Some("X^N clock sidelines".into());
+                    }
                 }
                 // π/4-DQPSK: the X⁴ "carrier" is Br/8 off the carrier.
                 if let (Some(Pi4::Linear(_) | Pi4::Likely(_)), Some(o)) = (pi4, xn_off) {
@@ -2558,6 +2985,15 @@ fn parameters(class: SignalClass, f: &Features, t: &Tools) -> Parameters {
         SignalClass::Analog => {
             if f.strongest_line_share >= 0.1 {
                 p.carrier = f.lines.first().map(|l| l.freq);
+            }
+            // An analog FM (facsimile): the extreme frequencies (black / white) and their
+            // centre. An AM reading (a carrier with sidebands) keeps its carrier line.
+            if label == FM_LABEL
+                && let Some((_, _, lo, hi)) = fm_image(t)
+            {
+                p.tones = vec![lo, hi];
+                p.shift_hz = Some(hi - lo);
+                p.carrier = Some(0.5 * (lo + hi));
             }
             p.br = None;
             p.br_confidence = None;
