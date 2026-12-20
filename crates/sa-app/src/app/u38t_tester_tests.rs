@@ -1092,7 +1092,7 @@ fn panel_can_be_dragged() {
     let stop0 = r.panel_buttons("Stop")[0];
     let title = r.nodes(accesskit::Role::Label, "Working…")[0];
     // In the frame's 12-point inner margin, left of the busy mark.
-    let from = pos2(title.left() - 40.0, title.center().y);
+    let from = pos2(title.left() - 28.0, title.center().y);
     let to = from + egui::vec2(-150.0, 200.0);
     let btn = |p, pressed| Event::PointerButton {
         pos: p,
