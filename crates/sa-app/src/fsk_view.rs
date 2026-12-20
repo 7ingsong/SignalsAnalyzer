@@ -4319,6 +4319,8 @@ mod u32t_tester_tests;
 mod u34o_tester_tests;
 
 #[cfg(test)]
+mod d2_no_track_tester_tests;
+#[cfg(test)]
 mod d2_phase_only_tests;
 #[cfg(test)]
 mod d2t_tester_tests;
