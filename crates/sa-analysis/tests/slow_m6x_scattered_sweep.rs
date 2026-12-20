@@ -7,7 +7,10 @@
 //! - the pooled search over 10 seeds on five lattices: all detected;
 //! - no false detection over 20 seeds: fixed pilots only, periodic idle data, single-carrier
 //!   QPSK, noise, 20 / 150 channels without pilots at 0 / 10 / 30 dB;
-//! - a gap of data-only carriers in the pilot span, 20 seeds: never marked.
+//! - a gap of data-only carriers in the pilot span, 20 seeds: never marked;
+//! - a short noisy record like ANgazu's HF modem record (285 symbols, 0 dB): the pilot
+//!   carriers inside the reported span kept (≤ 6 dropped over 20 records × 36 carriers;
+//!   with the 0.2 marking floor of ac6e425 alone 18 are dropped, as 2 of 36 on the record).
 
 #[path = "m6x_scattered_common/mod.rs"]
 mod common;
@@ -233,4 +236,31 @@ fn slow_gap_sweep() {
         }
     }
     assert!(fails.is_empty(), "{} records: {fails:#?}", fails.len());
+}
+
+#[test]
+fn slow_short_noisy_record_keeps_in_span_carriers() {
+    let mut dropped = Vec::new();
+    let mut detected = 0;
+    for seed in 0..20u64 {
+        let mut c = Case::hf(285, 700 + seed);
+        c.snr = 0.0;
+        let ch = c.analyse();
+        let Some(s) = ch.scattered.as_ref() else {
+            continue;
+        };
+        detected += 1;
+        let lo = s.carriers.iter().map(|x| x.0).min().unwrap();
+        let hi = s.carriers.iter().map(|x| x.0).max().unwrap();
+        let f = false_carriers(&c, &ch);
+        assert!(f.is_empty(), "seed {seed}: false carriers {f:?}");
+        for b in c.pilot_carriers() {
+            if b > lo && b < hi && !s.carriers.iter().any(|x| x.0 == b) {
+                dropped.push((seed, b));
+            }
+        }
+    }
+    eprintln!("detected {detected}/20, in-span carriers dropped {dropped:?}");
+    assert!(detected >= 19, "detected {detected}/20");
+    assert!(dropped.len() <= 6, "{} dropped: {dropped:?}", dropped.len());
 }

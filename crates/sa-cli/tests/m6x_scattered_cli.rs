@@ -8,7 +8,8 @@
 //! The real records (ANgazu's HF modem record and its segments) are checked by the
 //! `#[ignore]` tests: set `SA_TEST_HFDVL` to the record and / or `SA_TEST_HFDVL_SEGS` to the
 //! segments (separated like `PATH`) and run with `--ignored`. On every one the pattern must
-//! be found, every reported carrier must sit on the lattice at its phase, and the equalised
+//! be found with all 36 pilot carriers of the modem (3 sets × 12), every reported carrier
+//! must sit on the lattice at its phase, and the equalised
 //! constellation of a pilot carrier must leave out its pilot cells.
 
 use std::path::{Path, PathBuf};
@@ -303,7 +304,19 @@ fn check_real(tag: &str, f: &str, extra: &[&str]) {
         "{tag}: {s}"
     );
     let carriers = carriers_on_lattice(tag, &v);
-    assert!(carriers.len() >= 34, "{tag}: {} carriers", carriers.len());
+    // The modem document: 3 sets × 12 = 36 pilot carriers, every other bin, none missing
+    // inside the span (on the record two in-span carriers, contrast 0.19 and 0.15, fell
+    // under the 0.2 marking floor of ac6e425).
+    let bins: Vec<i64> = carriers.iter().map(|c| c.0).collect();
+    let missing: Vec<i64> = (bins[0]..=bins[bins.len() - 1])
+        .step_by(2)
+        .filter(|b| !bins.contains(b))
+        .collect();
+    assert!(
+        carriers.len() == 36 && missing.is_empty(),
+        "{tag}: {} carriers, missing in the span {missing:?}",
+        carriers.len()
+    );
     assert!(
         v["pilot_channel"]["half"].is_u64(),
         "{tag}: {}",
