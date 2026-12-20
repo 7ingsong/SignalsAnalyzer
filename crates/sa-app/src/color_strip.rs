@@ -25,7 +25,9 @@
 //! unit`, with an origin and a power of ten chosen from the raster, so the display values stay
 //! near 100…1000 for f32 and the range floor of [`LevelMap`] never bites) and labels them back
 //! in the signal's units; there is no smooth-drawing option, and the strip widens to its
-//! labels ([`ColorStrip::needed_width`]).
+//! labels ([`ColorStrip::needed_width`]). It starts at [`values_reserve`], wide enough for
+//! the usual labels, so the labels of the first raster do not narrow the raster and start
+//! another raster pass.
 
 use eframe::egui::{self, Align2, Color32, FontId, Id, Rect, Sense, Stroke, pos2, vec2};
 use sa_analysis::levels::Histogram;
@@ -37,6 +39,12 @@ use crate::plot_cursor::{PlotDrag, PlotHit};
 pub const STRIP_W: f32 = 58.0;
 /// Gap between the plot and the strip (points).
 pub const STRIP_GAP: f32 = 4.0;
+/// Worst-case label the VMW strip reserves room for before its first raster
+/// ([`values_reserve`]): a sign and eleven digits — a flat carrier on the finest display unit
+/// (`-1500.00015`, `12000.0012` with a level's extra decimal; the unit's floor is a millionth
+/// of the values' magnitude) or a quiet record of 1e-4 (`0.00031234`). Labels longer than
+/// that (|values| ≥ 1e5 on a flat raster, an axis scrolled far away) still widen the strip.
+const VALUES_LABEL_TEMPLATE: &str = "-00000.00000";
 /// Height of the Auto button (points).
 const AUTO_H: f32 = 18.0;
 /// Pick distance of a line (points).
@@ -267,6 +275,33 @@ pub struct StripResponse {
     pub palette: bool,
 }
 
+/// Width (points) the VMW strip (values mode) takes before its first raster: room for
+/// [`VALUES_LABEL_TEMPLATE`] in the level labels' font, with the margins of
+/// [`ColorStrip::needed_width`]. The display unit and origin, hence the labels, are only known
+/// from the raster; a strip that widened then would narrow the raster and start another
+/// raster pass (V-5 / V-6: one pass when VMW opens).
+pub fn values_reserve(ui: &egui::Ui) -> f32 {
+    let w = ui
+        .painter()
+        .layout_no_wrap(
+            VALUES_LABEL_TEMPLATE.to_owned(),
+            FontId::proportional(LEVEL_FONT),
+            Color32::WHITE,
+        )
+        .size()
+        .x;
+    label_strip_w(w)
+}
+
+/// Strip width for labels `label_w` points wide: the palette column (11 points), the label
+/// and a 5-point margin, at least [`STRIP_W`].
+fn label_strip_w(label_w: f32) -> f32 {
+    (label_w + 16.0).clamp(STRIP_W, 160.0).ceil()
+}
+
+/// Font size of the level labels (the widest labels of the strip).
+const LEVEL_FONT: f32 = 10.0;
+
 /// State of one strip.
 #[derive(Debug, Clone, Default)]
 pub struct ColorStrip {
@@ -298,7 +333,7 @@ impl ColorStrip {
     /// strip keeps [`STRIP_W`].
     pub fn needed_width(&self) -> f32 {
         if self.scale.values {
-            (self.label_w + 16.0).clamp(STRIP_W, 160.0).ceil()
+            label_strip_w(self.label_w)
         } else {
             STRIP_W
         }
@@ -462,7 +497,7 @@ impl ColorStrip {
                     Align2::LEFT_BOTTOM
                 },
                 scale.label(v, step, 1),
-                FontId::proportional(10.0),
+                FontId::proportional(LEVEL_FONT),
                 c,
             );
             label_w = label_w.max(r.width());

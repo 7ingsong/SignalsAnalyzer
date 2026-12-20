@@ -409,14 +409,18 @@ pub struct VmwPanel {
     /// raster's spread leaves [`DISPLAY_BAND`] display units.
     disp: Option<(f32, f64)>,
     strip: ColorStrip,
-    /// Width of the strip (points): it only grows to the labels' need, and goes back to
-    /// [`color_strip::STRIP_W`] when the source or the display unit changes — a width that
-    /// followed every frame's labels would resize the raster, start a new raster job, change
-    /// the labels again …
+    /// Width of the strip (points): at least [`color_strip::values_reserve`] (room for the
+    /// usual labels before the first raster: one raster pass when VMW opens), it only grows
+    /// to the labels' need, and goes back to the reserve when the source or the display unit
+    /// changes — a width that followed every frame's labels would resize the raster, start a
+    /// new raster job, change the labels again …
     strip_w: f32,
     /// The raster whose histogram the strip shows (its key), `None` after `disp` changed.
     strip_key: Option<RasterView>,
     job: Option<JobHandle<Raster>>,
+    /// Raster jobs started (tests: one pass when VMW opens, V-6).
+    #[cfg(test)]
+    raster_jobs: u32,
     /// What the running raster job computes (a stale one is cancelled, V-11).
     job_key: Option<(RasterView, f32)>,
     /// A cancelled raster job that has not ended yet: no new raster job starts before it
@@ -695,6 +699,8 @@ impl VmwPanel {
             strip_w: color_strip::STRIP_W,
             strip_key: None,
             job: None,
+            #[cfg(test)]
+            raster_jobs: 0,
             job_key: None,
             stale_job: None,
             raster: None,
@@ -1072,7 +1078,9 @@ impl VmwPanel {
             }
         }
         if w.zoom_x != 1.0 || w.pan_x != 0.0 {
-            let anchor = f64::from((p.x - rect.left()) / rect.width().max(1.0));
+            // As in [`Self::line_offset`] (f64 division): the offset under the pointer stays
+            // to f64 precision while zooming, whatever the raster's width.
+            let anchor = f64::from(p.x - rect.left()) / f64::from(rect.width().max(1.0));
             let wh = crate::plot_util::Wheel {
                 pan: w.pan_x,
                 zoom_x: w.zoom_x,
@@ -1597,8 +1605,13 @@ impl VmwPanel {
             egui::vec2(avail.x.max(200.0), (avail.y - bottom_h).max(120.0)),
             Sense::hover(),
         );
-        // The strip widens to its labels (values mode), never narrower (no resize loop).
-        self.strip_w = self.strip_w.max(self.strip.needed_width());
+        // The strip starts wide enough for the usual labels (one raster pass when VMW opens,
+        // whatever display unit the first raster brings) and widens to longer labels, never
+        // narrower (no resize loop).
+        self.strip_w = self
+            .strip_w
+            .max(color_strip::values_reserve(ui))
+            .max(self.strip.needed_width());
         let strip_w = self.strip_w + color_strip::STRIP_GAP;
         // V-10: the Y scale (row times) left of the raster, the X scale (offset in the
         // line) under it, above the bottom scroll bar.
@@ -2389,6 +2402,10 @@ impl VmwPanel {
         {
             let sr = self.sr;
             self.job_key = Some((key, rh));
+            #[cfg(test)]
+            {
+                self.raster_jobs += 1;
+            }
             self.job = Some(sa_jobs::spawn("VMW raster", move |ctx| {
                 let prog = crate::loader::job_progress(ctx, 1.0);
                 let values = vmw::raster_view(&x, sr, &key, &prog).ok_or(sa_jobs::Cancelled)?;
@@ -3598,7 +3615,8 @@ mod tests {
 
     /// V-6 review: a flat raster far from zero (|z| of a clean FSK at 1.0 ± 1e-7, a steady
     /// carrier at 5) with the strip zoomed in: display values stay small (origin at the
-    /// median), the strip draws (no endless tick loop), even on an axis at 1e8.
+    /// median), the strip draws (no endless tick loop), even on an axis at 1e8. Opening builds
+    /// one raster (the strip does not widen to the first raster's labels).
     #[test]
     fn v6_flat_raster_far_from_zero() {
         for c in [1.0f32, 5.0, 1500.0] {
@@ -3609,6 +3627,18 @@ mod tests {
             let mut p = VmwPanel::new(1, &s, 0, Some(0.02), 0.0);
             let mut h = Harness::new();
             settle(&mut h, &mut p, None, VmwMarkers::default());
+            // One raster pass when VMW opens: the strip reserved room for these labels, the
+            // display unit chosen from the raster does not widen it.
+            let w_open = p.strip_w;
+            for _ in 0..4 {
+                h.frame(Vec::new(), &mut |ui| {
+                    p.ui(ui, None, VmwMarkers::default(), true);
+                });
+            }
+            assert!(p.is_settled(), "{c}: no new view after opening");
+            assert_eq!(p.raster_jobs, 1, "{c}: raster jobs when VMW opens");
+            assert_eq!(p.strip_w, w_open, "{c}: strip width when VMW opens");
+            assert!(w_open >= p.strip.needed_width(), "{c}: labels fit");
             let (k, o) = p.disp.unwrap();
             assert!(
                 (o - f64::from(c)).abs() <= f64::from(c) * 1e-6,
@@ -3635,8 +3665,9 @@ mod tests {
                 }
             }
             assert!(p.strip.needed_width() >= color_strip::STRIP_W);
-            // The width settles (it only grows, a few steps at most): then more frames do not
-            // resize the raster or start a new job.
+            // The axis scrolled to 1e8 has longer labels: the strip widens to them (it only
+            // grows, a few steps at most), then more frames do not resize the raster or start
+            // a new job.
             let mut grows = 0;
             loop {
                 let w = p.strip_w;
@@ -3803,3 +3834,5 @@ mod u34o_tester_tests;
 mod u34t_tester_tests;
 #[cfg(test)]
 mod v11_39_tester_tests;
+#[cfg(test)]
+mod v6_one_pass_tests;

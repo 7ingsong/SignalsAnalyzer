@@ -633,7 +633,9 @@ pub fn nav_range(
         hi = lo + span;
         (lo, hi) = clamp_range((lo, hi), full, min_span);
     }
-    if w.pan != 0.0 {
+    // A pan of the full view does nothing (shifting it and clamping back could round its
+    // ends off 0 / 1 by an ulp).
+    if w.pan != 0.0 && hi - lo < (full.1 - full.0).abs() {
         let d = -f64::from(w.pan) / f64::from(width.max(1.0)) * (hi - lo);
         (lo, hi) = clamp_range((lo + d, hi + d), full, min_span);
     }
@@ -962,6 +964,15 @@ mod tests {
             nav_range((5.0, 15.0), full, 1.0, &w, 0.5, 100.0),
             (0.0, 10.0)
         );
+        // The full view stays exactly the full view, whatever the plot's width (VMW's X).
+        for px in [1434.0, 1437.0, 1454.0] {
+            for p in [-3000.0, 3000.0, -0.3] {
+                assert_eq!(
+                    nav_range((0.0, 1.0), (0.0, 1.0), 1e-3, &pan(p), 0.5, px),
+                    (0.0, 1.0)
+                );
+            }
+        }
         // Zoom in ×2 around the pointer at 1/4 of the width: 42.5 stays at 1/4.
         let z = |f: f64| Wheel {
             zoom_x: f,
