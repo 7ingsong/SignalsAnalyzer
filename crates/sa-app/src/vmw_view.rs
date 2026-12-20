@@ -1101,14 +1101,21 @@ impl VmwPanel {
         }
     }
 
-    /// No job running and the image matches the settings.
+    /// No job running and the image matches the settings: the raster is the one of the view
+    /// drawn last (its key and row height). A cancelled job that just drained leaves the
+    /// raster of an older view until the next frame starts the job of the current one; that
+    /// is not settled.
     pub fn is_settled(&mut self) -> bool {
         self.poll();
+        let rh = self.row_h();
         self.src_job.is_none()
             && self.job.is_none()
             && self.stale_job.is_none()
             && self.align_job.is_none()
-            && self.raster.is_some()
+            && self
+                .raster
+                .as_ref()
+                .is_some_and(|r| self.view_key.is_none_or(|k| k == r.key) && r.row_h == rh)
     }
 
     /// Screenshot mode settings (`period` ms, `step`, `rows` px, `start` s, `detune` fraction,
@@ -3701,6 +3708,40 @@ mod tests {
             settle_again(&mut h, &mut p);
             assert_eq!(p.disp.unwrap().0, first.0);
         }
+    }
+
+    /// V-6 / V-17 tests: a job cancelled for a newer view that has drained leaves the old
+    /// raster and no job until the next frame starts the current view's job; that is not
+    /// settled (a settled check there let tests and the screenshot mode see the old raster).
+    #[test]
+    fn not_settled_after_a_drained_stale_job() {
+        let s = keyed(40_000);
+        let mut p = VmwPanel::new(1, &s, 0, Some(0.02), 0.0);
+        let mut h = Harness::new();
+        let marks = VmwMarkers::default();
+        settle(&mut h, &mut p, None, marks);
+        let old = p.raster.as_ref().unwrap().key;
+        p.apply_kv("start", "2");
+        h.frame(Vec::new(), &mut |ui| {
+            p.ui(ui, None, marks, true);
+        });
+        // As in `raster_view` when the view changed while the job ran: cancelled, drained.
+        let j = p.job.take().expect("a job for the new view");
+        j.cancel();
+        p.job_key = None;
+        let t0 = std::time::Instant::now();
+        while !j.is_finished() {
+            assert!(t0.elapsed().as_secs() < 30, "cancelled job");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        p.stale_job = Some(j);
+        assert_eq!(p.raster.as_ref().unwrap().key, old);
+        assert!(!p.is_settled(), "the old view's raster");
+        assert!(p.stale_job.is_none() && p.job.is_none());
+        settle(&mut h, &mut p, None, marks);
+        let r = p.raster.as_ref().unwrap();
+        assert_eq!(Some(r.key), p.view_key);
+        assert_eq!(r.key.start_s, 2.0);
     }
 
     #[test]
