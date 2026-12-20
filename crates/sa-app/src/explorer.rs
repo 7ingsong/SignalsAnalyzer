@@ -323,6 +323,10 @@ pub struct Entry {
     pub kind: String,
     /// A signal file (WAV by header, or a data extension).
     pub signal: bool,
+    /// Not a regular file nor a folder (a FIFO, socket or device) or not stat-able: never
+    /// opened — no header sniff, no preview, not selectable (`open` of a FIFO without a
+    /// writer blocks for ever).
+    pub special: bool,
 }
 
 /// Type column of a file: WAV by its RIFF header whatever the extension (as SA), SDR data
@@ -357,7 +361,13 @@ pub fn file_kind(path: &Path) -> (String, bool) {
     (ext, audio)
 }
 
+/// Type column of an entry that is not opened ([`Entry::special`]).
+pub const SPECIAL_KIND: &str = "Special";
+
 /// List `dir`: folders first, then files, by name (case-insensitive); hidden entries skipped.
+/// Only regular files are opened (the WAV header sniff): FIFOs, sockets and devices (the
+/// test runner's debugger pipes in the temp folder, `/dev`) and entries whose metadata cannot
+/// be read are listed as [`SPECIAL_KIND`] without touching them, so the listing always ends.
 pub fn list_dir(dir: &Path, cancel: &dyn Fn() -> bool) -> Result<Vec<Entry>, String> {
     let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut out = Vec::new();
@@ -373,8 +383,11 @@ pub fn list_dir(dir: &Path, cancel: &dyn Fn() -> bool) -> Result<Vec<Entry>, Str
         // Follow symlinks (folders' links count as folders).
         let md = std::fs::metadata(&path).ok();
         let is_dir = md.as_ref().is_some_and(|m| m.is_dir());
+        let special = !is_dir && !md.as_ref().is_some_and(|m| m.is_file());
         let (kind, signal) = if is_dir {
             ("Folder".to_string(), false)
+        } else if special {
+            (SPECIAL_KIND.to_string(), false)
         } else {
             file_kind(&path)
         };
@@ -387,6 +400,7 @@ pub fn list_dir(dir: &Path, cancel: &dyn Fn() -> bool) -> Result<Vec<Entry>, Str
             modified: md.and_then(|m| m.modified().ok()),
             kind,
             signal,
+            special,
         });
     }
     out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.lower.cmp(&b.lower)));
@@ -455,6 +469,7 @@ pub fn volume_entries(v: &[Volume]) -> Vec<Entry> {
             modified: None,
             kind: x.kind.label().to_string(),
             signal: false,
+            special: false,
         })
         .collect()
 }
@@ -679,7 +694,9 @@ impl Explorer {
         match self.dir.parent() {
             Some(p) => self.go(p.to_path_buf()),
             None => {
-                self.pc_selected = Some(self.dir.clone());
+                // The volumes are listed in the plain form (`C:\`): a verbatim root
+                // (`\\?\C:\`, from a canonical path) is highlighted as that drive.
+                self.pc_selected = Some(crate::recent::plain(self.dir.clone()));
                 self.go(PathBuf::new());
             }
         }
@@ -1223,7 +1240,7 @@ impl Explorer {
         // Fast search: the first match becomes the selection.
         if !self.search.trim().is_empty()
             && !rows.iter().any(|e| Some(&e.path) == self.selected.as_ref())
-            && let Some(first) = rows.iter().find(|e| !e.is_dir)
+            && let Some(first) = rows.iter().find(|e| !e.is_dir && !e.special)
         {
             self.select(first.path.clone());
         }
@@ -1322,13 +1339,13 @@ impl Explorer {
                             .text(pos, align, t, font.clone(), color);
                         x += cw;
                     }
-                    if resp.hovered() && !e.is_dir {
+                    if resp.hovered() && !e.is_dir && !e.special {
                         hovered_now = Some(e.path.clone());
                     }
                     if resp.clicked() {
                         if at_pc {
                             self.pc_selected = Some(e.path.clone());
-                        } else if e.is_dir {
+                        } else if e.is_dir || e.special {
                             self.selected = None;
                         } else {
                             self.select(e.path.clone());
@@ -1337,7 +1354,7 @@ impl Explorer {
                     if resp.double_clicked() {
                         if e.is_dir {
                             enter_dir = Some(e.path.clone());
-                        } else {
+                        } else if !e.special {
                             self.select(e.path.clone());
                             action = self.choice();
                         }
@@ -1405,7 +1422,11 @@ impl Explorer {
             return action;
         }
         if (up || down) && !ui.ctx().egui_wants_keyboard_input() {
-            let files: Vec<&Entry> = rows.iter().copied().filter(|e| !e.is_dir).collect();
+            let files: Vec<&Entry> = rows
+                .iter()
+                .copied()
+                .filter(|e| !e.is_dir && !e.special)
+                .collect();
             let cur = files
                 .iter()
                 .position(|e| Some(&e.path) == self.selected.as_ref());
@@ -2176,6 +2197,71 @@ mod tests {
         assert!(!pv.whole);
         assert_eq!(pv.total_frames, (3u64 << 30) / 4);
         assert!(t0.elapsed() < Duration::from_secs(10));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// U-37 / F-1: a FIFO (the CI runner's debugger pipes live in the temp folder) is listed
+    /// without being opened — `open` of a FIFO without a writer never returns, which left the
+    /// listing of the temp folder busy for ever. Its row is `Special`, not a signal, and the
+    /// arrows / fast search never select it (no preview, no probe on Ok).
+    #[cfg(unix)]
+    #[test]
+    fn fifo_is_listed_without_opening_it() {
+        let d = tmp("fifo");
+        let fifo = d.join("a_pipe.wav");
+        let st = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(st.success(), "mkfifo");
+        let s = sa_gen::tone(8000.0, 100, 100.0, 0.5, 0.0);
+        let wav = d.join("b.wav");
+        sa_io::write_wav_file(&wav, &s, 8000.0, sa_io::WavSampleFormat::Pcm16).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dd = d.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(list_dir(&dd, &|| false));
+        });
+        let v = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("list_dir blocked on the FIFO")
+            .unwrap();
+        let names: Vec<&str> = v.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["a_pipe.wav", "b.wav"]);
+        assert_eq!(v[0].kind, SPECIAL_KIND);
+        assert!(v[0].special && !v[0].signal && !v[0].is_dir);
+        assert_eq!(v[1].kind, "wav");
+        assert!(!v[1].special && v[1].signal);
+        let shown: Vec<&str> = filter_entries(&v, "", true)
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(shown, ["b.wav"], "wav & data leaves the FIFO out");
+        // The explorer: the listing ends; ArrowDown and the fast search skip the FIFO.
+        let mut ex = Explorer::new(false);
+        let mut h = crate::ui_kit::harness::Harness::new();
+        ex.show();
+        ex.go(d.clone());
+        let settle = |h: &mut crate::ui_kit::harness::Harness, ex: &mut Explorer| {
+            wait(|| {
+                h.frame(Vec::new(), &mut |ui| {
+                    let _ = ex.ui(ui.ctx());
+                });
+                (!ex.busy()).then_some(())
+            })
+        };
+        settle(&mut h, &mut ex);
+        assert_eq!(ex.entries.len(), 2);
+        ex.signals_only = false;
+        h.key(egui::Key::ArrowDown, &mut |ui| {
+            let _ = ex.ui(ui.ctx());
+        });
+        settle(&mut h, &mut ex);
+        assert_eq!(ex.selected.as_ref(), Some(&wav), "ArrowDown: the WAV");
+        ex.selected = None;
+        ex.search = "pipe".into();
+        settle(&mut h, &mut ex);
+        assert_eq!(ex.selected, None, "the search does not select the FIFO");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
