@@ -10,7 +10,8 @@
 //! - a gap of data-only carriers in the pilot span, 20 seeds: never marked;
 //! - a short noisy record like ANgazu's HF modem record (285 symbols, 0 dB): the pilot
 //!   carriers inside the reported span kept (≤ 6 dropped over 20 records × 36 carriers;
-//!   with the 0.2 marking floor of ac6e425 alone 18 are dropped, as 2 of 36 on the record).
+//!   before the lattice bins left out of the channels by the occupancy test were tried, 18
+//!   were dropped, all of them such bins).
 
 #[path = "m6x_scattered_common/mod.rs"]
 mod common;

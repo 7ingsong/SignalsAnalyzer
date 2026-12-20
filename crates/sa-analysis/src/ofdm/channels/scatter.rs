@@ -17,7 +17,12 @@
 //! coherence of the carrier's symbols of phase s), less a noise allowance of 3σ₀ per carrier
 //! (σ₀ the standard deviation of the coherence of n − 1 random phase products), so that a
 //! lattice with non-pilot carriers in it loses. Only the lattice's carriers whose contrast
-//! exceeds max(3σ₀, 0.2) are marked (a data carrier in a gap of the pilots is not). The
+//! exceeds max(3σ₀, 0.2) are marked (a data carrier in a gap of the pilots is not), and a
+//! single carrier between two marked lattice neighbours whose lattice phase is its most
+//! coherent one (≥ 0.35) by more than 3σ₀ ([`bridge_weak`]: a faded pilot carrier of a short
+//! noisy record); lattice bins of the span that the occupancy test left out of the channels
+//! are marked when they pass the max(3σ₀, 0.2) test (never bridged, never used to find or
+//! accept the lattice). The
 //! best lattice is accepted when it marks at least max(4, 10 % of the channels) carriers and,
 //! over its span, the mean pilot coherence is ≥ 0.35, ≥ 70 % of them have their highest coherence
 //! at the lattice's phase, the mean contrast is ≥ 0.15 and both the mean pilot coherence over
@@ -100,12 +105,60 @@ pub(super) fn mark_floor(n: usize) -> f64 {
 }
 
 /// 3σ₀ of [`mark_floor`]: the noise allowance per carrier of the lattice score.
-fn noise_allowance(n: usize) -> f64 {
+pub(super) fn noise_allowance(n: usize) -> f64 {
     3.0 * ((4.0 - PI) / (4.0 * (n.max(2) - 1) as f64)).sqrt()
 }
 
 /// Absolute floor of [`mark_floor`].
 const MARK_MIN_CONTRAST: f64 = 0.2;
+
+/// Longest run of weak lattice carriers that [`bridge_weak`] marks between two marked ones.
+const BRIDGE_MAX_RUN: usize = 1;
+
+/// Smallest lag-p coherence of the lattice phase of a carrier marked by [`bridge_weak`] (a
+/// data carrier's is about √(π/(4(n−1))) ± √((4−π)/(4(n−1))): 0.09 ± 0.05 at n = 95).
+pub(super) const BRIDGE_MIN_COHERENCE: f64 = LATTICE_MIN_COHERENCE;
+
+/// O-43 bridging of weak in-span pilot carriers on short noisy records. `members`: the
+/// lattice carriers `(bin, contrast, eligible)` in bin order — eligible: a channel (not a
+/// bin the occupancy test left out) whose lattice phase is its most coherent one, with a
+/// coherence ≥ [`BRIDGE_MIN_COHERENCE`]; `step` the lattice's carrier step, `marked` (same
+/// order) the carriers that passed the marking floor ([`mark_floor`]). A run of at most
+/// [`BRIDGE_MAX_RUN`] consecutive unmarked eligible carriers whose contrast exceeds the
+/// noise allowance 3σ₀ (`tau`) is marked when the lattice carriers next to the run on both
+/// sides (`step` bins away) are marked: a pilot carrier with a contrast between 3σ₀ and 0.2
+/// inside a run of pilots is kept (the real HF modem record: contrast 0.19 and 0.15, 3σ₀ =
+/// 0.14), a data carrier in a gap of the pilots (its neighbours unmarked, or the gap wider
+/// than the run) is not. Only the marks of the floor bound a run (no chaining).
+pub(super) fn bridge_weak(members: &[(i64, f64, bool)], step: i64, tau: f64, marked: &mut [bool]) {
+    let base = marked.to_vec();
+    let n = members.len();
+    let mut i = 0;
+    while i < n {
+        if base[i] {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < n && !base[j] {
+            j += 1;
+        }
+        // Run i..j of unmarked carriers, bounded by marked i − 1 and j.
+        let run = j - i;
+        let bounded = i > 0
+            && j < n
+            && members[i].0 - members[i - 1].0 == step
+            && members[j].0 - members[j - 1].0 == step
+            && members[i..j].windows(2).all(|w| w[1].0 - w[0].0 == step);
+        if bounded
+            && run <= BRIDGE_MAX_RUN
+            && members[i..j].iter().all(|&(_, x, top)| top && x > tau)
+        {
+            marked[i..j].iter_mut().for_each(|m| *m = true);
+        }
+        i = j;
+    }
+}
 
 /// Inverse of `a` modulo `p` (`None` when not coprime).
 fn inv_mod(a: i64, p: i64) -> Option<i64> {
@@ -265,10 +318,13 @@ fn window_mean(ks: &[usize], pre: &[C64], j: usize, half: usize, skip: bool) -> 
 impl ChannelAnalysis {
     /// O-43 pooled lattice search over the candidate carriers `cand` (unit values, see the
     /// module docs); `need`: fewest carriers. Returns the scattered pilots and the lattice
-    /// carriers that are continuous pilots.
+    /// carriers that are continuous pilots. `holes`: bins between the channels that the
+    /// occupancy test left out; marked inside the pilots' span by the same tests as `cand`
+    /// (not used to find or accept the lattice).
     pub(super) fn search_lattice(
         &self,
         cand: &[(i64, Vec<C64>)],
+        holes: &[(i64, Vec<C64>)],
         need: usize,
     ) -> Option<(ScatteredPilots, Vec<Pilot>)> {
         if cand.len() < need.max(2) {
@@ -359,10 +415,64 @@ impl ChannelAnalysis {
             // carriers that stand out (a data carrier in a gap of the pilots is not marked).
             let members = &all[ta..tb];
             let floor = mark_floor(n);
-            let marked: Vec<usize> = members
+            // (bin, contrast, most coherent at the lattice phase, phase, coherence, member
+            // index or None for a hole), in bin order.
+            let contrast = |c: &[f64], s: usize| {
+                (
+                    c[s] - (c.iter().sum::<f64>() - c[s]) / (p - 1) as f64,
+                    (0..p).all(|t| t == s || c[t] < c[s]),
+                )
+            };
+            let mut span: Vec<(i64, f64, bool, usize, f64, Option<usize>)> = members
                 .iter()
-                .filter(|m| xs(m) > floor)
-                .map(|m| m.0)
+                .map(|&(i, s)| {
+                    let (x, top) = contrast(&cs[i], s);
+                    (cand[i].0, x, top, s, cs[i][s], Some(i))
+                })
+                .collect();
+            if let (Some(&(ia, _)), Some(&(ib, _))) = (members.first(), members.last()) {
+                for (b, w) in holes {
+                    if *b <= cand[ia].0 || *b >= cand[ib].0 || (b - r).rem_euclid(g) != 0 {
+                        continue;
+                    }
+                    let s = (s0 + sigma * (b - r).div_euclid(g)).rem_euclid(pi) as usize;
+                    let c: Vec<f64> = (0..p)
+                        .map(|t| {
+                            let sub: Vec<C64> = w.iter().skip(t).step_by(p).copied().collect();
+                            lag_coherence(&sub, 1).0
+                        })
+                        .collect();
+                    let (x, top) = contrast(&c, s);
+                    span.push((*b, x, top, s, c[s], None));
+                }
+                span.sort_by_key(|m| m.0);
+            }
+            let mut mk: Vec<bool> = span
+                .iter()
+                .map(|m| (m.5.is_some() || m.2) && m.1 > floor)
+                .collect();
+            // Bridged only channels whose lattice phase is coherent enough for a pilot.
+            let info: Vec<(i64, f64, bool)> = span
+                .iter()
+                .map(|m| {
+                    (
+                        m.0,
+                        m.1,
+                        m.2 && m.5.is_some() && m.4 >= BRIDGE_MIN_COHERENCE,
+                    )
+                })
+                .collect();
+            bridge_weak(&info, g, tau, &mut mk);
+            let marked: Vec<usize> = span
+                .iter()
+                .zip(&mk)
+                .filter_map(|(m, k)| if *k { m.5 } else { None })
+                .collect();
+            let marked_holes: Vec<(i64, usize, f64)> = span
+                .iter()
+                .zip(&mk)
+                .filter(|(m, k)| **k && m.5.is_none())
+                .map(|(m, _)| (m.0, m.3, m.4))
                 .collect();
             let nm = members.len();
             if marked.len() < need.max(LATTICE_MIN_CARRIERS) {
@@ -424,6 +534,11 @@ impl ChannelAnalysis {
                 carriers.push((*b, s));
                 coh.push(cs[i][s]);
             }
+            for &(b, s, c) in &marked_holes {
+                carriers.push((b, s));
+                coh.push(c);
+            }
+            carriers.sort_unstable();
             if carriers.len() < need {
                 continue;
             }
@@ -733,5 +848,38 @@ mod tests {
             assert_eq!(l.phase_of(b, 3), Some(s), "bin {b}");
             assert_eq!(l.phase_of(b + 1, 3), None, "bin {}", b + 1);
         }
+    }
+
+    #[test]
+    fn bridge_weak_marks_single_weak_carrier_between_marked_ones() {
+        // Bins 8, 10, …, 22; 14 weak (0.15 > τ = 0.14), 18 below τ.
+        let x = [0.3, 0.3, 0.3, 0.15, 0.3, 0.1, 0.3, 0.3];
+        let m: Vec<(i64, f64, bool)> = (0..8).map(|i| (8 + 2 * i as i64, x[i], true)).collect();
+        let mut mk: Vec<bool> = x.iter().map(|&v| v > 0.2).collect();
+        bridge_weak(&m, 2, 0.14, &mut mk);
+        assert_eq!(mk, [true, true, true, true, true, false, true, true]);
+        // Not eligible (not most coherent at the lattice phase, or a hole): not marked.
+        let mut m2 = m.clone();
+        m2[3].2 = false;
+        let mut mk: Vec<bool> = x.iter().map(|&v| v > 0.2).collect();
+        bridge_weak(&m2, 2, 0.14, &mut mk);
+        assert!(!mk[3]);
+    }
+
+    #[test]
+    fn bridge_weak_leaves_gaps_and_ends() {
+        let tau = 0.14;
+        let floor = 0.2;
+        // A run of two weak carriers (a gap) and a weak carrier at the end: not marked.
+        let x = [0.15, 0.3, 0.15, 0.15, 0.3, 0.15];
+        let m: Vec<(i64, f64, bool)> = (0..6).map(|i| (10 + 2 * i as i64, x[i], true)).collect();
+        let mut mk: Vec<bool> = x.iter().map(|&v| v > floor).collect();
+        bridge_weak(&m, 2, tau, &mut mk);
+        assert_eq!(mk, [false, true, false, false, true, false]);
+        // A missing lattice carrier next to the weak one (bin 14 not in the set): not bounded.
+        let m: Vec<(i64, f64, bool)> = vec![(10, 0.3, true), (12, 0.15, true), (16, 0.3, true)];
+        let mut mk = vec![true, false, true];
+        bridge_weak(&m, 2, tau, &mut mk);
+        assert_eq!(mk, [true, false, true]);
     }
 }
