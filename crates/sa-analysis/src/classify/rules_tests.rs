@@ -2378,6 +2378,7 @@ fn measured(order: u32, clear: bool, s4285: bool) -> crate::classify::symbol_ord
             order: Some(order),
             clear,
             radial_kurtosis: 3.0,
+            ring_split: 0.64,
             qam_like: false,
         },
         br: 2400.03,

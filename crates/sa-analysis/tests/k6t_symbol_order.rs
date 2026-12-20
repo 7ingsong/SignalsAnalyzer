@@ -15,7 +15,7 @@
 use std::f64::consts::{PI, TAU};
 
 use sa_analysis::classify::symbol_order::{
-    ORDER_CLEAR_8, ORDER_CLEAR_LOW, OrderReading, RADIAL_KURTOSIS_MIN, order_of,
+    ORDER_CLEAR_8, ORDER_CLEAR_LOW, OrderReading, RADIAL_KURTOSIS_MIN, RING_SPLIT_MIN, order_of,
 };
 use sa_core::Complex32;
 
@@ -230,11 +230,14 @@ fn qam_and_apsk_never_give_a_clear_order() {
                         "{name} sync {sync}×{sync_order} frame {frame} fade {fade} at {snr} dB"
                     );
                     assert_eq!(r.clear_order(), None, "{what}: {r:?}");
-                    // 16-APSK's modulus kurtosis sits at 2.2-2.66 (seed and SNR), astride
-                    // the bound: see `apsk16_rings_and_the_kurtosis_bound`.
-                    if snr >= 20.0 && name != "16-APSK" {
+                    if snr >= 20.0 {
                         assert!(r.qam_like, "{what}: {r:?}");
-                        assert!(r.radial_kurtosis < RADIAL_KURTOSIS_MIN, "{what}: {r:?}");
+                        // 16-APSK's modulus kurtosis sits at 2.2-2.66 (seed and SNR), astride
+                        // the bound; its two rings are found by the split instead: see
+                        // `apsk16_rings_and_the_kurtosis_bound`.
+                        if name != "16-APSK" {
+                            assert!(r.radial_kurtosis < RADIAL_KURTOSIS_MIN, "{what}: {r:?}");
+                        }
                     }
                 }
             }
@@ -510,8 +513,10 @@ fn noiseless_qam_moments_sit_below_the_clear_bounds() {
 }
 
 /// 16-APSK (4 + 12) with the DVB-S2 ring ratios 2.57 … 3.15, noiseless to 20 dB, plain and
-/// under an 80-symbol BPSK sync, four seeds each: never a clear order; QAM-like (radial
-/// kurtosis < 2.5, the requirement's "rings of a QAM / APSK 2.0–2.4") for every case.
+/// under an 80-symbol BPSK sync, four seeds each: never a clear order; QAM-like for every
+/// case. The radial kurtosis alone (< 2.5) misses 8 of the 96 at 20 dB (2.50–2.66: an
+/// unbalanced ¼ / ¾ pair of rings reads 2.33 noiseless); the two-ring split (≥ 0.8, 16-APSK
+/// 0.93 or more here) catches them.
 #[test]
 fn apsk16_rings_and_the_kurtosis_bound() {
     let mut misses = Vec::new();
@@ -538,6 +543,7 @@ fn apsk16_rings_and_the_kurtosis_bound() {
                         format!("16-APSK ratio {ratio} sync {sync} at {snr:?} dB seed {seed}");
                     assert_eq!(r.clear_order(), None, "{what}: {r:?}");
                     total += 1;
+                    assert!(r.ring_split >= RING_SPLIT_MIN, "{what}: {r:?}");
                     if !r.qam_like {
                         misses.push(format!("{what}: kurtosis {:.2}", r.radial_kurtosis));
                     }

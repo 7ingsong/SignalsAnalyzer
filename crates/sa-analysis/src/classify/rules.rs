@@ -1530,10 +1530,13 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                     match measured_order(t) {
                         Some(m) => format!("the data are {}", psk_label(m)),
                         None if rd.qam_like => format!(
-                            "the modulus has rings (its kurtosis {:.2} < {}): QAM-like, no PSK \
-                             order and no n-Ary",
+                            "the modulus has rings (its kurtosis {:.2}, < {} for rings; its \
+                             two-ring split explains {:.2} of its spread, ≥ {} for rings): \
+                             QAM-like, no PSK order and no n-Ary",
                             rd.radial_kurtosis,
-                            super::symbol_order::RADIAL_KURTOSIS_MIN
+                            super::symbol_order::RADIAL_KURTOSIS_MIN,
+                            rd.ring_split,
+                            super::symbol_order::RING_SPLIT_MIN
                         ),
                         None => "no clear order: the n-Ary is open".into(),
                     }

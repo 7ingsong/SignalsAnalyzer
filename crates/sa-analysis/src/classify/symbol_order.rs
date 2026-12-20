@@ -64,6 +64,21 @@ pub const ORDER_LOWER_MAX: f64 = 0.4;
 /// (noiseless 16-QAM 2.0, 16-APSK 2.4; the noise pulls them towards 3). A tangential-against-
 /// radial spread test does not tell 16-QAM from a noisy QPSK: both spreads are 0.11.
 pub const RADIAL_KURTOSIS_MIN: f64 = 2.5;
+/// The symbols' modulus has two rings when its best two-class split (Otsu) explains at least
+/// this share of its variance ([`OrderReading::ring_split`]), each class holding at least
+/// [`RING_SHARE_MIN`] of the symbols. The kurtosis misses an unbalanced pair of rings: a
+/// 16-APSK (4 + 12) is a two-valued modulus with shares ¼ / ¾, kurtosis 2.33 noiseless and
+/// 2.5–2.7 at 20 dB, where a QPSK reads 2.84 at 6 dB. The split does not care about the
+/// shares: one Gaussian-spread ring explains 2/π = 0.64 (its halves), a PSK at any SNR
+/// 0.62–0.68, a fading or multipath PSK's heavy-tailed modulus less; 16-APSK 0.93 or more
+/// down to 20 dB (DVB-S2 ring ratios 2.57–3.15), noiseless 16-QAM 0.81.
+pub const RING_SPLIT_MIN: f64 = 0.8;
+/// Smallest share of the symbols in either ring of [`RING_SPLIT_MIN`] (a few outliers —
+/// symbols at the edge of a fade — make no ring).
+pub const RING_SHARE_MIN: f64 = 0.1;
+/// The two rings of [`RING_SPLIT_MIN`] change between neighbouring symbols at least this
+/// share as often as independent symbols do (16-APSK about 1; a fading's residual a few %).
+pub const RING_SWITCH_MIN: f64 = 0.5;
 /// Half span of the local mean of `|s|` for [`RADIAL_KURTOSIS_MIN`], symbols.
 pub const RADIAL_SPAN: usize = 32;
 /// Symbols below this share of the median magnitude (gaps between transmissions, deep fades)
@@ -101,7 +116,10 @@ pub struct OrderReading {
     pub clear: bool,
     /// Kurtosis of the symbols' modulus about its local mean ([`RADIAL_KURTOSIS_MIN`]).
     pub radial_kurtosis: f64,
-    /// The modulus is not constant (rings): a QAM / APSK, no PSK order.
+    /// Share of the modulus' variance its best two-ring split explains ([`RING_SPLIT_MIN`]).
+    pub ring_split: f64,
+    /// The modulus is not constant (rings: [`RADIAL_KURTOSIS_MIN`] or [`RING_SPLIT_MIN`]): a
+    /// QAM / APSK, no PSK order.
     pub qam_like: bool,
 }
 
@@ -276,8 +294,11 @@ pub fn order_of(z: &[Complex32], frame: Option<usize>) -> OrderReading {
     };
     let mut fold: Option<(usize, Vec<bool>)> = None;
     if let Some(p0) = frame {
+        // Periods beyond the record are skipped below (fewer than FOLD_MIN_FRAMES frames).
+        let p0 = p0.min(z.len().saturating_add(1));
         let w = ((FOLD_SEARCH * p0 as f64).round() as usize).max(2);
-        for p in p0.saturating_sub(w).max(2)..=p0 + w {
+        // `p0` may be anything up to `usize::MAX` (a public input): no overflow at the top.
+        for p in p0.saturating_sub(w).max(2)..=p0.saturating_add(w) {
             if z.len() / p < FOLD_MIN_FRAMES {
                 continue;
             }
@@ -309,8 +330,10 @@ pub fn order_of(z: &[Complex32], frame: Option<usize>) -> OrderReading {
         .collect();
     let r = |m: u32| moments.iter().find(|x| x.m == m).map_or(0.0, |x| x.r);
     let order = ORDERS.iter().copied().find(|&m| r(m) >= ORDER_MIN);
-    let radial_kurtosis = radial_kurtosis(&data);
-    let qam_like = radial_kurtosis < RADIAL_KURTOSIS_MIN;
+    let x = radial_deviation(&data);
+    let radial_kurtosis = radial_kurtosis(&x);
+    let ring_split = ring_split(&x);
+    let qam_like = radial_kurtosis < RADIAL_KURTOSIS_MIN || ring_split >= RING_SPLIT_MIN;
     let clear = !qam_like
         && order.is_some_and(|m| {
             r(m) >= order_clear(m)
@@ -327,6 +350,7 @@ pub fn order_of(z: &[Complex32], frame: Option<usize>) -> OrderReading {
         order,
         clear,
         radial_kurtosis,
+        ring_split,
         qam_like,
     }
 }
@@ -340,9 +364,9 @@ pub fn order_clear(m: u32) -> f64 {
     }
 }
 
-/// [`OrderReading::radial_kurtosis`]: the kurtosis `E[x⁴]/E[x²]²` of `x = |s|/ā − 1`, `ā` the
-/// mean `|s|` over ±[`RADIAL_SPAN`] symbols (a fading moves it). 3 without symbols or spread.
-fn radial_kurtosis(z: &[Complex32]) -> f64 {
+/// The modulus about its local mean, `x = |s|/ā − 1`, `ā` the mean `|s|` over
+/// ±[`RADIAL_SPAN`] symbols (a fading moves it); symbols with no finite positive mean left out.
+fn radial_deviation(z: &[Complex32]) -> Vec<f64> {
     let n = z.len();
     let a: Vec<f64> = z.iter().map(|v| f64::from(v.norm())).collect();
     let mut pre = Vec::with_capacity(n + 1);
@@ -350,23 +374,75 @@ fn radial_kurtosis(z: &[Complex32]) -> f64 {
     for &v in &a {
         pre.push(pre[pre.len() - 1] + v);
     }
-    let (mut m2, mut m4, mut k) = (0.0f64, 0.0f64, 0usize);
+    let mut x = Vec::with_capacity(n);
     for (i, &ai) in a.iter().enumerate() {
         let (lo, hi) = (i.saturating_sub(RADIAL_SPAN), (i + RADIAL_SPAN + 1).min(n));
         let mean = (pre[hi] - pre[lo]) / (hi - lo) as f64;
-        if mean <= 0.0 || !ai.is_finite() {
+        if mean <= 0.0 || !mean.is_finite() || !ai.is_finite() {
             continue;
         }
-        let x = ai / mean - 1.0;
-        m2 += x * x;
-        m4 += x.powi(4);
-        k += 1;
+        x.push(ai / mean - 1.0);
     }
-    if k == 0 || m2 <= 0.0 {
+    x
+}
+
+/// [`OrderReading::radial_kurtosis`]: the kurtosis `E[x⁴]/E[x²]²` of the deviations `x`
+/// ([`radial_deviation`]). 3 without symbols or spread.
+fn radial_kurtosis(x: &[f64]) -> f64 {
+    let (mut m2, mut m4) = (0.0f64, 0.0f64);
+    for &v in x {
+        m2 += v * v;
+        m4 += v.powi(4);
+    }
+    if x.is_empty() || m2 <= 0.0 {
         return 3.0;
     }
-    let (m2, m4) = (m2 / k as f64, m4 / k as f64);
+    let (m2, m4) = (m2 / x.len() as f64, m4 / x.len() as f64);
     m4 / (m2 * m2)
+}
+
+/// [`OrderReading::ring_split`]: the largest between-class share of the variance of `x` over
+/// the two-class splits of its sorted values (Otsu) with at least [`RING_SHARE_MIN`] of the
+/// values in each class, `w₀w₁(μ₀ − μ₁)² / σ²`; 0 without values or spread, and 0 when the two
+/// classes do not alternate like independent symbols ([`RING_SWITCH_MIN`]: an amplitude
+/// modulation faster than the local mean leaves a smooth, two-sided residual).
+fn ring_split(x: &[f64]) -> f64 {
+    let n = x.len();
+    let mut v = x.to_vec();
+    v.sort_by(f64::total_cmp);
+    let total: f64 = v.iter().sum();
+    let mean = total / n.max(1) as f64;
+    let var = v.iter().map(|a| (a - mean) * (a - mean)).sum::<f64>() / n.max(1) as f64;
+    if n < 2 || var <= 0.0 || !var.is_finite() {
+        return 0.0;
+    }
+    let k_min = ((RING_SHARE_MIN * n as f64).ceil() as usize).max(1);
+    let (mut best, mut best_k) = (0.0f64, 0usize);
+    let mut low = 0.0f64;
+    for (k, &a) in v.iter().enumerate().take(n.saturating_sub(k_min)) {
+        low += a;
+        let k = k + 1;
+        if k < k_min {
+            continue;
+        }
+        let (w0, w1) = (k as f64 / n as f64, (n - k) as f64 / n as f64);
+        let (m0, m1) = (low / k as f64, (total - low) / (n - k) as f64);
+        let b = w0 * w1 * (m0 - m1) * (m0 - m1);
+        if b > best {
+            (best, best_k) = (b, k);
+        }
+    }
+    if best_k == 0 {
+        return 0.0;
+    }
+    // Independent symbols change class between neighbours with probability 2·w₀·w₁.
+    let t = 0.5 * (v[best_k - 1] + v[best_k]);
+    let w0 = best_k as f64 / n as f64;
+    let switches = x.windows(2).filter(|p| (p[0] < t) != (p[1] < t)).count();
+    if (switches as f64) < RING_SWITCH_MIN * 2.0 * w0 * (1.0 - w0) * (n - 1) as f64 {
+        return 0.0;
+    }
+    (best / var).min(1.0)
 }
 
 /// `|E[u^M]|` of the unit symbols `u = s/|s|` (the moment `|E[s^M]| / E[|s|^M]` with every
@@ -531,6 +607,42 @@ mod tests {
                 assert!(!r.qam_like, "PSK-{m} σ {sigma}: {r:?}");
             }
         }
+    }
+
+    /// 16-APSK with an unbalanced pair of rings (¼ / ¾), whose radial kurtosis reaches the
+    /// bound at 20 dB, has its rings found by the split; a PSK at any SNR, and a noiseless one
+    /// under an amplitude modulation faster than the local mean (a smooth, two-sided
+    /// residual), does not.
+    #[test]
+    fn ring_split_finds_apsk_rings_and_spares_psk() {
+        for sigma in [0.0, 0.05, 0.07] {
+            let r = order_of(&framed(&apsk16(), 6144, sigma, 256, 80, 11), Some(256));
+            assert!(r.ring_split >= RING_SPLIT_MIN, "σ {sigma}: {r:?}");
+            assert!(r.qam_like, "σ {sigma}: {r:?}");
+        }
+        for m in [2, 4, 8] {
+            for sigma in [0.05, 0.2, 0.5, 1.0, 3.0] {
+                let r = order_of(&symbols(m, 6144, sigma, 256, 0, 12), None);
+                assert!(r.ring_split < 0.7, "PSK-{m} σ {sigma}: {r:?}");
+                assert!(!r.qam_like, "PSK-{m} σ {sigma}: {r:?}");
+            }
+        }
+        // A noiseless QPSK under a 6 dB deep sinusoidal fading over 300 symbols: the
+        // residual about the ±32-symbol mean is smooth; the classes do not alternate.
+        let z: Vec<Complex32> = symbols(4, 6144, 0.0, 256, 0, 13)
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let g = 1.0 - 0.25 * (1.0 + (std::f64::consts::TAU * i as f64 / 300.0).sin());
+                v * g as f32
+            })
+            .collect();
+        let r = order_of(&z, None);
+        assert!(!r.qam_like, "{r:?}");
+        assert_eq!(r.clear_order(), Some(4), "{r:?}");
+        // Degenerate: no values, no spread.
+        assert_eq!(ring_split(&[]), 0.0);
+        assert_eq!(ring_split(&[0.5; 100]), 0.0);
     }
 
     #[test]
