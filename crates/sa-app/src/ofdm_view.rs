@@ -5202,6 +5202,10 @@ mod o42_tests;
 /// Tester's O-42 workflow: Auto (blind), Equalised, First / Last stepping, session.
 #[cfg(test)]
 mod o42t_tester_tests;
+/// Tester's O-43: the scattered pilots' pattern line and the Equalised box without pilot
+/// cells.
+#[cfg(test)]
+mod o43t_tester_tests;
 /// Level (Y) zoom of the Channels spectrum (O-30, U-10).
 #[cfg(test)]
 mod yzoom_tests;
