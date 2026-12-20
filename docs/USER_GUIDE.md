@@ -1095,17 +1095,19 @@ widen it ("Br … is above half the sample rate … of this real record").
 the clock loop. While the loop pulls in (from a BR 0.1 % off: about 400 symbols at Medium,
 12 000 at Slow) it shows the loop's own estimate; then it shows the mean symbol rate of the
 strobes over a window that grows to 65 536 (Slow), 32 768 (Medium), 16 384 (Quick) or 8 192
-(Hard) symbols, while the timing itself keeps following the signal. On HF multipath the
+(Hard) symbols, while the timing itself keeps following the signal. In time, at Slow: about
+27 s at 2400 Bd, 3.6 min at 300 Bd, 22 min at 50 Bd (Medium half of it, Quick a quarter,
+Hard an eighth; the pull-in before it at Slow: 5 s, 40 s, 4 min). On HF multipath the
 channel's delay moves the timing by whole symbols within a second, which the loop's
 estimate took for a rate change: on a STANAG 4285 record (2400 Bd) the BR now stays within
-about ±0.1 Hz at Slow, ±0.2 Hz at Medium and Quick and ±0.3 Hz at Hard after the first
-10 s, where it swung by ±1…5 Hz (Hard up to ±28 Hz) before. Use Slow or Medium for a BR
+about ±0.1 Hz at Slow without the equalizer (±0.3 Hz with it), ±0.2 Hz at Medium and
+Quick and ±0.3 Hz at Hard after the first 10 s, where it swung by ±1…5 Hz (Hard up to ±28 Hz) before. Use Slow or Medium for a BR
 reading: on a weak or distorted signal (MER under about 7 dB without the equalizer) the
 wide clock loops of Quick and Hard slip symbols now and then, and the mean rate shows it
 (up to ±1 Hz at Quick, ±16 Hz at Hard on that record). The window starts over at Start, at a
 NonStop pass, when the equalizer restarts and on a burst 10 dB over a noise lead-in. A BR
 that really changes within a record is shown late (the window's length): Break and Start
-again on it.
+again on it. After the run the field keeps the window's last value.
 
 **PLL speeds.** As in SA, the four buttons only change the bandwidth of the second-order
 carrier loop (and here also of the clock loop and the AGC): carrier `B_n·T` 0.002 (Slow),

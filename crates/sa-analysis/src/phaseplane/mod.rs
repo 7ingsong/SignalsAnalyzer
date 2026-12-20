@@ -65,7 +65,8 @@
 //!    samples, after derotation), normalized by the AGC, driving a 2nd-order loop
 //!    (proportional + integral) on the strobe period. Without clock recovery the strobes are
 //!    at the nominal Br with the manual clock phase. After the acquisition the integral gain
-//!    of the Slow clock loop narrows (`SymbolSync::clock_ki`, P-13), and the
+//!    of the Slow clock loop narrows without the equalizer (`SymbolSync::clock_ki`, P-13),
+//!    and the
 //!    tracked `BR` is a running mean of the strobe period rather than the loop's integrator
 //!    (`SymbolSync::average_period`, see *Tracked Carrier / BR*).
 //! 4. **Carrier PLL** (P-10, P-12): decision-directed phase detector `arg(z·â*)` (â the
@@ -171,7 +172,9 @@
 //! a running mean of the applied relative period correction over a growing window of up to
 //! [`PllSpeed::clock_track_tau`] symbols (P-13, [`CLOCK_TAU_GROWTH`]); `Br` when `Synch BR`
 //! is off. They are recorded every [`TRACK_EVERY`] symbols
-//! ([`DemodResult::track`], ending with the final estimates of [`DemodStats`]) and streamed to
+//! ([`DemodResult::track`], ending with the final estimates of [`DemodStats`]: the carrier
+//! [`DemodStats::final_carrier_hz`], the BR [`DemodStats::tracked_br`], the running mean's
+//! last value) and streamed to
 //! the caller of [`demodulate_tracked`] once per processed chunk. Accuracy (unit test, PSK-4
 //! 1200 Bd, 20 dB SNR, entered carrier 37.3 Hz and BR 0.3 % off): final carrier within
 //! 0.3 Hz, final BR within 0.05 Bd of the truth.
@@ -373,11 +376,13 @@ impl PllSpeed {
 
     /// Longest integral time constant `kp/ki` the clock loop narrows to after its
     /// acquisition (P-13), symbols (`SymbolSync::clock_ki`; it grows as
-    /// [`CLOCK_TAU_GROWTH`] × the symbols since; 0: the design gain throughout). Slow
-    /// 65 536: its design integrator (750 symbols) random-walked on a low MER and moved the
-    /// strobes (generated 8-PSK through fading at a MER of 5…6 dB: the mean strobe rate
-    /// swung by ±0.3…0.4 Hz at 2400 Bd, now ±0.03 from 20 s on); the carrier and the MER
-    /// are unchanged. Medium, Fast and Hard keep their design gains: narrowing Medium's
+    /// [`CLOCK_TAU_GROWTH`] × the symbols since; 0: the design gain throughout). Applied
+    /// without the equalizer only. Slow 65 536: its design integrator (750 symbols)
+    /// random-walked on a low MER and moved the strobes. Without the equalizer the narrowed
+    /// integrator raised the MER of a STANAG 4285 record by up to 2.2 dB (a window of
+    /// 6.84 → 9.01 dB); with it the MER fell by 0.2…0.45 dB, so with the equalizer Slow
+    /// keeps its design gain and only the shown BR is averaged. Medium, Fast and Hard keep
+    /// their design gains: narrowing Medium's
     /// widened the carrier walks of unlocked weak stretches of a STANAG 4285 record, and
     /// capping Fast's / Hard's at 750 symbols (which stopped Hard's strobes slipping there
     /// without the equalizer) broke task H goldens (QAM-64 Hard 9.4 Hz off, a QPSK burst
@@ -3475,11 +3480,18 @@ impl SymbolSync {
     /// Integral gain of the clock loop at the current symbol (P-13): the design gain (of the
     /// speed or of the P-44 gear shift) during the acquisition, then at most `kp/τ` with `τ`
     /// growing as [`CLOCK_TAU_GROWTH`] × the symbols since, up to
-    /// [`PllSpeed::clock_ki_tau_max`].
+    /// [`PllSpeed::clock_ki_tau_max`] — without the equalizer only.
     fn clock_ki(&self) -> f64 {
         let (kp, ki) = self.kt;
         let n = self.clock_age().0;
-        let tau = (CLOCK_TAU_GROWTH * n).min(self.p.pll.clock_ki_tau_max());
+        // With the equalizer the design gain throughout (its MER on STANAG 4285 dropped by
+        // up to 0.45 dB with the narrowed integrator).
+        let tau_max = if self.eq.is_some() {
+            0.0
+        } else {
+            self.p.pll.clock_ki_tau_max()
+        };
+        let tau = (CLOCK_TAU_GROWTH * n).min(tau_max);
         if tau * ki <= kp { ki } else { kp / tau }
     }
 
@@ -3495,9 +3507,10 @@ impl SymbolSync {
     /// unlocked weak stretches wider), but its integrator takes the motion for a symbol-rate
     /// change: shown as the BR it wandered ±1…2.5 Hz at Medium on that record (±0.7…1 /
     /// ±2…5 / ±4…28 Hz at Slow / Fast / Hard, SA ±0.1 Hz). The mean strobe period over
-    /// tens of seconds holds still: from 10 s on ±0.12…0.21 Hz at Medium (±0.05…0.12 Hz at
-    /// Slow, ±0.14…0.19 / ±0.28…0.31 Hz at Fast / Hard with the equalizer; without it their
-    /// loops slip on a MER of 3…7 dB and the mean moves by up to ±1 / ±16 Hz).
+    /// tens of seconds holds still: from 10 s on ±0.12…0.21 Hz at Medium (Slow ±0.05…0.12 Hz
+    /// without the equalizer, ±0.13…0.27 Hz with it, where its loop keeps the design gain;
+    /// ±0.14…0.19 / ±0.28…0.31 Hz at Fast / Hard with the equalizer; without it their loops
+    /// slip on a MER of 3…7 dB and the mean moves by up to ±1 / ±16 Hz).
     fn average_period(&mut self, v: f64) {
         let (n, tau0) = self.clock_age();
         if n < 0.0 {
@@ -3685,6 +3698,10 @@ impl SymbolSync {
                         self.afc_again = Some(self.t_next.max(0.0) as usize);
                         self.afc_recheck = false;
                     }
+                } else if !self.held_lock() {
+                    // LMS taps kept going through the noise: the loops keep their state,
+                    // but the tracked BR's mean of the noise's strobe periods starts over.
+                    self.restart_clock();
                 }
             }
         }
@@ -3970,6 +3987,7 @@ impl SymbolSync {
             0.0
         };
         let final_br = self.p.br / (1.0 + vbar);
+        let tracked_br = self.period_avg.map_or(final_br, |m| self.p.br / (1.0 + m));
         DemodStats {
             symbols: self.count,
             mer_db: mer,
@@ -3984,6 +4002,7 @@ impl SymbolSync {
             // ω is the phase advance per strobe interval 1/Br_t.
             final_carrier_hz: self.carrier0 + self.omega * final_br / TAU,
             final_br,
+            tracked_br,
             afc_offset_hz: self.afc_offset,
             cluster,
         }
@@ -4029,8 +4048,14 @@ pub struct DemodStats {
     pub clock_locked: bool,
     /// Final carrier estimate, Hz.
     pub final_carrier_hz: f64,
-    /// Br estimate from the clock loop, Bd.
+    /// Br estimate from the clock loop, Bd: the mean strobe rate of the whole run (the
+    /// acquisition included; the time mapping and the ISD use it).
     pub final_br: f64,
+    /// The tracked BR left in the field after the run (P-11, P-13), Bd: the running mean of
+    /// the strobe period after the clock's acquisition (`SymbolSync::average_period`), the
+    /// same value the tracked BR showed last; [`Self::final_br`] when the run ended within
+    /// the acquisition.
+    pub tracked_br: f64,
     /// Carrier offset found by the AFC, Hz.
     pub afc_offset_hz: Option<f64>,
     /// Cluster test (P-25): share of the symbols (after the first quarter) within a quarter
@@ -4223,7 +4248,7 @@ fn run<'a>(
     track.push(TrackPoint {
         symbol: sync.symbols.len(),
         carrier_hz: stats.final_carrier_hz,
-        br: stats.final_br,
+        br: stats.tracked_br,
     });
     Ok(DemodResult {
         params: *p,
@@ -4514,7 +4539,7 @@ impl DemodResult {
         TrackPoint {
             symbol: self.symbols.len(),
             carrier_hz: self.stats.final_carrier_hz,
-            br: self.stats.final_br,
+            br: self.stats.tracked_br,
         }
     }
 
