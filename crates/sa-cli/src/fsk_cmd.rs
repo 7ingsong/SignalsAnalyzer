@@ -1070,9 +1070,31 @@ pub struct BitsArgs {
     /// Differential decoding first.
     #[arg(long)]
     differential: bool,
-    /// Longest period to search.
-    #[arg(long, default_value_t = bitview::MAX_PERIOD)]
-    max_period: usize,
+    /// Shortest period to search (Find period Min).
+    #[arg(long, default_value_t = 2)]
+    min_period: usize,
+    /// Longest period to search (Find period Max; default: an eighth of the stream, at most
+    /// 4096; at most 16384).
+    #[arg(long)]
+    max_period: Option<usize>,
+    /// List only candidates with at least this % of the best one's significance.
+    #[arg(long, default_value_t = bitview::DEFAULT_LEVEL)]
+    level: f64,
+    /// Number of period candidates to list.
+    #[arg(long, default_value_t = 8)]
+    candidates: usize,
+    /// Code group (bits per character) of --show hex / text: 5, 7 or 8.
+    #[arg(long, default_value_t = 8)]
+    code: usize,
+    /// Order: reverse the bits inside each code group (first bit = LSB).
+    #[arg(long)]
+    reverse: bool,
+    /// Bit slip: start the rows this many bits into the stream.
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
+    /// View: bits (raster, default), hex, or text (one character per code group).
+    #[arg(long, default_value = "bits")]
+    show: String,
     /// Input format: text (0/1), hex (x-separated), bytes (binary); default: guessed.
     #[arg(long)]
     format: Option<String>,
@@ -1095,7 +1117,28 @@ pub fn run_bits(c: &BitsCmd, out: &mut impl Write) -> Result<()> {
         Some(f) => bail!("bad --format '{f}' (text, hex, bytes)"),
     };
     let bits = bitview::transform(&bitview::parse_bits(&data, fmt), a.invert, a.differential);
-    let periods = bitview::find_periods(&bits, a.max_period, 5);
+    let params = bitview::PeriodParams {
+        min: a.min_period.max(2),
+        max: a
+            .max_period
+            .unwrap_or_else(|| bitview::default_max_period(bits.len()))
+            .min(bitview::MAX_PERIOD),
+        level: a.level,
+        n: a.candidates.max(1),
+    };
+    if params.max < params.min {
+        bail!("--max-period must not be below --min-period");
+    }
+    if !bitview::CODE_GROUPS.contains(&a.code) {
+        bail!("bad --code {} (5, 7 or 8)", a.code);
+    }
+    let show = a.show.to_ascii_lowercase();
+    if !["bits", "hex", "text"].contains(&show.as_str()) {
+        bail!("bad --show '{}' (bits, hex, text)", a.show);
+    }
+    let found = bitview::period_search(&bits, &params, &|_| std::ops::ControlFlow::Continue(()))
+        .unwrap_or_else(|| unreachable!("not cancelled"));
+    let periods = found.candidates.clone();
     let pattern = a
         .pattern
         .as_deref()
@@ -1112,8 +1155,11 @@ pub fn run_bits(c: &BitsCmd, out: &mut impl Write) -> Result<()> {
     if a.json {
         let v = serde_json::json!({
             "bits": bits.len(), "format": format!("{fmt:?}"),
+            "min_period": found.min, "max_period": found.max, "level": params.level,
             "periods": periods.iter().map(|p| serde_json::json!({
                 "period": p.period, "score": p.score, "weak": p.weak(),
+                "z": p.z, "relative": p.relative, "agreement": p.agreement,
+                "multiple_of": p.multiple_of,
             })).collect::<Vec<_>>(),
             "matches": matches,
             "match_spacing": matches.windows(2).map(|w| w[1].pos - w[0].pos).collect::<Vec<_>>(),
@@ -1126,10 +1172,14 @@ pub fn run_bits(c: &BitsCmd, out: &mut impl Write) -> Result<()> {
         out,
         "Suggested row widths: {}",
         if periods.is_empty() {
-            "none (no significant repetition period up to --max-period)".to_string()
+            format!(
+                "none (no significant repetition period in {}…{})",
+                found.min, found.max
+            )
         } else {
             periods
                 .iter()
+                .filter(|p| p.multiple_of.is_none())
                 .map(|p| {
                     format!(
                         "{} ({:.2}{})",
@@ -1142,6 +1192,26 @@ pub fn run_bits(c: &BitsCmd, out: &mut impl Write) -> Result<()> {
                 .join(", ")
         }
     )?;
+    if !periods.is_empty() {
+        writeln!(
+            out,
+            "Period candidates ({}…{}, level {:.0} %):",
+            found.min, found.max, params.level
+        )?;
+        writeln!(out, "  period  of best  agreement       z  note")?;
+        for p in &periods {
+            let line = format!(
+                "  {:>6}  {:>5.0} %  {:>7.2} %  {:>6.1}  {}",
+                p.period,
+                p.relative,
+                p.agreement,
+                p.z,
+                p.multiple_of
+                    .map_or(String::new(), |q| format!("×{} of {q}", p.period / q))
+            );
+            writeln!(out, "{}", line.trim_end())?;
+        }
+    }
     if search {
         writeln!(out, "{} matches:", matches.len())?;
         for m in matches.iter().take(200) {
@@ -1167,20 +1237,49 @@ pub fn run_bits(c: &BitsCmd, out: &mut impl Write) -> Result<()> {
             *h = true;
         }
     }
-    for (r, row) in bits.chunks(w).take(a.rows).enumerate() {
+    let off = a.offset.min(bits.len());
+    if show != "bits" {
+        for (r, row) in bits[off..].chunks(w).take(a.rows).enumerate() {
+            let s = if show == "hex" {
+                bitview::hex_row(row, a.code, a.reverse)
+            } else {
+                bitview::text_row(row, a.code, a.reverse)
+            };
+            writeln!(out, "{:>8} {s}", off + r * w)?;
+        }
+        return Ok(());
+    }
+    // Stream positions in display order (Order applied), so the brackets of a sync word
+    // follow the displayed neighbours.
+    let rows: Vec<(usize, Vec<usize>)> = bits[off..]
+        .chunks(w)
+        .take(a.rows)
+        .enumerate()
+        .map(|(r, row)| {
+            let start = off + r * w;
+            let ks = (0..row.len())
+                .map(|i| start + bitview::order_index(i, row.len(), a.code, a.reverse))
+                .collect();
+            (start, ks)
+        })
+        .collect();
+    let disp: Vec<usize> = rows.iter().flat_map(|(_, ks)| ks.iter().copied()).collect();
+    let mut j: usize = 0;
+    for (start, ks) in &rows {
         let mut s = String::with_capacity(w * 2);
-        for (i, &b) in row.iter().enumerate() {
-            let k = r * w + i;
-            let c = if b == 1 { '1' } else { '0' };
-            if hl[k] && (k == 0 || !hl[k - 1]) {
+        for &k in ks {
+            let prev = j.checked_sub(1).map(|p| disp[p]);
+            let next = disp.get(j + 1).copied();
+            if hl[k] && !prev.is_some_and(|p| hl[p]) {
                 s.push('[');
             }
-            s.push(c);
-            if hl[k] && (k + 1 == bits.len() || !hl[k + 1]) {
+            s.push(if bits[k] == 1 { '1' } else { '0' });
+            if hl[k] && !next.is_some_and(|n| hl[n]) {
                 s.push(']');
             }
+            j += 1;
         }
-        writeln!(out, "{:>8} {s}", r * w)?;
+        writeln!(out, "{start:>8} {s}")?;
     }
     Ok(())
 }

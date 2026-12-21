@@ -3448,7 +3448,7 @@ impl SaApp {
             for (k, v) in self
                 .startup_demod
                 .iter()
-                .filter(|(k, _)| ["width", "pattern", "errors", "cell"].contains(&k.as_str()))
+                .filter(|(k, _)| crate::bits_view::BitWin::KV_KEYS.contains(&k.as_str()))
             {
                 b.apply_kv(k, v);
             }
