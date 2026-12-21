@@ -1790,9 +1790,11 @@ its Invert / Differential):
   stream may begin on a start bit. At the start of the stream and after a framing error the
   decoder looks ahead: of the start edges within one character (and the bit where the next
   character would start if only the stop bit was hit by noise) it takes the one whose next
-  six characters have the most good stop bits, so leading garbage or a bit error costs a
-  character or two and never leaves it on a false alignment (7-bit text sent as 8N1: the
-  always-0 8th bit after a letter looks like a start bit).
+  six characters (back to back) have the most good stop bits, so leading garbage or a bit
+  error costs a character or two and never leaves it on a false alignment (7-bit text sent
+  as 8N1: the always-0 8th bit after a letter looks like a start bit). A long run of space
+  (a break, a lost carrier) gives one framing error where it starts and no characters
+  inside it.
 * A character whose stop bit is not mark (framing error) or whose parity is wrong is shown as
   `�` (orange) and counted; the decoding goes on with the next start bit. The line above the
   text gives characters, errors and their %, orange above 10 %; the tooltip splits framing

@@ -11,7 +11,9 @@
 //!   bits), and the mean gap between back-to-back characters is reported
 //!   ([`AsyncDecode::mean_stop`]). Where the framing is not known (the stream start, after
 //!   a framing error) the framer chooses among the start edges within one frame by looking
-//!   ahead: the one whose next 6 frames have the most good stop bits.
+//!   ahead: the one whose next 6 frames (a contiguous chain) have the most good stop bits;
+//!   a start without a mark before it (bit 0, the end of the bad frame) only if its own
+//!   frame is good, so a long run of space gives no frames.
 //! * Data bits LSB first (default) or MSB first.
 //! * ITA-2 with the LTRS / FIGS shift state ([`Figures::Ita2`] international figures or the
 //!   US-TTY variant), CR / LF to line breaks (CR LF, LF CR and CR CR LF give one), BELL and WRU as
@@ -451,9 +453,15 @@ fn frames(
     // A start edge at `i`: a space preceded by a mark (the stream start counts as mark).
     let edge = |i: usize| b(i) == 0 && (i == 0 || b(i - 1) == 1);
     let next_edge = |from: usize| (from..len).find(|&i| edge(i));
+    // Candidate starts lie within one frame (plus a bit) of where the framing was lost.
+    let span = head + stop_n + 1;
+    // The next edge within `span` bits from `from`.
+    let near_edge = |from: usize| (from..(from + span).min(len)).find(|&i| edge(i));
     // Frames with good stop bits among the next LOOK_AHEAD frames from a start at `c`,
     // framed as below (a good frame continues at the next edge after it, a bad one at the
-    // next edge from its bad sample).
+    // next edge from its bad sample), counting only a contiguous chain: the next start must
+    // lie within one frame span, so idle (or a long run of space) ends the chain and the
+    // look-ahead costs O(LOOK_AHEAD · span) whatever follows.
     let look_ahead = |c: usize| -> usize {
         let (mut pos, mut good) = (Some(c), 0);
         for _ in 0..LOOK_AHEAD {
@@ -461,7 +469,7 @@ fn frames(
                 break;
             };
             good += usize::from(bad.is_none());
-            pos = next_edge(bad.unwrap_or(end));
+            pos = near_edge(bad.unwrap_or(end));
         }
         good
     };
@@ -473,10 +481,9 @@ fn frames(
     // not leave the framer on a false alignment that only holds for some characters (7-bit
     // text sent as 8N1: the always-0 8th bit after a letter's 1 looks like a start bit).
     let hunt = |from: usize, extra: Option<usize>| -> Option<usize> {
-        let span = head + stop_n + 1;
         // Candidates: (position, a true edge). The stream start and `extra` have no mark
-        // before them seen: they are taken only if a following frame has good stop bits
-        // (an all-space stream gives no frame).
+        // before them seen: they are taken only if their own frame has good stop bits (a
+        // run of space gives no frame).
         let mut cands: Vec<(usize, bool)> = extra
             .filter(|&e| e < len && b(e) == 0 && !edge(e))
             .map(|e| (e, false))
@@ -495,8 +502,11 @@ fn frames(
         // Most good frames ahead; of equals a true edge, then the earliest.
         let mut best: Option<((usize, bool), usize)> = None;
         for &(c, real) in &cands {
+            if !real && frame_end(c).is_none_or(|(_, bad)| bad.is_some()) {
+                continue;
+            }
             let g = look_ahead(c);
-            if (real || g > 0) && best.is_none_or(|(k, _)| (g, real) > k) {
+            if best.is_none_or(|(k, _)| (g, real) > k) {
                 best = Some(((g, real), c));
             }
             if real && g == LOOK_AHEAD {
@@ -1497,6 +1507,53 @@ mod tests {
         let n = a.len().min(b.len()) - 4;
         assert_eq!(a[..n], b[..n]);
         assert_eq!(decode(&b, &ita2(StopBits::OneHalf)).errors(), 0);
+    }
+
+    /// A long run of space (a break, carrier loss, idle read with the wrong polarity)
+    /// between valid characters: one framing error where it starts, no frame inside it, the
+    /// text intact on both sides; in both polarities.
+    #[test]
+    fn long_space_run_gives_no_frames() {
+        for invert in [false, true] {
+            let p = AsyncParams {
+                invert,
+                ..ita2(StopBits::Two)
+            };
+            let half = encode(&ita2_encode("RYRYRYRY"), &p, &[]);
+            let space = u8::from(invert);
+            let mut bits = half.clone();
+            let run0 = bits.len();
+            bits.extend(std::iter::repeat_n(space, 20_000));
+            let run1 = bits.len();
+            bits.extend(&half);
+            let d = decode(&bits, &p);
+            let inside: Vec<_> = d
+                .chars
+                .iter()
+                .filter(|c| c.start > run0 && c.start < run1)
+                .collect();
+            assert!(inside.is_empty(), "invert {invert}: {inside:?}");
+            assert_eq!(d.framing_errors, 1, "invert {invert}: {}", d.summary());
+            assert_eq!(d.text, format!("RYRYRYRY{ERROR_CHAR}RYRYRYRY"));
+        }
+    }
+
+    /// Bursts separated by long idle: Auto's time grows linearly with the stream (the
+    /// framer's look-ahead and resynchronisation never scan the idle repeatedly). The full
+    /// 2 M-bit case with its time limit is in `slow_d33_auto.rs`.
+    #[test]
+    fn auto_on_bursts_with_long_idle_is_linear() {
+        let mut r = sa_gen::Rng::new(4);
+        let mut bits = Vec::new();
+        for _ in 0..10 {
+            bits.extend((0..300).map(|_| (r.next_u64() & 1) as u8));
+            bits.extend(std::iter::repeat_n(1u8, 20_000));
+        }
+        let t = std::time::Instant::now();
+        let a = auto_detect(&bits, &AsyncParams::default(), &no_progress).unwrap();
+        assert!(!a.candidates.is_empty());
+        // Debug build on a loaded CI runner: only a gross (quadratic) slowdown fails.
+        assert!(t.elapsed().as_secs_f64() < 20.0, "{:?}", t.elapsed());
     }
 
     #[test]

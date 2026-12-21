@@ -42,11 +42,14 @@ fn check_structure(d: &AsyncDecode, bits: &[u8]) {
     for (i, c) in d.chars.iter().enumerate() {
         assert_eq!(bits[c.start] & 1, space, "start bit of frame {i}");
         // A start edge (a mark before the start bit), except at the stream start and right
-        // after a framing error, where the framer may resume where the next character of a
-        // contiguous stream starts (a stop bit hit by noise).
-        let after_error = i > 0 && d.chars[i - 1].error == Some(CharError::Framing);
+        // after a framing error exactly where the next character of a contiguous stream
+        // starts (the end of the bad frame: a stop bit hit by noise).
+        let resumed = i > 0 && {
+            let prev = &d.chars[i - 1];
+            prev.error == Some(CharError::Framing) && c.start == prev.start + prev.bits
+        };
         assert!(
-            c.start == 0 || after_error || bits[c.start - 1] & 1 != space,
+            c.start == 0 || resumed || bits[c.start - 1] & 1 != space,
             "edge before frame {i}"
         );
         assert_eq!(c.text_start, next_text, "text of frame {i}");
