@@ -1786,11 +1786,18 @@ its Invert / Differential):
   letters; off by default).
 * Each character starts at a 1 → 0 edge (the start bit) after the stop bits of the previous
   one, so idle mark between characters is skipped and 1.5 stop bits — 7- and 8-bit
-  characters in turn when the stream holds one bit per symbol — decode without drift.
+  characters in turn when the stream holds one bit per symbol — decode without drift; a
+  stream may begin on a start bit. At the start of the stream and after a framing error the
+  decoder looks ahead: of the start edges within one character (and the bit where the next
+  character would start if only the stop bit was hit by noise) it takes the one whose next
+  six characters have the most good stop bits, so leading garbage or a bit error costs a
+  character or two and never leaves it on a false alignment (7-bit text sent as 8N1: the
+  always-0 8th bit after a letter looks like a start bit).
 * A character whose stop bit is not mark (framing error) or whose parity is wrong is shown as
   `�` (orange) and counted; the decoding goes on with the next start bit. The line above the
   text gives characters, errors and their %, orange above 10 %; the tooltip splits framing
-  and parity errors and gives the stop length measured between back-to-back characters.
+  and parity errors and gives the mean gap between back-to-back characters (≈ the stop
+  length when the characters follow each other).
   CR / LF become line breaks (CR LF, LF CR and CR CR LF one break; LF LF two), BELL and WRU show as `<BEL>` /
   `<WRU>`, codes without a printable form as `·`.
 * **Auto** (a background job; the result is noted next to the counts) tries each framing —
@@ -1806,10 +1813,9 @@ its Invert / Differential):
   of a 2-stop stream, does not turn it into 1 stop bit). At one bit per symbol some streams
   are the same bits either way: 1 stop bit with one idle bit after every other character
   reads as 1.5, with an idle bit after every character as 2. An extra bit that is always
-  mark followed by one stop bit reads as 2 stop bits (8N2, not 8M1). Known limit: 7-bit
-  text sent as 8N1 also frames cleanly with inverted polarity; on a noisy stream Auto may
-  pick the inverted one (garbage text): choose ASCII 8 / Stop 1 / normal polarity by hand.
-  MSB first and the ITA-2 options are kept.
+  mark followed by one stop bit reads as 2 stop bits (8N2, not 8M1). Error rates that differ
+  only by chance count as equal, so 7-bit text sent as 8N1, which also frames with inverted
+  polarity, reads in normal polarity. MSB first and the ITA-2 options are kept.
 * The text is selectable; **Copy** copies all of it, **Save…** writes it as a .txt file (the
   panel shows the first 100 000 characters). A click on a character selects its bits (start,
   data, parity, stop) in the raster and scrolls the raster to them; the character under the

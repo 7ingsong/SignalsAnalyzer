@@ -5,16 +5,19 @@
 //!   7 / 8 ASCII), an optional parity bit (ASCII: even / odd / mark / space) and the stop
 //!   bits (1, 1.5 or 2). The framer resynchronises on every start-bit edge: after a frame it
 //!   looks for the next 1 → 0 transition at or after the end of the stop bits (idle mark
-//!   between characters is skipped). With one sample per bit, 1.5 stop bits make the
-//!   characters 7 and 8 bits long in turn (7.5 on average), so a fixed step would drift; the
-//!   stop check needs `⌊stop⌋` mark samples (1 for 1.5 stop bits), and the measured stop
-//!   length is reported ([`AsyncDecode::mean_stop`]).
+//!   between characters is skipped; the stream start counts as mark). With one sample per
+//!   bit, 1.5 stop bits make the characters 7 and 8 bits long in turn (7.5 on average), so
+//!   a fixed step would drift; the stop check needs `⌊stop⌋` mark samples (1 for 1.5 stop
+//!   bits), and the mean gap between back-to-back characters is reported
+//!   ([`AsyncDecode::mean_stop`]). Where the framing is not known (the stream start, after
+//!   a framing error) the framer chooses among the start edges within one frame by looking
+//!   ahead: the one whose next 6 frames have the most good stop bits.
 //! * Data bits LSB first (default) or MSB first.
 //! * ITA-2 with the LTRS / FIGS shift state ([`Figures::Ita2`] international figures or the
 //!   US-TTY variant), CR / LF to line breaks (CR LF, LF CR and CR CR LF give one), BELL and WRU as
 //!   `<BEL>` / `<WRU>`, an optional unshift on space.
 //! * Errors (stop bit not mark, parity error) do not stop the decoding: the character is
-//!   replaced by [`ERROR_CHAR`], counted, and the framer resynchronises on the next edge.
+//!   replaced by [`ERROR_CHAR`], counted, and the framer resynchronises (look-ahead above).
 //!   Every frame records the bit index of its start bit and its place in the text
 //!   ([`DecodedChar`]), so a UI links the text and the bits.
 //! * [`auto_detect`]: tries the framings (ITA-2, 7, 7 + 1, 8 + 1 bits) × polarity with 1 and
@@ -399,8 +402,9 @@ impl AsyncDecode {
             self.error_rate(),
             self.framing_errors,
             self.parity_errors,
-            self.mean_stop
-                .map_or(String::new(), |s| format!(", stop {s:.2} bits measured"))
+            self.mean_stop.map_or(String::new(), |s| format!(
+                ", mean gap {s:.2} bits between back-to-back characters"
+            ))
         )
     }
 }
@@ -416,6 +420,9 @@ struct Frame {
     ones: u32,
     extra: u8,
 }
+
+/// Frames the framer looks ahead when it chooses where to resynchronise.
+const LOOK_AHEAD: usize = 6;
 
 /// Bits between progress reports / cancellation checks.
 const PROGRESS_STEP: usize = 1 << 16;
@@ -436,21 +443,80 @@ fn frames(
     let parity = p.effective_parity();
     let head = p.head_bits();
     let stop_n = p.stop.samples();
+    // A frame at `s`: its end and its first bad stop sample (`None` past the stream end).
+    let frame_end = |s: usize| -> Option<(usize, Option<usize>)> {
+        let end = s + head + stop_n;
+        (end <= len).then(|| (end, (s + head..end).find(|&i| b(i) == 0)))
+    };
+    // A start edge at `i`: a space preceded by a mark (the stream start counts as mark).
+    let edge = |i: usize| b(i) == 0 && (i == 0 || b(i - 1) == 1);
+    let next_edge = |from: usize| (from..len).find(|&i| edge(i));
+    // Frames with good stop bits among the next LOOK_AHEAD frames from a start at `c`,
+    // framed as below (a good frame continues at the next edge after it, a bad one at the
+    // next edge from its bad sample).
+    let look_ahead = |c: usize| -> usize {
+        let (mut pos, mut good) = (Some(c), 0);
+        for _ in 0..LOOK_AHEAD {
+            let Some((end, bad)) = pos.and_then(frame_end) else {
+                break;
+            };
+            good += usize::from(bad.is_none());
+            pos = next_edge(bad.unwrap_or(end));
+        }
+        good
+    };
+    // Where to (re)start when the framing is not known (stream start, after a framing
+    // error): of the start edges within one frame from `from` (and `extra`, the bit where
+    // the next character of a contiguous stream starts, if it is a space), the one whose
+    // next frames have the most good stop bits (the earliest of equals); beyond, the next
+    // edge. A single bad frame (a stop or start bit hit by noise) or leading garbage does
+    // not leave the framer on a false alignment that only holds for some characters (7-bit
+    // text sent as 8N1: the always-0 8th bit after a letter's 1 looks like a start bit).
+    let hunt = |from: usize, extra: Option<usize>| -> Option<usize> {
+        let span = head + stop_n + 1;
+        // Candidates: (position, a true edge). The stream start and `extra` have no mark
+        // before them seen: they are taken only if a following frame has good stop bits
+        // (an all-space stream gives no frame).
+        let mut cands: Vec<(usize, bool)> = extra
+            .filter(|&e| e < len && b(e) == 0 && !edge(e))
+            .map(|e| (e, false))
+            .into_iter()
+            .collect();
+        cands.extend(
+            (from..(from + span).min(len))
+                .filter(|&i| edge(i))
+                .map(|i| (i, i > 0)),
+        );
+        cands.sort_unstable();
+        cands.dedup_by_key(|c| c.0);
+        if let [(c, true)] = cands[..] {
+            return Some(c);
+        }
+        // Most good frames ahead; of equals a true edge, then the earliest.
+        let mut best: Option<((usize, bool), usize)> = None;
+        for &(c, real) in &cands {
+            let g = look_ahead(c);
+            if (real || g > 0) && best.is_none_or(|(k, _)| (g, real) > k) {
+                best = Some(((g, real), c));
+            }
+            if real && g == LOOK_AHEAD {
+                break;
+            }
+        }
+        best.map(|(_, c)| c).or_else(|| next_edge(from + span))
+    };
     let mut next_report = PROGRESS_STEP;
-    // Next start bit at or after `from`: a space preceded by a mark.
-    let next_start = |from: usize| (from.max(1)..len).find(|&i| b(i) == 0 && b(i - 1) == 1);
-    let mut from = 1;
-    while let Some(s) = next_start(from) {
+    let mut next = hunt(0, None);
+    while let Some(s) = next {
         if s >= next_report {
             next_report = s + PROGRESS_STEP;
             if progress(p0 + (p1 - p0) * s as f32 / len as f32).is_break() {
                 return None;
             }
         }
-        let end = s + head + stop_n;
-        if end > len {
+        let Some((end, bad_stop)) = frame_end(s) else {
             break;
-        }
+        };
         let mut value = 0u32;
         let mut ones = 0u32;
         for j in 0..n {
@@ -465,7 +531,6 @@ fn frames(
             b(s + 1 + n)
         };
         let parity_ok = parity == Parity::None || parity.ok(ones, extra);
-        let bad_stop = (s + head..end).find(|&i| b(i) == 0);
         let error = match (bad_stop, parity_ok) {
             (Some(_), _) => Some(CharError::Framing),
             (None, false) => Some(CharError::Parity),
@@ -479,11 +544,10 @@ fn frames(
             ones,
             extra,
         });
-        // After a bad stop sample, resynchronise on the next edge from that sample on.
-        // (Starting at the end of the frame when that bit is a space, as for a stop bit hit
-        // by noise, was tried: no better on noisy streams, 1.5 stop bits a little better,
-        // 2 a little worse.)
-        from = bad_stop.unwrap_or(end);
+        next = match bad_stop {
+            None => next_edge(end),
+            Some(bad) => hunt(bad, Some(end)),
+        };
     }
     Some(())
 }
@@ -863,6 +927,13 @@ fn comparable(a: f64, b: f64) -> bool {
     a <= b * 1.1 + 0.002
 }
 
+/// [`comparable`] plus two standard deviations of the rate `b` measured on `n` frames: two
+/// framings of the same stream whose error counts differ by chance (7-bit text sent as 8N1
+/// also frames inverted, with about as many errors) are ordered by [`preference`].
+fn comparable_n(a: f64, b: f64, n: usize) -> bool {
+    a <= b * 1.1 + 0.002 + 2.0 * (b / n.max(1) as f64).sqrt()
+}
+
 /// Stop bits from the gaps between back-to-back characters framed with one stop sample
 /// (`gap` = next start − start − head, between two frames with good stop bits; only gaps of
 /// 1 or 2 bits count, longer ones are idle):
@@ -910,17 +981,18 @@ fn stop_from_gaps(starts: &[usize], ok: &[bool], head: usize) -> Option<StopBits
 /// back-to-back characters of the one-sample framing ([`stop_from_gaps`]: 1, 1.5 or 2); the
 /// error rates only guard (2 stop samples more than 3× worse than one: not 2; without
 /// back-to-back characters, 2 when comparable). The setups are ranked by the framing error
-/// rate alone (stop bits; Laplace-smoothed), comparable ones (within 10 % + 0.2 points) by
+/// rate alone (stop bits; Laplace-smoothed), comparable ones (within 10 % + 0.2 points + two
+/// standard deviations of the best rate) by
 /// [`preference`]. The bit after the data then decides the parity: the one of even / odd /
 /// mark / space with the lowest error rate on the frames with good stop bits, if below 25 %
 /// (mark followed by one stop bit is 2 stop bits: 8M1 → 8N2, 7M1 → 7N2); otherwise 7 + 1 is
 /// 8 data bits without parity (8 + 1 keeps the lowest-rate parity). So a noisy 7E1 stream
 /// stays 7E1 (its parity errors count in `errors` but not in the ranking), a noisy 2-stop
 /// stream stays 2-stop (the extra errors of its second stop sample do not decide), and
-/// 7-bit text with the 8th bit always 0 reads as 7S1 (the same text as 8N1). Known limit:
-/// 7-bit text sent as 8N1 also frames cleanly inverted (the stop bit and the 8th bit,
-/// inverted, make a start bit and a stop bit 9 bits later); without noise normal polarity is
-/// preferred, but with noise the inverted framing can have the fewer errors. Order (MSB
+/// 7-bit text with the 8th bit always 0 reads as 7S1 (the same text as 8N1). 7-bit text sent
+/// as 8N1 also frames cleanly inverted (the stop bit and the 8th bit, inverted, make a start
+/// bit and a stop bit 9 bits later) with about as many errors under noise: the margin of
+/// [`comparable_n`] leaves the choice to [`preference`] (normal polarity). Order (MSB
 /// first), the figures table and unshift on space are taken from `base`. Uses the first
 /// [`AUTO_MAX_BITS`] bits; `None` when cancelled; an empty list when no setup finds a frame.
 pub fn auto_detect(
@@ -1011,9 +1083,15 @@ pub fn auto_detect(
             (fe as f64 + 1.0) / (n as f64 + 2.0),
         ));
     }
-    let best = out.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+    let (best, best_n) = out
+        .iter()
+        .map(|c| (c.1, c.0.frames))
+        .fold((f64::INFINITY, 0), |a, c| if c.0 < a.0 { c } else { a });
     out.sort_by(|(a, sa), (b, sb)| {
-        let (ta, tb) = (comparable(*sa, best), comparable(*sb, best));
+        let (ta, tb) = (
+            comparable_n(*sa, best, best_n),
+            comparable_n(*sb, best, best_n),
+        );
         tb.cmp(&ta)
             .then_with(|| {
                 if ta && tb {

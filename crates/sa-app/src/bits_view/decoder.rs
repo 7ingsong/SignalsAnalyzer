@@ -269,8 +269,9 @@ impl BitWin {
                 d.framing_errors,
                 d.parity_errors,
                 ad::ERROR_CHAR,
-                d.mean_stop
-                    .map_or(String::new(), |s| format!("; stop measured {s:.2} bits"))
+                d.mean_stop.map_or(String::new(), |s| format!(
+                    "; mean gap {s:.2} bits between back-to-back characters"
+                ))
             ));
             if self.dec_key != Some((self.stream_gen, self.dec_params)) {
                 ui.label(

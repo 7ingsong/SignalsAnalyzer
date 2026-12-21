@@ -513,7 +513,7 @@ ITA-2 keeps the LTRS / FIGS shift state (`--figures ita2|us`: international or U
 figures; `--unshift-on-space`); CR / LF become line breaks, BELL / WRU print as `<BEL>` /
 `<WRU>`, codes without a printable form as `·`. The framer resynchronises on every start-bit
 edge. A frame whose stop bit is not mark (framing error) or whose parity is wrong prints as
-`�`; the summary line gives characters, errors, % (framing / parity) and the stop length
+`�`; the summary line gives characters, errors, % (framing / parity) and the mean gap
 measured between back-to-back characters. `--auto` frames the stream as ITA-2, ASCII 7, 7 + 1
 and 8 + 1 bits × polarity, ranks by the framing error rate alone, takes the parity from the
 bit after the data (below 25 % parity errors, else 8 data bits; mark then one stop bit = 2

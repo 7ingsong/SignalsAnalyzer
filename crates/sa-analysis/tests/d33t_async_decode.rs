@@ -41,8 +41,12 @@ fn check_structure(d: &AsyncDecode, bits: &[u8]) {
     let mut next_text = 0;
     for (i, c) in d.chars.iter().enumerate() {
         assert_eq!(bits[c.start] & 1, space, "start bit of frame {i}");
+        // A start edge (a mark before the start bit), except at the stream start and right
+        // after a framing error, where the framer may resume where the next character of a
+        // contiguous stream starts (a stop bit hit by noise).
+        let after_error = i > 0 && d.chars[i - 1].error == Some(CharError::Framing);
         assert!(
-            c.start >= 1 && bits[c.start - 1] & 1 != space,
+            c.start == 0 || after_error || bits[c.start - 1] & 1 != space,
             "edge before frame {i}"
         );
         assert_eq!(c.text_start, next_text, "text of frame {i}");
@@ -552,8 +556,6 @@ fn d33t_leading_garbage() {
 /// false alignment (start bit = bit 7 of a letter); after leading garbage the decoder may
 /// stay on it for the rest of the text.
 #[test]
-#[ignore = "bug: 8N1 back-to-back 7-bit text after leading garbage stays misframed for the \
-            whole text (18 of 50 seeds lose all 176 characters)"]
 fn d33t_leading_garbage_8n1_text() {
     let text = "THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG ".repeat(4);
     let p = ascii(AsyncCode::Ascii8, Parity::None, StopBits::One);
@@ -572,9 +574,6 @@ fn d33t_leading_garbage_8n1_text() {
 /// A start bit at bit 0 of the stream (a selection that begins on the start bit, no idle
 /// before): the first character is decoded.
 #[test]
-#[ignore = "bug: a start bit at bit 0 is never framed (the framer needs a mark before the \
-            edge): a stream that begins on its start bit loses its first character (8N1 \"Hi\" \
-            decodes as \"*\")"]
 fn d33t_start_bit_at_stream_start() {
     let p = ascii(AsyncCode::Ascii8, Parity::None, StopBits::One);
     let bits = encode(&[0x48, 0x69], &p, &[]);
@@ -686,8 +685,6 @@ fn d33t_single_bit_flips_recover() {
 /// the framer on the false alignment (start bit = bit 7 of a letter) and the rest of the
 /// text is lost.
 #[test]
-#[ignore = "bug: 8N1 back-to-back 7-bit text: one flipped start / stop bit misframes the rest \
-            of the stream (start / stop flips: mean 68 / 157 of 176 characters lost, worst 176)"]
 fn d33t_single_bit_flips_8n1_text() {
     let text = "THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG ".repeat(4);
     let p = ascii(AsyncCode::Ascii8, Parity::None, StopBits::One);
@@ -1046,10 +1043,9 @@ fn d33t_auto_short_streams() {
     }
 }
 
-/// Known limit (documented): 7-bit text sent as 8N1 with noise may read as "8N1 inverted".
-/// Recorded, not asserted.
+/// 7-bit text sent as 8N1 with noise is not detected inverted (the framer's look-ahead
+/// resynchronisation keeps the normal framing out of the false alignment).
 #[test]
-#[ignore = "known limit (D-33 docs): noisy 7-bit text sent as 8N1 may be detected inverted"]
 fn d33t_auto_7bit_text_as_8n1_noisy() {
     let text = "Hello there, this is plain text in 8N1. ".repeat(20);
     let vals: Vec<u32> = text.bytes().map(u32::from).collect();
