@@ -117,10 +117,13 @@
 //! fail. The AFC then measures again with the strongest plain-spectrum line removed and takes
 //! the line only at that tone's carrier (`SymbolSync::measure_afc`); the re-check compares
 //! its lines without it; the loop removes the running mean of the derotated symbols (or of
-//! the equalizer's input) before the decisions while it holds [`RESIDUAL_ON_SHARE`]…
-//! [`RESIDUAL_MAX_SHARE`] of their power and is confirmed as a carrier, not a mean of the
-//! data (by the decisions, [`RESIDUAL_DD_SHARE`]; with the equalizer by the modulus test,
-//! [`RESIDUAL_VAR_ON`]) (`ResidualMean`). The stored symbols and the trajectory stay as
+//! the equalizer's input) before the decisions (QPSK and 8-PSK; a BPSK's points are bent
+//! too little to matter and its loop follows the carrier as a pilot) while it holds
+//! [`RESIDUAL_ON_SHARE`]…[`RESIDUAL_ON_MAX_SHARE`] of their power (stays
+//! on up to [`RESIDUAL_MAX_SHARE`]; never once the signal was carrier-dominated) and is
+//! confirmed as a carrier, not a mean of the data (by the decisions, [`RESIDUAL_DD_SHARE`],
+//! with the modulus test as a veto, [`RESIDUAL_VAR_VETO`]; with the equalizer by the modulus
+//! test, [`RESIDUAL_VAR_ON`]) (`ResidualMean`). The stored symbols and the trajectory stay as
 //! received; [`DemodStats::residual_carrier_share`] reports the removal. Without a residual
 //! carrier the demodulation is unchanged.
 //!
@@ -1649,16 +1652,17 @@ impl Ema {
 /// carrier ([`ResidualMean`]).
 pub const RESIDUAL_SYMBOLS: f64 = 512.0;
 /// The residual carrier is removed before the decisions from this share of the derotated
-/// symbols' power in their running mean (off again under half of it). The mean of 512
+/// symbols' power in their running mean (off again under half of it; never on a BPSK). The mean of 512
 /// symbols of a PSK without one holds ≈ 0.001 of their power (exceeding 0.03: e^−30).
 pub const RESIDUAL_ON_SHARE: f64 = 0.03;
-/// … and up to this share: above it the signal is carrier-dominated (a low-index PSK, see
-/// [`CARRIER_DOMINANT`]), whose loop locks on the carrier as before.
-pub const RESIDUAL_MAX_SHARE: f64 = 0.5;
+/// … and up to this share (with the noise in the symbols' power): above it the signal is
+/// carrier-dominated (a low-index PSK, see [`CARRIER_DOMINANT`]), whose loop locks on the
+/// carrier as before.
+pub const RESIDUAL_MAX_SHARE: f64 = 0.4;
 
-/// Without the equalizer, the residual carrier is removed only while the running mean of the
-/// decision errors `z − â` holds at least this fraction of the share the mean needs
-/// ([`RESIDUAL_ON_SHARE`], half of it to stay on): wrong decisions on the bent points
+/// Without the equalizer, the residual carrier removal turns on only when the running mean of
+/// the decision errors `z − â` holds at least this fraction of the share the mean needs
+/// ([`RESIDUAL_ON_SHARE`]; it stays on by [`RESIDUAL_VAR_VETO`]): wrong decisions on the bent points
 /// shorten it (8-PSK with 10 % at Hard, its loop wandering ±1 Hz before the removal), a mean
 /// of the data leaves it at the noise of 512 symbols (≈ 0.0002 of the power).
 pub const RESIDUAL_DD_SHARE: f64 = 0.25;
@@ -1671,20 +1675,36 @@ pub const RESIDUAL_DD_SHARE: f64 = 0.25;
 pub const RESIDUAL_VAR_ON: f64 = 0.5;
 /// See [`RESIDUAL_VAR_ON`].
 pub const RESIDUAL_VAR_OFF: f64 = 0.7;
+/// Without the equalizer, a removal that is on stops when the variance of `|z − μ|²` exceeds
+/// this many times the variance of `|z|²` (the modulus test as a veto; it confirms the turn
+/// on only with the equalizer): a carrier the loop tracks keeps `|z − μ|` nearly constant
+/// (8-PSK at 14 dB with 10 %: ≈ 0.3), a carrier that vanished under unbalanced data leaves
+/// `|z|` constant and `|z − μ|` not (many times).
+pub const RESIDUAL_VAR_VETO: f64 = 1.0;
+/// The removal turns on only up to this share of the symbols' power in their mean (it stays
+/// on up to [`RESIDUAL_MAX_SHARE`]), and never once the mean held more than that (a
+/// carrier-dominated signal, whose share dips while its loop wanders: QPSK at 10 dB with
+/// 60 % of the signal in the carrier reads 0.18…0.5). A carrier of up to about a third of
+/// the signal's power is removed (BPSK at 10 dB with 15 %: 0.14).
+pub const RESIDUAL_ON_MAX_SHARE: f64 = 0.3;
 
 /// Running estimate of an M-PSK's residual (unsuppressed) carrier in the derotated symbols
 /// (P-12 follow-up): while the carrier loop tracks, the carrier is a constant point `μ`
 /// (`E[a] = 0` for the PSK's symbols), the mean over [`RESIDUAL_SYMBOLS`]; while the loop is
 /// off, the carrier turns and its mean decays. Removed from the symbols before the decisions
 /// and the phase error (with the equalizer: from its input) when it holds
-/// [`RESIDUAL_ON_SHARE`]…[`RESIDUAL_MAX_SHARE`] of their power and is confirmed as a carrier,
+/// [`RESIDUAL_ON_SHARE`]…[`RESIDUAL_ON_MAX_SHARE`] of their power (it stays on from half of
+/// the first up to [`RESIDUAL_MAX_SHARE`]) and is confirmed as a carrier,
 /// not a mean of the data (an unmodulated preamble, unbalanced, idle or unscrambled data):
 /// - without the equalizer by the decisions: the running mean of `z − â` (the received
 ///   symbol less its decision, made on it cleaned) holds [`RESIDUAL_DD_SHARE`] of that share. A
 ///   residual carrier is left over by the decisions (`z − â ≈ μ`), a mean of the data is in
 ///   them (`z − â` is noise, its errors symmetric about each point). A modulus test would
 ///   miss a carrier the loop tracks a little off (Fast on 8-PSK with 10 %: 1…2 Hz off before
-///   the removal, the mean turning within its window);
+///   the removal, the mean turning within its window). Once on, the decisions are made on
+///   the cleaned symbols and `z − â` keeps a mean along whatever `μ` is removed, so it stays
+///   on by the modulus test as a veto ([`RESIDUAL_VAR_VETO`]): a carrier that vanished under
+///   unbalanced data is dropped;
 /// - with the equalizer by the modulus test [`RESIDUAL_VAR_ON`] on its input (the decisions
 ///   come from its output, where the taps, adapting on the carrier as an error, have
 ///   notched it).
@@ -1695,6 +1715,11 @@ pub const RESIDUAL_VAR_OFF: f64 = 0.7;
 struct ResidualMean {
     /// Confirm by the modulus test (the equalizer's input), not by the decisions.
     modulus: bool,
+    /// The share of the symbols' power in their mean from which the removal turns on (off
+    /// under half of it): [`RESIDUAL_ON_SHARE`]; never for a BPSK, whose points a carrier
+    /// within [`RESIDUAL_ON_MAX_SHARE`] bends by at most 40° of their 90° and whose loop
+    /// follows it as a pilot (removing it cost Hard 1…2 Hz more wander at Es/N0 10 dB).
+    on_share: f64,
     mean: C64,
     /// Running mean of `z − â`.
     dd: C64,
@@ -1707,15 +1732,24 @@ struct ResidualMean {
     on: bool,
     /// The removal was on at some point (since the last reset of the loops).
     seen: bool,
+    /// The mean held more than [`RESIDUAL_MAX_SHARE`] at some point since the last reset of
+    /// the loops: a carrier-dominated signal, never cleaned.
+    dominated: bool,
     /// The carrier's share of the symbols' power the last time the removal was on.
     share_on: Option<f64>,
 }
 
 impl ResidualMean {
-    /// A new estimate; `modulus`: confirmed by the modulus test (with the equalizer).
-    fn new(modulus: bool) -> ResidualMean {
+    /// A new estimate for an `order`-PSK; `modulus`: confirmed by the modulus test (with the
+    /// equalizer).
+    fn new(modulus: bool, order: u32) -> ResidualMean {
         ResidualMean {
             modulus,
+            on_share: if order > 2 {
+                RESIDUAL_ON_SHARE
+            } else {
+                f64::INFINITY
+            },
             ..ResidualMean::default()
         }
     }
@@ -1753,19 +1787,32 @@ impl ResidualMean {
             }
         };
         let (sm, sd) = (share(self.mean), share(self.dd));
-        let (min, max_var) = if self.on {
-            (0.5 * RESIDUAL_ON_SHARE, RESIDUAL_VAR_OFF)
-        } else {
-            (RESIDUAL_ON_SHARE, RESIDUAL_VAR_ON)
-        };
-        let confirmed = if self.modulus {
-            let (var_z, var_d) = (self.m4 - self.m2 * self.m2, self.c4 - self.c2 * self.c2);
-            var_z > 0.0 && var_d < max_var * var_z
-        } else {
-            sd >= RESIDUAL_DD_SHARE * min
-        };
-        self.on =
-            self.n as f64 >= RESIDUAL_SYMBOLS && sm <= RESIDUAL_MAX_SHARE && sm >= min && confirmed;
+        let (var_z, var_d) = (self.m4 - self.m2 * self.m2, self.c4 - self.c2 * self.c2);
+        let modulus = |max: f64| var_z > 0.0 && var_d < max * var_z;
+        let warm = self.n as f64 >= RESIDUAL_SYMBOLS;
+        self.dominated |= warm && sm > RESIDUAL_MAX_SHARE;
+        self.on = warm
+            && !self.dominated
+            && if self.on {
+                // Stays on while the share lasts and the modulus test does not veto: once on,
+                // the decisions are made on the cleaned symbols, so `z − â` keeps a mean
+                // along any `μ` removed (it would hold a carrier that vanished).
+                sm >= 0.5 * self.on_share
+                    && sm <= RESIDUAL_MAX_SHARE
+                    && modulus(if self.modulus {
+                        RESIDUAL_VAR_OFF
+                    } else {
+                        RESIDUAL_VAR_VETO
+                    })
+            } else {
+                sm >= self.on_share
+                    && sm <= RESIDUAL_ON_MAX_SHARE
+                    && if self.modulus {
+                        modulus(RESIDUAL_VAR_ON)
+                    } else {
+                        sd >= RESIDUAL_DD_SHARE * self.on_share && modulus(RESIDUAL_VAR_VETO)
+                    }
+            };
         if self.on {
             self.seen = true;
             self.share_on = Some(sm);
@@ -1783,8 +1830,10 @@ impl ResidualMean {
     fn restart(&mut self) {
         *self = ResidualMean {
             seen: self.seen,
+            dominated: self.dominated,
             share_on: self.share_on,
-            ..ResidualMean::new(self.modulus)
+            on_share: self.on_share,
+            ..ResidualMean::new(self.modulus, 2)
         };
     }
 }
@@ -2057,7 +2106,7 @@ impl SymbolSync {
             err_w: Ema::new(256.0),
             ac_mean: (Ema::new(256.0), Ema::new(256.0)),
             ac_s: Ema::new(256.0),
-            resid: ResidualMean::new(eq.is_some()),
+            resid: ResidualMean::new(eq.is_some(), p.constellation().order()),
             symbols: Vec::new(),
             trajectory: Vec::new(),
             halves: None,
@@ -2165,7 +2214,7 @@ impl SymbolSync {
         self.err_w = Ema::new(256.0);
         self.ac_mean = (Ema::new(256.0), Ema::new(256.0));
         self.ac_s = Ema::new(256.0);
-        self.resid = ResidualMean::new(self.eq.is_some());
+        self.resid = ResidualMean::new(self.eq.is_some(), self.c.order());
         if let Some(e) = &mut self.eq {
             e.reset();
         }
@@ -5017,22 +5066,23 @@ mod tests {
     /// never removed from an 8-PSK without one (Es/N0 6…20 dB, 200 000 symbols), nor while it
     /// turns against the loop (10 Hz at 2400 Bd), nor from data with a mean of its own
     /// (symbol 0 with an extra probability of 0.25 / 0.4, by the decisions and by the modulus
-    /// test); from 7 % of the power on (3 % is the threshold) it is, and the symbols then have
-    /// no mean left; a carrier-dominated signal (60 % in the carrier) keeps it.
+    /// test); from 7 % of the power on (3 % is the threshold) it is, and the symbols then
+    /// have no mean left; a carrier-dominated signal (60 % in the carrier) keeps it, and so
+    /// does a BPSK.
     #[test]
     fn residual_mean_removes_only_a_residual_carrier() {
         for modulus in [false, true] {
             for esn0 in [6.0, 12.0, 20.0] {
                 let syms = resid_symbols(200_000, esn0, 0.0, 0.0, 0.0, 0.0);
-                let mut r = ResidualMean::new(modulus);
+                let mut r = ResidualMean::new(modulus, 8);
                 assert_eq!(resid_run(&mut r, &syms), syms, "Es/N0 {esn0}: removed");
             }
             let syms = resid_symbols(50_000, 14.0, 0.1, 0.0, TAU * 10.0 / 2400.0, 0.0);
-            let mut r = ResidualMean::new(modulus);
+            let mut r = ResidualMean::new(modulus, 8);
             assert_eq!(resid_run(&mut r, &syms), syms, "removed a turning carrier");
             for bias in [0.25, 0.4] {
                 let syms = resid_symbols(50_000, 16.0, 0.0, 0.0, 0.0, bias);
-                let mut r = ResidualMean::new(modulus);
+                let mut r = ResidualMean::new(modulus, 8);
                 assert_eq!(
                     resid_run(&mut r, &syms),
                     syms,
@@ -5042,7 +5092,7 @@ mod tests {
             }
             for resid in [0.07, 0.1, 0.15] {
                 let syms = resid_symbols(20_000, 14.0, resid, 1.0, 0.0, 0.0);
-                let mut r = ResidualMean::new(modulus);
+                let mut r = ResidualMean::new(modulus, 8);
                 let out = resid_run(&mut r, &syms);
                 assert!(r.offset().is_some(), "residual {resid}: not removed");
                 let tail = &out[out.len() / 2..];
@@ -5051,8 +5101,12 @@ mod tests {
                 assert!(r.share_on.is_some_and(|s| (s - resid).abs() < 0.03));
             }
             let syms = resid_symbols(20_000, 14.0, 0.6, 1.0, 0.0, 0.0);
-            let mut r = ResidualMean::new(modulus);
+            let mut r = ResidualMean::new(modulus, 8);
             assert_eq!(resid_run(&mut r, &syms), syms, "carrier-dominated: removed");
+            // The gate reads only the mean's share (the decisions here are the 8-PSK's).
+            let syms = resid_symbols(20_000, 14.0, 0.15, 1.0, 0.0, 0.0);
+            let mut r = ResidualMean::new(modulus, 2);
+            assert_eq!(resid_run(&mut r, &syms), syms, "BPSK: removed");
         }
     }
 

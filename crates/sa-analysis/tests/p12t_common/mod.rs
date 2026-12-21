@@ -31,6 +31,10 @@ pub struct Rec {
     /// The PSK's symbol indices (point `e^{j2πi/M}`; `None`: random), for the
     /// unbalanced-data cases.
     pub syms: Option<Vec<u32>>,
+    /// The residual carrier ends at this time (s).
+    pub resid_until: f64,
+    /// A symbol-spaced multipath channel `(delay in symbols, (re, im))` (sa-gen's).
+    pub chan: Vec<(f64, (f64, f64))>,
 }
 
 impl Rec {
@@ -44,6 +48,8 @@ impl Rec {
             resid: 0.0,
             tone: None,
             syms: None,
+            resid_until: f64::INFINITY,
+            chan: Vec::new(),
         }
     }
 
@@ -88,6 +94,7 @@ impl Rec {
             &ShapedExtra {
                 symbols,
                 q_offset: self.oqpsk,
+                channel: self.chan.clone(),
                 ..ShapedExtra::default()
             },
         ) else {
@@ -102,6 +109,7 @@ impl Rec {
             let t = i as f64 / SR;
             let mut s = Complex32::new(0.0, 0.0);
             if let Some(g) = gain_db(t) {
+                let a_car = if t < self.resid_until { a_car } else { 0.0 };
                 let car = Complex32::from_polar(a_car as f32, (TAU * FC * t) as f32);
                 let g = 10f64.powf(g / 20.0) as f32;
                 s = (*v * a_mod as f32 + car) * g * Complex32::from_polar(1.0, ph as f32);
@@ -178,7 +186,8 @@ pub const RESID_STEP_AT: f64 = 5.0;
 /// the residual carrier (it moves with the signal), `RESID_DF0` Hz off the entered carrier
 /// from the start and `RESID_STEP` Hz more from `RESID_STEP_AT` s; the tracked carrier must
 /// stay within the speed's limit (`limit`) over 1.5…5 s (after the acquisition) and 7…10 s
-/// (after the step). Returns the failures and one line per run.
+/// (after the step), and a BPSK must keep its carrier. Returns the failures and one line per
+/// run.
 pub fn residual_sweep(
     runs: &[ResidualRun],
     limit: impl Fn(PllSpeed) -> f64,
@@ -210,10 +219,14 @@ pub fn residual_sweep(
             pll.name()
         );
         let line = format!(
-            "{tag}: before the step {d1:.2}, after {d2:.2}, AFC {:?}",
-            r.stats.afc_offset_hz
+            "{tag}: before the step {d1:.2}, after {d2:.2}, AFC {:?}, removed {:?}",
+            r.stats.afc_offset_hz, r.stats.residual_carrier_share
         );
-        if d1 > limit(pll) || d2 > limit(pll) {
+        // A BPSK keeps its carrier (its loop follows it as a pilot).
+        if d1 > limit(pll)
+            || d2 > limit(pll)
+            || (m == Mod::Bpsk && r.stats.residual_carrier_share.is_some())
+        {
             fails.push(line.clone());
         }
         lines.push(line);
@@ -271,47 +284,93 @@ pub fn diff_ser(r: &DemodResult, truth: &[u32], m: u32, wins: &[(usize, usize)])
         .collect()
 }
 
-/// A PSK whose symbols have a mean of their own, without a carrier (P-12 follow-up review):
-/// `(name, modulation, Es/N0 dB, symbol indices, carrier offset Hz)`. 6 s records:
-/// - an unmodulated preamble (symbol 0 for 0.5 s), then random data, on the carrier and
-///   20 Hz off;
-/// - unbalanced data: symbol 0 with an extra probability of 0.25 / 0.4;
-/// - stretches of 300 symbols, every other one half symbol 0.
-pub type DataMeanCase = (String, Mod, f64, Vec<u32>, f64);
+/// How a [`DataMeanCase`] is judged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DataMeanKind {
+    /// No carrier: nothing removed, the SER as before (see [`data_mean_runs`]).
+    Plain,
+    /// A residual carrier of 10 % for 3 s with balanced data, then no carrier and unbalanced
+    /// data: the removal must stop (it held itself on by its own decisions), the SER over
+    /// 4…6 s at most 1 % (main 0.2…0.7 %) and the carrier locked.
+    SelfLock,
+    /// Unbalanced data through a symbol-spaced multipath channel (the ISI makes a real
+    /// constant `Σh_k·E[a]`): with the equalizer the SER over 4…6 s at most 1 % (main ≤ 0.5 %)
+    /// and locked; without it (main fails: SER 16…58 %) nothing removed.
+    Multipath,
+}
+
+/// A PSK whose symbols have a mean of their own (P-12 follow-up review).
+#[derive(Clone, Debug)]
+pub struct DataMeanCase {
+    pub name: String,
+    pub m: Mod,
+    pub esn0: f64,
+    /// The transmitted symbol indices.
+    pub syms: Vec<u32>,
+    /// Carrier offset, Hz.
+    pub df: f64,
+    /// Residual carrier share until 3 s ([`DataMeanKind::SelfLock`]).
+    pub resid: f64,
+    pub chan: Vec<(f64, (f64, f64))>,
+    pub kind: DataMeanKind,
+}
 
 /// Symbols of the unmodulated preamble of [`data_mean_cases`].
 pub const PREAMBLE: usize = (0.5 * BR) as usize;
 
-/// The cases of [`DataMeanCase`] for 8-PSK at 16 dB and QPSK at 10 dB (`seed`: the data).
+/// The 6 s cases (`seed`: the data):
+/// - 8-PSK at 16 dB and QPSK at 10 dB: an unmodulated preamble (symbol 0 for 0.5 s), then
+///   random data, on the carrier and 20 Hz off; unbalanced data (symbol 0 with an extra
+///   probability of 0.25 / 0.4); stretches of 300 symbols, every other one half symbol 0;
+/// - 8-PSK at 16 dB, 10 % residual carrier for 3 s, then none and symbol 0 with an extra
+///   probability of 0.2 / 0.3 / 0.4 ([`DataMeanKind::SelfLock`]);
+/// - QPSK at 14 dB and 8-PSK at 20 dB, unbalanced (0.25 / 0.4) through the channel
+///   `[1, 0.5∠1.2, 0.3∠−2.5]` ([`DataMeanKind::Multipath`]).
 pub fn data_mean_cases(seed: u64) -> Vec<DataMeanCase> {
     let n = (6.0 * BR) as usize + 10;
     let mut rng = sa_gen::Rng::new(seed);
     let mut out = Vec::new();
+    let case = |name: String, m: Mod, esn0: f64, syms: Vec<u32>| DataMeanCase {
+        name,
+        m,
+        esn0,
+        syms,
+        df: 0.0,
+        resid: 0.0,
+        chan: Vec::new(),
+        kind: DataMeanKind::Plain,
+    };
+    let rand = |rng: &mut sa_gen::Rng, m: Mod| (rng.next_u64() % u64::from(m.demod().0)) as u32;
     for (m, esn0) in [(Mod::Psk8, 16.0), (Mod::Qpsk, 10.0)] {
-        let mm = u64::from(m.demod().0);
-        let rand = |rng: &mut sa_gen::Rng| (rng.next_u64() % mm) as u32;
         let pre: Vec<u32> = (0..n)
-            .map(|k| if k < PREAMBLE { 0 } else { rand(&mut rng) })
+            .map(|k| if k < PREAMBLE { 0 } else { rand(&mut rng, m) })
             .collect();
         for df in [0.0, 20.0] {
-            out.push((
-                format!("{} {esn0} dB preamble {df} Hz", m.name()),
-                m,
-                esn0,
-                pre.clone(),
+            out.push(DataMeanCase {
                 df,
-            ));
+                ..case(
+                    format!("{} {esn0} dB preamble {df} Hz", m.name()),
+                    m,
+                    esn0,
+                    pre.clone(),
+                )
+            });
         }
         for p in [0.25, 0.4] {
             let syms: Vec<u32> = (0..n)
-                .map(|_| if rng.uniform() < p { 0 } else { rand(&mut rng) })
+                .map(|_| {
+                    if rng.uniform() < p {
+                        0
+                    } else {
+                        rand(&mut rng, m)
+                    }
+                })
                 .collect();
-            out.push((
+            out.push(case(
                 format!("{} {esn0} dB unbalanced {p}", m.name()),
                 m,
                 esn0,
                 syms,
-                0.0,
             ));
         }
         let syms: Vec<u32> = (0..n)
@@ -319,69 +378,132 @@ pub fn data_mean_cases(seed: u64) -> Vec<DataMeanCase> {
                 if (k / 300) % 2 == 1 && rng.uniform() < 0.5 {
                     0
                 } else {
-                    rand(&mut rng)
+                    rand(&mut rng, m)
                 }
             })
             .collect();
-        out.push((
+        out.push(case(
             format!("{} {esn0} dB stretches", m.name()),
             m,
             esn0,
             syms,
-            0.0,
         ));
+    }
+    for p in [0.2, 0.3, 0.4] {
+        let m = Mod::Psk8;
+        let syms: Vec<u32> = (0..n)
+            .map(|k| {
+                if k >= (3.0 * BR) as usize && rng.uniform() < p {
+                    0
+                } else {
+                    rand(&mut rng, m)
+                }
+            })
+            .collect();
+        out.push(DataMeanCase {
+            resid: 0.1,
+            kind: DataMeanKind::SelfLock,
+            ..case(
+                format!("8-PSK 16 dB carrier 10 % then unbalanced {p}"),
+                m,
+                16.0,
+                syms,
+            )
+        });
+    }
+    let chan = vec![
+        (0.0, (1.0, 0.0)),
+        (1.0, (0.5 * 1.2f64.cos(), 0.5 * 1.2f64.sin())),
+        (2.0, (0.3 * (-2.5f64).cos(), 0.3 * (-2.5f64).sin())),
+    ];
+    for (m, esn0) in [(Mod::Qpsk, 14.0), (Mod::Psk8, 20.0)] {
+        for p in [0.25, 0.4] {
+            let syms: Vec<u32> = (0..n)
+                .map(|_| {
+                    if rng.uniform() < p {
+                        0
+                    } else {
+                        rand(&mut rng, m)
+                    }
+                })
+                .collect();
+            out.push(DataMeanCase {
+                chan: chan.clone(),
+                kind: DataMeanKind::Multipath,
+                ..case(
+                    format!("{} {esn0} dB multipath unbalanced {p}", m.name()),
+                    m,
+                    esn0,
+                    syms,
+                )
+            });
+        }
     }
     out
 }
 
 /// Runs the [`data_mean_cases`] picked by `pick` at `speeds`, with and without the equalizer:
-/// none may treat the data's mean as a residual carrier: nothing is removed (then the
-/// demodulation is that of main before the removal: all 160 runs of the slow set gave the
-/// same SER, MER and lock), and the differential SER is at most 35 % over the first 300
-/// symbols after the preamble (main: up to 31 % at Fast / Hard, a slip in the transition from
-/// the preamble; 0.7…2.8 % at Medium / Slow), 2 % over the next 600, 1 % from symbol 3000 on,
-/// the carrier locked, the MER at least 15.3 (8-PSK) / 9.5 dB (QPSK). Returns the failures
-/// and one line per run.
+/// none may treat the data's mean as a residual carrier. [`DataMeanKind::Plain`]: nothing is
+/// removed (then the demodulation is that of main before the removal: all its runs of the
+/// slow set gave the same SER, MER and lock), and the differential SER is at most 35 % over
+/// the first 300 symbols after the preamble (main: up to 31 % at Fast / Hard, a slip in the
+/// transition from the preamble; 0.7…2.8 % at Medium / Slow), 2 % over the next 600, 1 % from
+/// symbol 3000 on, the carrier locked, the MER at least 15.3 (8-PSK) / 9.5 dB (QPSK); the
+/// other kinds as documented there. Returns the failures and one line per run.
 pub fn data_mean_runs(
     seeds: &[u64],
     pick: impl Fn(&DataMeanCase) -> bool,
     speeds: &[PllSpeed],
 ) -> (Vec<String>, Vec<String>) {
+    let late = ((4.0 * BR) as usize, (6.0 * BR) as usize);
     let wins = [
         (PREAMBLE + 10, PREAMBLE + 300),
         (PREAMBLE + 300, PREAMBLE + 900),
         (3000, 14000),
+        late,
     ];
     let (mut fails, mut lines) = (Vec::new(), Vec::new());
     for &seed in seeds {
         for c in data_mean_cases(seed).iter().filter(|c| pick(c)) {
-            let (name, m, esn0, syms, df) = c;
-            let mut rec = Rec::new(*m, *esn0, 6.0, 7 + seed);
-            rec.syms = Some(syms.clone());
-            let s = rec.build(|_| Some(0.0), |_| *df);
+            let mut rec = Rec::new(c.m, c.esn0, 6.0, 7 + seed);
+            rec.syms = Some(c.syms.clone());
+            rec.resid = c.resid;
+            rec.resid_until = 3.0;
+            rec.chan = c.chan.clone();
+            let df = c.df;
+            let s = rec.build(|_| Some(0.0), |_| df);
             for &pll in speeds {
                 for eq in [false, true] {
-                    let r = run(&s, *m, pll, eq);
-                    let e = diff_ser(&r, syms, m.demod().0, &wins);
+                    let r = run(&s, c.m, pll, eq);
+                    let e = diff_ser(&r, &c.syms, c.m.demod().0, &wins);
                     let st = &r.stats;
-                    let mer_min = if *m == Mod::Psk8 { 15.3 } else { 9.5 };
                     let line = format!(
-                        "{name} seed {seed} {} eq {eq}: SER {:.4} {:.4} {:.4}, MER {:.1}, locked {}, removed {:?}",
+                        "{} seed {seed} {} eq {eq}: SER {:.4} {:.4} {:.4} {:.4}, MER {:.1}, locked {}, removed {:?}",
+                        c.name,
                         pll.name(),
                         e[0],
                         e[1],
                         e[2],
+                        e[3],
                         st.mer_db,
                         st.carrier_locked,
                         st.residual_carrier_share
                     );
-                    if e[0] > 0.35
-                        || e[1] > 0.02
-                        || e[2] > 0.01
-                        || !st.carrier_locked
-                        || st.mer_db < mer_min
-                        || st.residual_carrier_share.is_some()
-                    {
+                    let bad = match c.kind {
+                        DataMeanKind::Plain => {
+                            let mer_min = if c.m == Mod::Psk8 { 15.3 } else { 9.5 };
+                            e[0] > 0.35
+                                || e[1] > 0.02
+                                || e[2] > 0.01
+                                || !st.carrier_locked
+                                || st.mer_db < mer_min
+                                || st.residual_carrier_share.is_some()
+                        }
+                        DataMeanKind::SelfLock => e[3] > 0.01 || !st.carrier_locked,
+                        DataMeanKind::Multipath if eq => e[3] > 0.01 || !st.carrier_locked,
+                        DataMeanKind::Multipath => st.residual_carrier_share.is_some(),
+                    };
+                    if bad {
                         fails.push(line.clone());
                     }
                     lines.push(line);

@@ -1171,12 +1171,15 @@ measured and followed: when the AFC finds no X^N line (a carrier of 7 % or more 
 power bends its points so far that the line collapses) it removes the strongest line of the
 plain spectrum and measures again, and takes the new line only when it sits at that line's
 carrier (a residual carrier moves with the signal; a CW interferer elsewhere in the band is
-not taken). While the loop tracks, the carrier is a fixed point in the derotated symbols: from
-3 % of their power (up to 50 %, above which the signal counts as carrier-dominated) its running
-mean over 512 symbols is taken off before the decisions (with the equalizer, off its input)
-once it is confirmed as a carrier: the decisions leave it over (with the equalizer: the
-symbols keep a constant modulus around it). A mean that is in the data itself (an unmodulated
-preamble, unbalanced or idle data) is not removed. The constellation and the trajectory are
+not taken). While the loop of a QPSK or 8-PSK tracks, the carrier is a fixed point in the
+derotated symbols: from 3 % of their power (up to 30 %; a signal whose mean ever held over
+40 % counts as carrier-dominated and keeps its carrier) its running mean over 512 symbols is
+taken off before the decisions (with the equalizer, off its input) once it is confirmed as a
+carrier: the decisions leave it over and the symbols keep a constant modulus around it (with
+the equalizer the modulus alone). A mean that is in the data itself (an unmodulated
+preamble, unbalanced or idle data), also when a carrier vanishes and such data follows, is
+not removed. A BPSK keeps its carrier (it bends its points too little to matter, and the
+loop follows it as a pilot). The constellation and the trajectory are
 shown as received, as in SA (the points sit around the carrier's offset); the MER is that of
 the symbols without the carrier, and the status says **Residual carrier removed (x %): MER
 without it**. BPSK / QPSK / 8-PSK with 3…15 % in the carrier are acquired 25 Hz off and

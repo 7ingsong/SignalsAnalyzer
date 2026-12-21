@@ -19,7 +19,10 @@ mod ht_common;
 mod p12t_common;
 
 use ht_common::{Mod, demod, limit, params};
-use p12t_common::{BR, FC, Rec, ResidualRun, data_mean_runs, dev, nearest, residual_sweep, run};
+use p12t_common::{
+    BR, DataMeanCase, DataMeanKind, FC, Rec, ResidualRun, data_mean_runs, dev, nearest,
+    residual_sweep, run,
+};
 use sa_analysis::phaseplane::{OffsetMode, PllSpeed};
 
 /// A shallow fade longer than `EQ_FADE_MAX` strobes while locked (the reviewer's open
@@ -244,13 +247,25 @@ fn residual_carriers_are_acquired_and_followed() {
 /// A PSK whose data has a mean of its own (an unmodulated preamble, unbalanced or patterned
 /// data) is no residual carrier (reviewer's finding on 1bee0ab: the mean removal pushed the
 /// 8-PSK points across the decision boundaries, SER 17…40 % for ≈ 500 symbols after a
-/// preamble, 6.5…42 % on unbalanced data, the lock lost). Reduced set (8-PSK at 16 dB, Hard,
-/// eq off / on; the full set is `slow_p12t_residual_carrier.rs`): as before the removal.
+/// preamble, 6.5…42 % on unbalanced data, the lock lost; on 4f62be4 a removal on held itself
+/// on by its own decisions after the carrier vanished under unbalanced data, 35…37 %).
+/// Reduced set (8-PSK at 16 dB: preamble and unbalanced on the carrier, the carrier
+/// vanishing under 0.4; QPSK multipath unbalanced 0.4; Medium / Hard, eq off / on; the full
+/// set is `slow_p12t_residual_carrier.rs`).
 #[test]
 fn data_with_a_mean_is_no_residual_carrier() {
-    let (fails, lines) = data_mean_runs(&[5], |c| c.1 == Mod::Psk8, &[PllSpeed::Hard]);
-    for l in &lines {
-        println!("{l}");
+    let pick = |c: &DataMeanCase| match c.kind {
+        DataMeanKind::Plain => c.m == Mod::Psk8 && c.df == 0.0,
+        DataMeanKind::SelfLock => c.name.ends_with("0.4"),
+        DataMeanKind::Multipath => c.m == Mod::Qpsk && c.name.ends_with("0.4"),
+    };
+    let mut fails = Vec::new();
+    for pll in [PllSpeed::Medium, PllSpeed::Hard] {
+        let (f, lines) = data_mean_runs(&[5], pick, &[pll]);
+        for l in &lines {
+            println!("{l}");
+        }
+        fails.extend(f);
     }
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
