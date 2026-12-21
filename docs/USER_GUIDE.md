@@ -1697,12 +1697,47 @@ the phase detector; `…` while the raster of a new view is computed).
 
 Opened from PhasePlane, the demodulators, or **Tools ▸ Open bit stream...**:
 
-* rows of adjustable width with suggested widths (FFT autocorrelation pooled over the
-  multiples of a period, computed in the background, block-wise in O(max period) memory;
-  frames up to 16 384 bits);
+* rows of adjustable **Width** (bits per row) with suggested widths: the strongest periods
+  found in the background (buttons next to **Find period…**; the best one is taken as the
+  width when the viewer opens); **−** / **+** and the **↑** / **↓** keys change the width by
+  **Step** bits;
 * sync word search (0/1 or `0x...`, error tolerance, inverted; background job);
-* Invert / Differential (the periods are recomputed);
+* Invert (Polarity) / Differential (the periods are recomputed);
 * the file format is guessed or chosen (0/1, HEX with `x` / `0x`, bytes).
+
+**Find period…** opens the period panel: **Min**, **Max** (auto: an eighth of the stream, at
+most 4096; type up to 16 384 for longer frames), **Level %** and **Find** (a background job
+with a progress bar and Stop). The list gives each candidate period with its score in **% of
+the best** and its **agreement** (the % of bits equal to the bit one period later: 50 % for
+random bits, 100 % for an exact repetition); `×2`, `×3` … mark multiples of a listed period,
+which come right after it. The plot shows the score of every period of the range (% of the
+best) with the Level line (orange) and the significance limit (grey); the current width is
+the yellow line. Click a candidate or a peak of the plot to use it as the width. The score
+is a significance against chance: the correlation of the bits one period apart above the
+background of the neighbouring lags, pooled over the first 16 multiples and normalised by the
+number of overlapping bits, so a long lag with few pairs does not beat a short true period.
+
+*Example (async FSK Baudot, the "D" button of the FSK dem):* ITA-2 characters take 7.5 bits
+(start, 5 data bits, 1.5 stop bits), so two characters repeat every 15 bits: Find period
+lists 15 first, then 30, 45, … as its multiples. At width 15 the start and stop bits form
+straight columns; with **Zoom Y** 1–2 px the whole record fits and the columns are easy to
+see. Use the bit slip (◀ ▶ or ← / →) to move a start bit to the first column.
+
+**View.** **Zoom X** (cell width) and **Y** (row height, down to 1 px) are separate;
+**Grid** draws the cell lines where cells are 4 px or more, and the code group boundaries;
+the colour scheme (Grey, Amber, Ocean, Paper) is chosen next to it. **Code** (5, 7 or 8 bits)
+sets the group of **Reverse order** (the bits of each group, counted from the row start, are
+shown in reverse: first bit = LSB) and of the Hex / Text views. **Slip** shifts the start of
+the rows by one bit (◀ ▶, the ← / → keys, or type the number of bits skipped). PageUp /
+PageDown, Home / End and the wheel scroll the rows. **Bits** shows the raster, **Hex** each
+row as code groups in hex, **Text** one character per group (5 bits: ITA-2 letters — ITA-2
+sends the LSB first, so tick Reverse order; 7 / 8 bits: ASCII, `·` for the rest). The views
+are no decoder: start / stop bits and letter / figure shifts are not handled.
+
+**Read-out.** The line under the raster shows the bit under the pointer (index, row, column,
+value) and the next 4 bytes from it in hex (with Reverse order applied), the selection (drag
+over the raster; a click clears it) with its size, the first row shown and the slip. **Width
+= selection** makes the selected length the width.
 
 ## OFDM analysis
 

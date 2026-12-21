@@ -469,8 +469,21 @@ sa bits search b.txt --pattern 0x5575F5 --errors 1
 ```
 
 `bits view` prints the raster with suggested row widths (`none` when no width repeats
-significantly; a width with a score below 0.3 is marked `weak`, JSON `weak`); `--pattern`
-highlights a sync word.
+significantly; a width with a score below 0.3 is marked `weak`, JSON `weak`) and the period
+candidates of the viewer's Find period panel: period, % of the best, agreement (% of bits
+equal one period later), significance z and `×k of P` for a multiple of a listed period
+(JSON `periods[].relative`, `agreement`, `z`, `multiple_of`; `min_period`, `max_period`).
+`--min-period` (2) / `--max-period` (default an eighth of the stream, at most 4096; at most
+16 384) set the range, `--level` (20 %) the listing threshold, `--candidates` (8) their
+number. `--pattern` highlights a sync word. `--show hex|text` prints each row as code groups
+in hex or as characters (`--code 5|7|8`, 5 = ITA-2 letters), `--reverse` reverses the bits
+inside each group, `--offset N` skips N bits (bit slip).
+
+```sh
+sa bits view bits.txt --rows 8                       # async Baudot: 15 (×2 30, ×3 45 …)
+sa bits view bits.txt --min-period 5 --max-period 100 --level 50
+sa bits view bits.txt --width 15 --show hex --offset 1
+```
 `bits search` finds a sync word with an error tolerance. The input format (`--format
 text|hex|bytes`) is guessed if not given.
 
