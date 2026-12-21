@@ -1407,6 +1407,9 @@ impl BitWin {
 }
 
 #[cfg(test)]
+mod d30t_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
