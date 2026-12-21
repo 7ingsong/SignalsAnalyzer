@@ -1179,6 +1179,7 @@ pub fn run_bits(c: &BitsCmd, out: &mut impl Write) -> Result<()> {
         } else {
             periods
                 .iter()
+                .filter(|p| p.multiple_of.is_none())
                 .map(|p| {
                     format!(
                         "{} ({:.2}{})",
@@ -1248,21 +1249,37 @@ pub fn run_bits(c: &BitsCmd, out: &mut impl Write) -> Result<()> {
         }
         return Ok(());
     }
-    for (r, row) in bits[off..].chunks(w).take(a.rows).enumerate() {
+    // Stream positions in display order (Order applied), so the brackets of a sync word
+    // follow the displayed neighbours.
+    let rows: Vec<(usize, Vec<usize>)> = bits[off..]
+        .chunks(w)
+        .take(a.rows)
+        .enumerate()
+        .map(|(r, row)| {
+            let start = off + r * w;
+            let ks = (0..row.len())
+                .map(|i| start + bitview::order_index(i, row.len(), a.code, a.reverse))
+                .collect();
+            (start, ks)
+        })
+        .collect();
+    let disp: Vec<usize> = rows.iter().flat_map(|(_, ks)| ks.iter().copied()).collect();
+    let mut j: usize = 0;
+    for (start, ks) in &rows {
         let mut s = String::with_capacity(w * 2);
-        for i in 0..row.len() {
-            let k = off + r * w + bitview::order_index(i, row.len(), a.code, a.reverse);
-            let b = bits[k];
-            let c = if b == 1 { '1' } else { '0' };
-            if hl[k] && (k == 0 || !hl[k - 1]) {
+        for &k in ks {
+            let prev = j.checked_sub(1).map(|p| disp[p]);
+            let next = disp.get(j + 1).copied();
+            if hl[k] && !prev.is_some_and(|p| hl[p]) {
                 s.push('[');
             }
-            s.push(c);
-            if hl[k] && (k + 1 == bits.len() || !hl[k + 1]) {
+            s.push(if bits[k] == 1 { '1' } else { '0' });
+            if hl[k] && !next.is_some_and(|n| hl[n]) {
                 s.push(']');
             }
+            j += 1;
         }
-        writeln!(out, "{:>8} {s}", off + r * w)?;
+        writeln!(out, "{start:>8} {s}")?;
     }
     Ok(())
 }

@@ -59,6 +59,9 @@ fn d30_period_candidates_and_views() {
     let fs = f.to_str().unwrap();
     let t = ok(&["bits", "view", fs, "--rows", "4"]);
     assert!(t.contains("Suggested row widths: 15 ("), "{t}");
+    // Fundamentals only on that line (multiples in the table).
+    let line = t.lines().find(|l| l.starts_with("Suggested")).unwrap();
+    assert!(!line.contains(" 30 ("), "{line}");
     assert!(t.contains("Period candidates (2…"), "{t}");
     let row15 = t
         .lines()
@@ -152,6 +155,9 @@ fn d30_hex_text_order_slip() {
     assert!(t.contains("       0 12 96\n"), "{t}");
     let t = ok(&[&base[..], &["--show", "hex", "--offset", "8"]].concat());
     assert!(t.contains("       8 69 48\n"), "{t}");
+    // A sync word under Order: the brackets enclose the displayed (reversed) group.
+    let t = ok(&[&base[..], &["--reverse", "--pattern", "0x48"]].concat());
+    assert!(t.contains("       0 [00010010]10010110\n"), "{t}");
     // Bits view with Order: the first byte reversed.
     let t = ok(&[&base[..], &["--reverse"]].concat());
     assert!(t.contains("       0 0001001010010110\n"), "{t}");

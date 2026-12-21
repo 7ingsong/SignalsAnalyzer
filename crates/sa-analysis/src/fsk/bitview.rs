@@ -151,8 +151,8 @@ pub struct PeriodCandidate {
     /// the next one, 0 = no relation); see [`PeriodCandidate::weak`].
     pub score: f64,
     /// Significance of the period: pooled excess correlation of its first [`POOL_LAGS`]
-    /// multiples in units of the standard deviation of random bits (z-score against the
-    /// chance level; the candidates are ranked by it).
+    /// multiples against the chance level, calibrated on the spread of all the periods'
+    /// scores ([`period_search`]); `relative` and the ranking use the uncalibrated score.
     #[serde(default)]
     pub z: f64,
     /// `z` in % of the best candidate's ("% of best" of the Find period list).
@@ -180,11 +180,14 @@ impl PeriodCandidate {
     }
 }
 
-/// Significance (z) a period must reach to be listed ([`period_search`]). Random bits
-/// exceed it at one of the 4096 periods of the default range with a probability of a few %
-/// per stream; a 32-bit sync word in 30 frames of 1000 bits reaches ≈ 17, the start / stop
-/// bits of 800 asynchronous ITA-2 characters ≈ 100.
-pub const PERIOD_Z: f64 = 4.5;
+/// Calibrated significance (z) a period must reach to be listed ([`period_search`]). Over
+/// the default range (100 streams of 6000 / 40 000 bits each, `slow_d30_period_calibration`)
+/// random, Markov, biased and 1.3-samples-per-symbol bits gave a false candidate in at most
+/// 1 % of the streams, bits repeated 2× / 3× in 5 % / 3 %; a 32-bit sync word in 30 frames
+/// of 1000 bits reaches ≈ 17, in 12 frames of 3000 bits just above it (the faintest
+/// structure the tester's suite asks for), the start / stop bits of 800 asynchronous ITA-2
+/// characters ≈ 100.
+pub const PERIOD_Z: f64 = 5.0;
 /// Largest period the search accepts (bits).
 pub const MAX_PERIOD: usize = 16_384;
 /// Largest period of the default range ([`default_max_period`]).
@@ -200,6 +203,8 @@ const BACKGROUND_HALF: usize = 8;
 /// a longer one with at least this fraction of a dividing candidate's significance is marked
 /// as its multiple.
 const ECHO_RATIO: f64 = 0.8;
+/// Row correlation of a period that repeats exactly enough to need no calibration.
+const STRONG_ROW_SCORE: f64 = 0.5;
 
 /// Default largest period for a stream of `len` bits: at least 8 rows, at most
 /// [`DEFAULT_MAX_PERIOD`] (a longer search only adds noisy long lags; enter a larger Max for
@@ -240,12 +245,15 @@ pub struct PeriodSearch {
     /// Range actually searched.
     pub min: usize,
     pub max: usize,
-    /// Significance of each period `min..=max` (index `p − min`).
+    /// Score (uncalibrated significance) of each period `min..=max` (index `p − min`).
     pub z: Vec<f64>,
     /// Agreement (%) of each period `min..=max`.
     pub agreement: Vec<f64>,
-    /// Significance of the best candidate ([`PERIOD_Z`] if there is none): 100 % of the plot.
+    /// Score of the best candidate ([`PERIOD_Z`] if there is none): 100 % of the plot.
     pub z_best: f64,
+    /// Score at the significance limit (calibrated [`PERIOD_Z`]; the plot's grey line).
+    #[serde(default)]
+    pub z_limit: f64,
     /// Candidates, best first (a fundamental before its multiples).
     pub candidates: Vec<PeriodCandidate>,
 }
@@ -347,9 +355,13 @@ fn block_acf(
 ///   former search over 16 384 periods pooled all multiples and returned noisy 1600-bit lags
 ///   on a 6000-bit async Baudot stream); pooling only the first multiples keeps a period
 ///   coherent where the bit clock drifts or idle gaps break the phase;
-/// * the agreement (fraction of `b_i = b_{i+P}`) and the single-lag score are reported.
+/// * the agreement (fraction of `b_i = b_{i+P}`) and the single-lag score are reported;
+/// * `z` is calibrated on the data, `z_c = (z − median z) / max(1, 1.4826·MAD z)` over the
+///   range: oversampled (each bit 2× / 3×, 1.3 samples per symbol) or correlated (Markov)
+///   bits widen the noise of `z`, which the i.i.d. normalisation does not see.
 ///
-/// Candidates are local maxima of `z` with `z ≥` [`PERIOD_Z`]. A divisor of a stronger
+/// Candidates are local maxima of `z` with `z_c ≥` [`PERIOD_Z`] (or, for a period with a
+/// row correlation ≥ 0.5 over ≥ 256 pairs, the uncalibrated `z ≥` [`PERIOD_Z`]). A divisor of a stronger
 /// candidate with less than 80 % of its `z` only pools that candidate's lags and is dropped,
 /// as is a period whose first lag alone has less than 1/8 of its `z` (an echo of another
 /// period's multiples);
@@ -372,6 +384,7 @@ pub fn period_search(
         z: vec![0.0; max.max(min) - min + 1],
         agreement: vec![50.0; max.max(min) - min + 1],
         z_best: PERIOD_Z,
+        z_limit: PERIOD_Z,
         candidates: Vec::new(),
     };
     if max < min || max < 2 {
@@ -385,13 +398,15 @@ pub fn period_search(
     }
     let lmax = (POOL_LAGS * max + BACKGROUND_HALF).min(len - 1);
     let r = block_acf(bits, mean, lmax, progress)?;
-    // Prefix sums of c = x − mean (agreement from the raw correlation).
-    let mut pre = Vec::with_capacity(len + 1);
-    let mut acc = 0.0f64;
-    pre.push(0.0);
-    for &b in bits {
-        acc += (if b & 1 == 1 { 1.0 } else { -1.0 }) - mean;
-        pre.push(acc);
+    // Sums of c = x − mean over the first / last p bits, p ≤ max, and in total (agreement
+    // from the raw correlation; O(max) memory).
+    let c = |b: u8| (if b & 1 == 1 { 1.0 } else { -1.0 }) - mean;
+    let total: f64 = bits.iter().map(|&b| c(b)).sum();
+    let mut head = vec![0.0f64; max + 1];
+    let mut tail = vec![0.0f64; max + 1];
+    for p in 1..=max {
+        head[p] = head[p - 1] + c(bits[p - 1]);
+        tail[p] = tail[p - 1] + c(bits[len - p]);
     }
     let np = max - min + 1;
     let mut z = vec![0.0f64; np];
@@ -433,9 +448,21 @@ pub fn period_search(
             z[p - min] = s / (var * pairs.sqrt() * (1.0 + vmed).sqrt());
         }
         let n = (len - p) as f64;
-        let raw = r[p.min(lmax)] + mean * (pre[len - p] + pre[len] - pre[p]) + mean * mean * n;
+        // Σ_{i<N−p} c_i + Σ_{i≥p} c_i.
+        let edge = (total - tail[p]) + (total - head[p]);
+        let raw = r[p.min(lmax)] + mean * edge + mean * mean * n;
         agreement[p - min] = 100.0 * (n + raw) / (2.0 * n);
     }
+    // Calibration on the data: `z` assumes independent bits; an oversampled stream (each
+    // bit repeated, a fractional number of samples per symbol) or a correlated one (Markov
+    // runs) has a wider noise distribution of `z`. Its robust spread over the searched range
+    // (1.4826·MAD around the median, never below the i.i.d. 1) gives the calibrated
+    // significance `z_c = (z − median) / scale` that the threshold applies to. A stream
+    // that repeats exactly (a strong row correlation, ≥ STRONG_ROW_SCORE over ≥ 256 pairs)
+    // has most periods structured, which inflates the spread itself: such a period needs
+    // only the uncalibrated threshold (1010…: 2).
+    let (center, scale) = robust_center_scale(&z);
+    let zc = |p: usize| (z[p - min] - center) / scale;
     let zi = |p: usize| -> f64 {
         if p < min || p > max {
             f64::NEG_INFINITY
@@ -443,8 +470,12 @@ pub fn period_search(
             z[p - min]
         }
     };
+    let significant = |p: usize| {
+        zc(p) >= PERIOD_Z
+            || (z[p - min] >= PERIOD_Z && single[p - min] >= STRONG_ROW_SCORE && len - p >= 256)
+    };
     let mut cand: Vec<usize> = (min..=max)
-        .filter(|&p| zi(p) >= PERIOD_Z && zi(p) >= zi(p - 1) && zi(p) >= zi(p + 1))
+        .filter(|&p| significant(p) && zi(p) >= zi(p - 1) && zi(p) >= zi(p + 1))
         .collect();
     // Echoes: a divisor of a stronger candidate with less than 80 % of its significance
     // (it pools that candidate's lags), and a period whose own first lag carries less than
@@ -487,19 +518,19 @@ pub fn period_search(
         .map(|&p| PeriodCandidate {
             period: p,
             score: single[p - min],
-            z: zi(p),
+            z: zc(p),
             relative: 100.0 * zi(p) / z_best,
             agreement: agreement[p - min],
             multiple_of: root(p),
         })
         .collect();
     // A multiple right after its fundamental: ranked by the fundamental's significance.
-    let key = |c: &PeriodCandidate| c.multiple_of.map_or(c.z, zi);
+    let key = |c: &PeriodCandidate| c.multiple_of.map_or(zi(c.period), zi);
     out.sort_by(|a, b| {
         key(b)
             .total_cmp(&key(a))
             .then(a.multiple_of.is_some().cmp(&b.multiple_of.is_some()))
-            .then(b.z.total_cmp(&a.z))
+            .then(zi(b.period).total_cmp(&zi(a.period)))
     });
     out.truncate(params.n);
     let _ = progress(1.0);
@@ -509,8 +540,23 @@ pub fn period_search(
         z,
         agreement,
         z_best,
+        z_limit: center + PERIOD_Z * scale,
         candidates: out,
     })
+}
+
+/// Robust centre and spread of the period scores: median and 1.4826·MAD (the standard
+/// deviation of Gaussian noise), the spread never below 1 (independent bits); `(0, 1)` for
+/// fewer than 16 periods.
+fn robust_center_scale(z: &[f64]) -> (f64, f64) {
+    if z.len() < 16 {
+        return (0.0, 1.0);
+    }
+    let mut v = z.to_vec();
+    let med = median(&mut v);
+    let mut dev: Vec<f64> = z.iter().map(|x| (x - med).abs()).collect();
+    let mad = median(&mut dev);
+    (med, (1.4826 * mad).max(1.0))
 }
 
 /// Median of a small slice (reordered).

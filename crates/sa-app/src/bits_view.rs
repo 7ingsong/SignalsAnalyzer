@@ -19,11 +19,13 @@
 use std::sync::Arc;
 
 use eframe::egui::{self, Color32, ColorImage, RichText, Sense, TextureHandle};
-use sa_analysis::fsk::bitview::{self, BitFileFormat, Match, PeriodParams, PeriodSearch};
+use sa_analysis::fsk::bitview::{
+    self, BitFileFormat, Match, PeriodCandidate, PeriodParams, PeriodSearch,
+};
 use sa_jobs::{JobHandle, JobOutcome};
 
 /// Raster texture key: width, columns, rows, first row, offset, order (code group or 0),
-/// palette, selection, stream generation, search generation.
+/// palette, stream generation, search generation (the selection is an overlay).
 type TexKey = (
     usize,
     usize,
@@ -32,7 +34,6 @@ type TexKey = (
     usize,
     usize,
     BitsPalette,
-    Option<(usize, usize)>,
     u64,
     u64,
 );
@@ -42,7 +43,7 @@ const STATUS_H: f32 = 18.0;
 /// Height of the Find period panel's list and plot (px).
 const FIND_H: f32 = 150.0;
 /// Candidates the Find period panel lists at most.
-const FIND_N: usize = 32;
+const FIND_N: usize = 256;
 
 /// Transformed stream (invert / differential).
 struct Stream {
@@ -344,8 +345,7 @@ impl BitWin {
     /// Restore [`BitWin::session_state`].
     pub fn restore_session(&mut self, st: &BitsState) {
         let restream = st.invert != self.invert || st.differential != self.differential;
-        let research = (st.min_period, st.max_period, st.level)
-            != (self.min_period, self.max_period, self.level);
+        let research = (st.min_period, st.max_period) != (self.min_period, self.max_period);
         self.invert = st.invert;
         self.differential = st.differential;
         self.width = st.width.max(1);
@@ -414,7 +414,7 @@ impl BitWin {
             "code" => {
                 let c = v.parse().unwrap_or(8);
                 if bitview::CODE_GROUPS.contains(&c) {
-                    self.code = c;
+                    self.set_code(c);
                 }
             }
             "view" => {
@@ -436,6 +436,17 @@ impl BitWin {
             "find" => self.show_find = on,
             _ => eprintln!("unknown bit viewer key '{k}'"),
         }
+    }
+
+    /// Choose the code group: 5 bits (ITA-2, sent LSB first) switches Reverse order on,
+    /// leaving 5 bits switches it off.
+    fn set_code(&mut self, c: usize) {
+        if c == 5 {
+            self.reverse = true;
+        } else if self.code == 5 {
+            self.reverse = false;
+        }
+        self.code = c;
     }
 
     /// Keys of [`BitWin::apply_kv`].
@@ -468,9 +479,20 @@ impl BitWin {
             } else {
                 self.max_period.max(self.min_period.max(2))
             },
-            level: self.level,
+            // Level, Min and Max filter the list at once (`shown`); the job lists all.
+            level: 0.0,
             n: FIND_N,
         }
+    }
+
+    /// A candidate passes Level and lies in Min…Max (filtered at once, without a new Find).
+    fn shown(&self, c: &PeriodCandidate) -> bool {
+        let max = if self.max_period == 0 {
+            usize::MAX
+        } else {
+            self.max_period
+        };
+        c.relative >= self.level && (self.min_period..=max).contains(&c.period)
     }
 
     /// Period search (Find) on the current stream in the background.
@@ -674,7 +696,7 @@ impl BitWin {
             let cands: Vec<_> = self.periods.as_ref().map_or(Vec::new(), |p| {
                 p.candidates
                     .iter()
-                    .filter(|c| c.multiple_of.is_none())
+                    .filter(|c| c.multiple_of.is_none() && self.shown(c))
                     .take(4)
                     .copied()
                     .collect()
@@ -710,12 +732,18 @@ impl BitWin {
                 .selected_text(format!("{} bit", self.code))
                 .show_ui(ui, |ui| {
                     for c in bitview::CODE_GROUPS {
-                        ui.selectable_value(&mut self.code, c, format!("{c} bit"));
+                        if ui
+                            .selectable_label(self.code == c, format!("{c} bit"))
+                            .clicked()
+                        {
+                            self.set_code(c);
+                        }
                     }
                 })
                 .response
                 .on_hover_text(
-                    "Code group of Order, Hex and Text (5: ITA-2 letters, 7 / 8: ASCII)",
+                    "Code group of Order, Hex and Text (5: ITA-2 letters, sent LSB first, so \
+                     Reverse order is switched on; 7 / 8: ASCII)",
                 );
             ui.separator();
             ui.checkbox(&mut self.invert, "Invert")
@@ -777,6 +805,7 @@ impl BitWin {
             ui.label("Sync word");
             let r = ui.add(
                 egui::TextEdit::singleline(&mut self.pattern)
+                    .id(egui::Id::unique(("bits_sync", self.id)))
                     .desired_width(200.0)
                     .hint_text("0x7E or 01111110"),
             );
@@ -876,10 +905,25 @@ impl BitWin {
                     }
                 }
             });
-            let Some(ps) = self.periods.clone() else {
+            let Some(ps) = self.periods.take() else {
                 ui.label(RichText::new("searching…").weak());
                 return;
             };
+            let auto_max = bitview::default_max_period(len);
+            let max = if self.max_period == 0 {
+                auto_max
+            } else {
+                self.max_period
+            };
+            if self.min_period.max(2) < ps.min || max.min(len / 2) > ps.max {
+                ui.label(
+                    RichText::new(format!(
+                        "Searched {}…{}: press Find for the new range",
+                        ps.min, ps.max
+                    ))
+                    .weak(),
+                );
+            }
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(230.0);
@@ -889,7 +933,9 @@ impl BitWin {
                         .id_salt(("bits_find_list", self.id))
                         .max_height(FIND_H - 16.0)
                         .show(ui, |ui| {
-                            if ps.candidates.is_empty() {
+                            let list: Vec<&PeriodCandidate> =
+                                ps.candidates.iter().filter(|c| self.shown(c)).collect();
+                            if list.is_empty() {
                                 ui.label(
                                     RichText::new(format!(
                                         "no significant period in {}…{}",
@@ -898,7 +944,7 @@ impl BitWin {
                                     .weak(),
                                 );
                             }
-                            for c in &ps.candidates {
+                            for c in list {
                                 let text = format!(
                                     "{:>6}  {:>4.0} %  {:>5.1} %{}",
                                     c.period,
@@ -930,6 +976,7 @@ impl BitWin {
                 });
                 self.score_plot(ui, &ps);
             });
+            self.periods = Some(ps);
         });
     }
 
@@ -984,7 +1031,7 @@ impl BitWin {
             font.clone(),
             Color32::from_rgb(230, 120, 60),
         );
-        let sig = y_of((100.0 * bitview::PERIOD_Z / ps.z_best) as f32);
+        let sig = y_of((100.0 * ps.z_limit / ps.z_best) as f32);
         p.hline(
             plot.x_range(),
             sig,
@@ -1047,35 +1094,50 @@ impl BitWin {
 
     /// Keyboard of the raster / text views (when the pointer is over them).
     fn keys(&mut self, ui: &egui::Ui, len: usize, page: usize) {
+        // Not while a text field / DragValue has the keyboard or a popup is open; only keys
+        // without modifiers (⌘ / Shift / Alt + arrow are left to others).
+        let ctx = ui.ctx();
+        if ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(ctx) {
+            return;
+        }
         let total = self.total_rows(len);
-        ui.input(|i| {
-            if i.key_pressed(egui::Key::ArrowLeft) {
-                self.offset = self.offset.saturating_sub(1);
-            }
-            if i.key_pressed(egui::Key::ArrowRight) {
-                self.offset = (self.offset + 1).min(len.saturating_sub(1));
-            }
-            if i.key_pressed(egui::Key::ArrowUp) {
-                self.width = self.width.saturating_sub(self.step).max(1);
-                self.auto_width = false;
-            }
-            if i.key_pressed(egui::Key::ArrowDown) {
-                self.width += self.step;
-                self.auto_width = false;
-            }
-            if i.key_pressed(egui::Key::PageDown) {
-                self.first_row = (self.first_row + page).min(total.saturating_sub(1));
-            }
-            if i.key_pressed(egui::Key::PageUp) {
-                self.first_row = self.first_row.saturating_sub(page);
-            }
-            if i.key_pressed(egui::Key::Home) {
-                self.first_row = 0;
-            }
-            if i.key_pressed(egui::Key::End) {
-                self.first_row = total.saturating_sub(page);
-            }
+        let pressed: Vec<egui::Key> = ui.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if *modifiers == egui::Modifiers::NONE => Some(*key),
+                    _ => None,
+                })
+                .collect()
         });
+        for key in pressed {
+            match key {
+                egui::Key::ArrowLeft => self.offset = self.offset.saturating_sub(1),
+                egui::Key::ArrowRight => {
+                    self.offset = (self.offset + 1).min(len.saturating_sub(1));
+                }
+                egui::Key::ArrowUp => {
+                    self.width = self.width.saturating_sub(self.step).max(1);
+                    self.auto_width = false;
+                }
+                egui::Key::ArrowDown => {
+                    self.width += self.step;
+                    self.auto_width = false;
+                }
+                egui::Key::PageDown => {
+                    self.first_row = (self.first_row + page).min(total.saturating_sub(1));
+                }
+                egui::Key::PageUp => self.first_row = self.first_row.saturating_sub(page),
+                egui::Key::Home => self.first_row = 0,
+                egui::Key::End => self.first_row = total.saturating_sub(page),
+                _ => {}
+            }
+        }
     }
 
     /// The raster of bits with the read-out line (D-30, D-30b/c).
@@ -1142,7 +1204,6 @@ impl BitWin {
             self.offset,
             order,
             self.palette,
-            sel,
             self.stream_gen,
             self.found_gen,
         );
@@ -1160,7 +1221,7 @@ impl BitWin {
                         continue;
                     };
                     let one = bits[k] == 1;
-                    let mut col = match (mask.map_or(0, |m| m[k]), one) {
+                    let col = match (mask.map_or(0, |m| m[k]), one) {
                         (1, true) => Color32::from_rgb(255, 230, 80),
                         (1, false) => Color32::from_rgb(150, 110, 0),
                         (2, true) => Color32::from_rgb(255, 120, 220),
@@ -1168,9 +1229,6 @@ impl BitWin {
                         (_, true) => c1,
                         (_, false) => c0,
                     };
-                    if sel.is_some_and(|(a, b)| (a..=b).contains(&k)) {
-                        col = col.lerp_to_gamma(Color32::from_rgb(60, 130, 255), 0.55);
-                    }
                     px[r * cols + c] = col;
                 }
             }
@@ -1191,6 +1249,39 @@ impl BitWin {
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                 Color32::WHITE,
             );
+        }
+        if let Some((a, b)) = sel {
+            // Selection overlay: one rectangle per run of selected cells in a row.
+            let tint = Color32::from_rgba_unmultiplied(60, 130, 255, 110);
+            for r in 0..rows {
+                let start = self.offset + (self.first_row + r) * w;
+                if start > b || start + w <= a {
+                    continue;
+                }
+                let mut run: Option<usize> = None;
+                for c in 0..=cols {
+                    let inside = c < cols
+                        && self
+                            .bit_at(len, self.first_row + r, c)
+                            .is_some_and(|k| (a..=b).contains(&k));
+                    match (inside, run) {
+                        (true, None) => run = Some(c),
+                        (false, Some(c0)) => {
+                            let y = dst.top() + r as f32 * ch;
+                            painter.rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(dst.left() + c0 as f32 * cw, y),
+                                    egui::pos2(dst.left() + c as f32 * cw, y + ch),
+                                ),
+                                0.0,
+                                tint,
+                            );
+                            run = None;
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
         if self.grid {
             // Cell lines where cells are big enough; code group boundaries always.
@@ -1470,6 +1561,40 @@ mod tests {
             texts.iter().any(|t| t.trim_start().starts_with("30 ")),
             "{texts:?}"
         );
+        // Level and Min / Max filter the list at once, without a new search.
+        let all = w.periods.as_ref().unwrap().candidates.len();
+        w.level = 99.0;
+        let zlen = w.periods.as_ref().map(|p| p.z.len());
+        let shown: Vec<usize> = w
+            .periods
+            .as_ref()
+            .unwrap()
+            .candidates
+            .iter()
+            .filter(|c| w.shown(c))
+            .map(|c| c.period)
+            .collect();
+        assert!(w.period_job.is_none() && w.periods.as_ref().map(|p| p.z.len()) == zlen);
+        assert!(shown.len() <= all);
+        assert!(
+            w.periods
+                .as_ref()
+                .unwrap()
+                .candidates
+                .iter()
+                .filter(|c| w.shown(c))
+                .all(|c| c.relative >= 99.0)
+        );
+        w.level = 0.0;
+        w.max_period = 29;
+        assert!(
+            !w.periods
+                .as_ref()
+                .unwrap()
+                .candidates
+                .iter()
+                .any(|c| w.shown(c) && c.period == 30)
+        );
     }
 
     /// D-30c: bit slip, Order and the selection map display cells to stream bits; the
@@ -1542,6 +1667,34 @@ mod tests {
             )],
         );
         assert_eq!((w.offset, w.width), (0, 16));
+        // Modifiers: ⌘ + arrow is not a slip.
+        let cmd = egui::Event::Key {
+            key: egui::Key::ArrowRight,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        frames(&mut w, &ctx, &[(0.16, vec![cmd])]);
+        assert_eq!(w.offset, 0);
+        // The Sync word field has the keyboard: the arrows edit it, not the raster.
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("bits_sync", 1u64))));
+        frames(&mut w, &ctx, &[(0.17, vec![])]);
+        frames(
+            &mut w,
+            &ctx,
+            &[(
+                0.18,
+                vec![key(egui::Key::ArrowRight), key(egui::Key::ArrowDown)],
+            )],
+        );
+        assert_eq!((w.offset, w.width), (0, 16), "keys reached the raster");
+        ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique(("bits_sync", 1u64))));
+        // Code 5 (ITA-2, LSB first) switches Reverse order on, 8 off again.
+        w.apply_kv("code", "5");
+        assert!(w.reverse);
+        w.apply_kv("code", "8");
+        assert!(!w.reverse);
         // Text view: "Hi" per 16-bit row.
         w.view = BitsView::Text;
         let texts = frames(&mut w, &ctx, &[(0.2, vec![]), (0.25, vec![])]);

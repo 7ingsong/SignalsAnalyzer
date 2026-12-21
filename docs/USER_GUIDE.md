@@ -1715,7 +1715,10 @@ best) with the Level line (orange) and the significance limit (grey); the curren
 the yellow line. Click a candidate or a peak of the plot to use it as the width. The score
 is a significance against chance: the correlation of the bits one period apart above the
 background of the neighbouring lags, pooled over the first 16 multiples and normalised by the
-number of overlapping bits, so a long lag with few pairs does not beat a short true period.
+number of overlapping bits, so a long lag with few pairs does not beat a short true period;
+it is calibrated on the spread of the scores of the whole range, so oversampled or
+correlated bits without a period give no candidate. Level, Min and Max filter the list at
+once; a range wider than the one searched needs **Find**.
 
 *Example (async FSK Baudot, the "D" button of the FSK dem):* ITA-2 characters take 7.5 bits
 (start, 5 data bits, 1.5 stop bits), so two characters repeat every 15 bits: Find period
@@ -1727,11 +1730,12 @@ see. Use the bit slip (◀ ▶ or ← / →) to move a start bit to the first co
 **Grid** draws the cell lines where cells are 4 px or more, and the code group boundaries;
 the colour scheme (Grey, Amber, Ocean, Paper) is chosen next to it. **Code** (5, 7 or 8 bits)
 sets the group of **Reverse order** (the bits of each group, counted from the row start, are
-shown in reverse: first bit = LSB) and of the Hex / Text views. **Slip** shifts the start of
+shown in reverse: first bit = LSB) and of the Hex / Text views; choosing 5 bits switches
+Reverse order on (ITA-2 sends the LSB first), leaving 5 bits switches it off. **Slip** shifts the start of
 the rows by one bit (◀ ▶, the ← / → keys, or type the number of bits skipped). PageUp /
 PageDown, Home / End and the wheel scroll the rows. **Bits** shows the raster, **Hex** each
-row as code groups in hex, **Text** one character per group (5 bits: ITA-2 letters — ITA-2
-sends the LSB first, so tick Reverse order; 7 / 8 bits: ASCII, `·` for the rest). The views
+row as code groups in hex, **Text** one character per group (5 bits: ITA-2 letters, with
+Reverse order on; 7 / 8 bits: ASCII, `·` for the rest). The views
 are no decoder: start / stop bits and letter / figure shifts are not handled.
 
 **Read-out.** The line under the raster shows the bit under the pointer (index, row, column,

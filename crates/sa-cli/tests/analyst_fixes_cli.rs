@@ -487,6 +487,8 @@ fn bits_view_none_and_weak() {
     let frame = &bits[..45];
     std::fs::write(&f, frame.repeat(100)).unwrap();
     let t = ok(&["bits", "view", s(&f)]);
-    assert!(t.contains("Suggested row widths: 45 (1.00),"), "{t}");
+    // Fundamentals only (the multiples 90, 135 … are in the candidate table).
+    assert!(t.contains("Suggested row widths: 45 (1.00)\n"), "{t}");
+    assert!(t.contains("×2 of 45"), "{t}");
     std::fs::remove_dir_all(&d).ok();
 }
