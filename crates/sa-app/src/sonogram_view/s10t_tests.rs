@@ -486,3 +486,61 @@ fn inherit_into_another_rate_uses_its_own_psd_constant() {
         );
     }
 }
+
+/// Auto level on, a Scale switch while ALC is on: when ALC goes off (checkbox / command, or
+/// Undo via `set_settings`) the automatic level is recomputed at once on the new scale.
+#[test]
+fn auto_level_scale_switch_under_alc() {
+    let sr = 8000.0;
+    let mut w = Win::new(noise(sr, 6.0, 0.05, false), sr);
+    w.settle();
+    let sa_top = w.v.map.top_db;
+    w.v.set_scale(SonoScale::Psd);
+    w.settle();
+    let psd_top = w.v.map.top_db;
+    assert!(psd_top < 0.0, "PSD auto Top {psd_top}");
+    w.v.set_scale(SonoScale::Sa);
+    w.settle();
+    // ALC on, switch to PSD, ALC off: one frame later Top is the PSD level.
+    w.v.map.alc = true;
+    w.settle();
+    w.v.set_scale(SonoScale::Psd);
+    w.settle();
+    w.v.map.alc = false;
+    w.frame();
+    assert!(
+        (w.v.map.top_db - psd_top).abs() < 1.6,
+        "PSD Top after ALC off {} vs {psd_top}",
+        w.v.map.top_db
+    );
+    // The mirror: PSD → SA under ALC.
+    w.v.map.alc = true;
+    w.settle();
+    w.v.set_scale(SonoScale::Sa);
+    w.settle();
+    w.v.map.alc = false;
+    w.frame();
+    assert!(
+        (w.v.map.top_db - sa_top).abs() < 1.6,
+        "SA Top after ALC off {} vs {sa_top}",
+        w.v.map.top_db
+    );
+    // Via set_settings (Undo): ALC on + PSD, then back to the settings with ALC off on PSD.
+    let mut psd_no_alc = w.v.settings();
+    psd_no_alc.level_scale = LEVEL_SCALE_PSD;
+    psd_no_alc.map.alc = false;
+    w.v.map.alc = true;
+    w.settle();
+    let mut sa_alc = w.v.settings();
+    sa_alc.level_scale = LEVEL_SCALE_SA;
+    w.v.set_settings(&sa_alc);
+    w.settle();
+    w.v.set_settings(&psd_no_alc);
+    w.frame();
+    assert!(!w.v.map.alc);
+    assert!(
+        (w.v.map.top_db - psd_top).abs() < 1.6,
+        "PSD Top after Undo {} vs {psd_top}",
+        w.v.map.top_db
+    );
+}

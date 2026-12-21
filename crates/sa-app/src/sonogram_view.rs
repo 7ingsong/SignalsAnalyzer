@@ -447,6 +447,10 @@ pub struct SonogramView {
     /// The last automatic level came from a partial view (the first image, possibly from
     /// another generation's fallback tiles): its refinement skips the hysteresis.
     level_partial: bool,
+    /// ALC when the automatic level was last updated: an ALC change (checkbox, command,
+    /// Undo / session) recomputes it at once (under ALC Top is not recomputed, so a Scale
+    /// switch meanwhile would leave it on the old scale).
+    level_alc: bool,
     /// Height of everything below the plot in the last frame (layout).
     bottom_h: f32,
     /// Edge (transition width) of the band operations in Hz; `None` → automatic,
@@ -572,6 +576,7 @@ impl SonogramView {
             level_key_time: 0.0,
             level_done: false,
             level_partial: false,
+            level_alc: false,
             bottom_h: 60.0,
             edge_hz: None,
             playing: false,
@@ -1295,6 +1300,11 @@ impl SonogramView {
         missing: usize,
     ) {
         let now = ui.input(|i| i.time);
+        if self.map.alc != self.level_alc {
+            self.level_alc = self.map.alc;
+            self.level_key = None;
+            self.level_done = false;
+        }
         let range_key = if self.range_auto {
             0
         } else {
