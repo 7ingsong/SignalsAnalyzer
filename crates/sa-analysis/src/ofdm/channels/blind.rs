@@ -464,6 +464,14 @@ impl ChannelAnalysis {
         )
     }
 
+    /// Practical pull-in of the blind correction, Hz: about ±Br/(18·M) (M from
+    /// [`ChannelAnalysis::blind_m`], 4 when unknown) — 0.42 Hz for a 30 Bd QPSK. A start
+    /// within it of the reference gains nothing from a restart at the reference.
+    pub fn blind_pull_in_hz(&self) -> f64 {
+        let m = f64::from(self.blind_m().unwrap_or(4));
+        self.sr / self.params.ls / (18.0 * m)
+    }
+
     /// Power M of the blind correction: from the dominant modulation, else the smallest
     /// M ∈ {2, 4, 8} whose [`ChannelAnalysis::blind_excess`] is at least 0.6 of the largest
     /// (QPSK is also coherent at M = 8, BPSK at 4 and 8). The excess is checked by

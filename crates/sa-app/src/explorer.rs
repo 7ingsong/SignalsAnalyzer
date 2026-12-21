@@ -1668,6 +1668,12 @@ impl Explorer {
                         ui.add(
                             egui::Slider::new(&mut new.prescale, 0.01..=1000.0)
                                 .logarithmic(true)
+                                .show_value(false),
+                        );
+                        ui.add(
+                            crate::ui_kit::NumDrag::new(&mut new.prescale)
+                                .range(0.01..=1000.0)
+                                .speed(0.01)
                                 .max_decimals(3),
                         );
                     });

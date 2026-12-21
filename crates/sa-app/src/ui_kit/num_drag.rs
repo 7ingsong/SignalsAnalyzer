@@ -223,13 +223,20 @@ fn wheel_track_id() -> egui::Id {
 struct FieldWheel {
     latched: bool,
     acc: f32,
+    /// Pointer travel while hovered (points).
+    moved: f32,
 }
+
+/// Pointer travel over a field (points) that counts as pointing at it: less is the jitter of
+/// a hand on a scrolling mouse.
+pub(crate) const WHEEL_LATCH_MOVE: f32 = 3.0;
 
 /// Whole wheel steps for the numeric field `id` this frame (up positive), and the wheel
 /// latching rule (U-39):
 ///
 /// - a field takes the wheel only while hovered, and only when it owns it: the pointer moved
-///   while over it (the user pointed at it), or no panel scrolled in the last
+///   [`WHEEL_LATCH_MOVE`] points or more while over it (the user pointed at it; moving onto
+///   it counts), or no panel scrolled in the last
 ///   [`WHEEL_LATCH_S`] seconds (a field that slides under a resting pointer while the panel
 ///   scrolls does not catch the next notches);
 /// - a field that took a wheel event keeps it for the rest of the hover; while it owns the
@@ -298,7 +305,8 @@ pub(crate) fn field_wheel(ui: &egui::Ui, id: egui::Id, hovered: bool) -> i64 {
         if start {
             f.acc = 0.0;
         }
-        if ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+        f.moved += ui.input(|i| i.pointer.delta().length());
+        if f.moved >= WHEEL_LATCH_MOVE {
             f.latched = true;
         }
         if any && !f.latched && now - track.last_untaken > WHEEL_LATCH_S {
@@ -1562,6 +1570,10 @@ mod tests {
         space.set(100.0);
         h.frames(1, &mut f);
         assert!(s.borrow().rect.unwrap().contains(p));
+        // Hand jitter (2 points in all) does not count as pointing at the field.
+        h.frame(vec![Event::PointerMoved(p + vec2(1.0, 0.0))], &mut f);
+        h.frame(vec![wheel_ev(1.0, MouseWheelSource::Wheel)], &mut f);
+        h.frame(vec![Event::PointerMoved(p)], &mut f);
         h.frame(vec![wheel_ev(1.0, MouseWheelSource::Wheel)], &mut f);
         h.frame(vec![wheel_ev(1.0, MouseWheelSource::Wheel)], &mut f);
         assert_eq!(
@@ -1807,5 +1819,73 @@ mod tests {
         h.key(Key::Delete, &mut f);
         h.key(Key::ArrowUp, &mut f);
         assert_eq!(v.get(), 12.5);
+    }
+
+    /// Every `.rs` file under sa-app's `src`.
+    fn sources() -> Vec<(std::path::PathBuf, String)> {
+        fn walk(d: &std::path::Path, out: &mut Vec<(std::path::PathBuf, String)>) {
+            for e in std::fs::read_dir(d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let t = std::fs::read_to_string(&p).unwrap();
+                    out.push((p, t));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut out,
+        );
+        assert!(out.len() > 20);
+        out
+    }
+
+    /// U-39 guard: no raw DragValue outside this file (clippy.toml forbids it too), and every
+    /// egui Slider hides its own value box (a NumDrag beside it shows the value), so no
+    /// control is draggable with Options ▸ Drag to change values off.
+    #[test]
+    fn no_raw_drag_value_and_no_slider_value_box() {
+        let mut bad = Vec::new();
+        for (p, t) in sources() {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            if name == "num_drag.rs" {
+                continue;
+            }
+            if t.contains(concat!("DragValue", "::")) {
+                bad.push(format!("{}: DragValue", p.display()));
+            }
+            let needle = concat!("Slider", "::new(");
+            for (i, _) in t.match_indices(needle) {
+                // The builder chain: up to a `,` / `;` at depth 0 or the closing outer `)`.
+                let mut depth = 0i32;
+                let mut end = t.len();
+                for (j, c) in t[i..].char_indices() {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth < 0 {
+                                end = i + j;
+                                break;
+                            }
+                        }
+                        ',' | ';' if depth == 0 => {
+                            end = i + j;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                let chain = &t[i..end];
+                if !chain.contains(".show_value(false)") {
+                    let line = t[..i].lines().count();
+                    bad.push(format!("{}:{line}: {chain}", p.display()));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 }

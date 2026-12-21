@@ -39,7 +39,8 @@ use eframe::egui::{
 use egui_plot::{Line, Plot, PlotPoints, VLine};
 use sa_analysis::OpError;
 use sa_analysis::ofdm::channels::{
-    ChannelMod, MatrixKind, ShownSpectrum, SymbolGrid, symbol_spectrum_shown,
+    ChannelMod, MatrixKind, PilotSync, ShownSpectrum, SymbolGrid, SyncSource, alias_bound,
+    pilot_sync_threshold, symbol_spectrum_shown,
 };
 use sa_analysis::ofdm::ct::{Stability, stability};
 use sa_analysis::ofdm::{
@@ -262,6 +263,114 @@ pub struct OfdmState {
     /// Equalised absolute constellation (O-42; off in older sessions).
     #[serde(default)]
     equalised: bool,
+    /// A typed virtual shift used as the reference of Sync / Auto (O-33; none in older
+    /// sessions: ADP's).
+    #[serde(default)]
+    typed_ref: Option<f64>,
+    /// Point style of the constellation boxes (O-44; Density in older sessions).
+    #[serde(default)]
+    const_style: ConstStyle,
+}
+
+/// How the points of the constellation boxes are drawn (O-44, GitHub #46; not in SA).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum PointStyle {
+    /// A density image: brighter where more points fall (SA's look; the default).
+    #[default]
+    Density,
+    /// Filled dots.
+    Dot,
+    /// Small crosses (×).
+    Cross,
+    /// Rings.
+    Circle,
+    /// Filled squares.
+    Square,
+}
+
+impl PointStyle {
+    /// All styles with their menu names.
+    pub const ALL: [(PointStyle, &'static str); 5] = [
+        (PointStyle::Density, "Density (as SA)"),
+        (PointStyle::Dot, "Dots"),
+        (PointStyle::Cross, "Crosses"),
+        (PointStyle::Circle, "Circles"),
+        (PointStyle::Square, "Squares"),
+    ];
+}
+
+/// Point style, size and connecting line of the constellation boxes (O-44), from their
+/// context menu; kept in the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ConstStyle {
+    pub style: PointStyle,
+    /// Point size, pixels (1…5; not used by Density).
+    pub size: u8,
+    /// A line through consecutive points (not with Density).
+    pub connect: bool,
+}
+
+impl Default for ConstStyle {
+    fn default() -> Self {
+        ConstStyle {
+            style: PointStyle::Density,
+            size: 2,
+            connect: false,
+        }
+    }
+}
+
+/// Points of the constellation boxes (O-44): `pts` mapped into `rect` (±`range` on both
+/// axes) in `style`.
+fn draw_points(
+    painter: &egui::Painter,
+    rect: Rect,
+    range: f32,
+    pts: &[Complex32],
+    style: ConstStyle,
+) {
+    let colour = Color32::from_rgb(120, 230, 255);
+    let to = |z: &Complex32| {
+        Pos2::new(
+            rect.center().x + z.re / range * rect.width() / 2.0,
+            rect.center().y - z.im / range * rect.height() / 2.0,
+        )
+    };
+    let size = f32::from(style.size.clamp(1, 5));
+    // Everything, the connecting line too, stays inside the box (large relative values).
+    let painter = painter.with_clip_rect(rect);
+    if style.connect && pts.len() > 1 {
+        let line: Vec<Pos2> = pts.iter().map(to).collect();
+        painter.add(egui::Shape::line(
+            line,
+            Stroke::new(1.0, colour.gamma_multiply(0.35)),
+        ));
+    }
+    for z in pts {
+        let p = to(z);
+        match style.style {
+            PointStyle::Density => {}
+            PointStyle::Dot => {
+                painter.circle_filled(p, size / 2.0 + 0.25, colour);
+            }
+            PointStyle::Cross => {
+                let d = size / 2.0 + 1.0;
+                let st = Stroke::new(1.0, colour);
+                painter.line_segment([p + Vec2::new(-d, -d), p + Vec2::new(d, d)], st);
+                painter.line_segment([p + Vec2::new(-d, d), p + Vec2::new(d, -d)], st);
+            }
+            PointStyle::Circle => {
+                painter.circle_stroke(p, size / 2.0 + 1.0, Stroke::new(1.0, colour));
+            }
+            PointStyle::Square => {
+                painter.rect_filled(
+                    Rect::from_center_size(p, Vec2::splat(size + 0.5)),
+                    0.0,
+                    colour,
+                );
+            }
+        }
+    }
 }
 
 /// Manual channel range of the symbol spectrum (O-38), as SA's CH_Up / CH_Down: the first
@@ -421,8 +530,23 @@ pub struct OfdmWin {
     /// Run List of K when ADP finishes.
     k_auto: bool,
     /// Apply Auto (pilots / service symbols; blind without them, O-42) once to the next channel
-    /// result (screenshot mode).
+    /// result (screenshot mode; Auto from a shift off ADP's, after the analysis at ADP's shift).
     auto_correct_once: bool,
+    /// Auto (blind)'s retry at the reference is running: the parameters to go back to when it
+    /// fails too (a failed blind Auto does not move the user's shift, O-42).
+    blind_retry_from: Option<ChannelParams>,
+    /// (channels, pilots) of the last channel result at a virtual shift within the alias bound
+    /// of ADP's (O-33: the warning of a shift off the grid names a changed layout).
+    ref_layout: Option<(usize, usize)>,
+    /// A virtual shift the user typed: the reference of Sync / Auto instead of ADP's (O-33),
+    /// until the next ADP result, a new selection or Reset to ADP shift.
+    typed_ref: Option<f64>,
+    /// `typed_ref` came from a restored session: kept through the restore's preparation.
+    typed_restored: bool,
+    /// Jobs of this window that ended since the app last looked (busy indicator, O-44).
+    pub(crate) ended: Vec<(u64, crate::busy::Finish)>,
+    /// Point style of the constellation boxes (O-44).
+    pub const_style: ConstStyle,
     /// Start the channel analysis from the triangle (LU marker) once the map of the current
     /// key is ready (screenshot mode, as a double-click on the candidate).
     ch_from_tri: bool,
@@ -539,14 +663,94 @@ fn auto_is_blind(a: &ChannelAnalysis) -> bool {
     a.pilots.is_empty() && a.service.is_none()
 }
 
-/// The Auto correction (O-36 from the pilots / service symbols; O-42 blind from the data
-/// channels without them) and its status name.
-fn auto_fix(a: &ChannelAnalysis) -> Option<(sa_analysis::ofdm::channels::PilotSync, String)> {
+/// Reference of the virtual shift for Sync to pilot / Auto (O-33 / O-36 / O-42): ADP's offset
+/// for the analysed LU / LG and the alias bound around it ([`alias_bound`]: 3× ADP's k = 2
+/// uncertainty, at least 5 % of the spacing); or a shift the user typed (ADP biased or on a
+/// wrong lattice branch: its uncertainty covers only the fine estimate) ± 5 % of the spacing,
+/// until the next ADP run or Reset to ADP shift.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ShiftRef {
+    offset_hz: f64,
+    bound_hz: f64,
+    /// The reference is a typed shift (else ADP's).
+    typed: bool,
+}
+
+impl ShiftRef {
+    /// Name of the reference in the status line / warning.
+    fn name(&self) -> &'static str {
+        if self.typed {
+            "the typed shift"
+        } else {
+            "ADP's"
+        }
+    }
+}
+
+impl ShiftRef {
+    /// Distance of `offset` from the reference, when beyond the bound.
+    fn off_by(&self, offset: f64) -> Option<f64> {
+        let d = offset - self.offset_hz;
+        (d.abs() > self.bound_hz).then_some(d)
+    }
+}
+
+/// Outcome of Sync to pilot / Auto.
+#[derive(Debug)]
+enum Fix {
+    /// Apply the correction; the status name.
+    Apply(PilotSync, String),
+    /// Nothing changed: the status line says why.
+    Refused(String),
+    /// No pilots / service symbols to correct from (Auto).
+    Nothing,
+}
+
+/// Apply `s` unless it leaves the shift beyond the reference's bound (an alias: a Sync on a
+/// rotating channel, a pilot model 7.5 Hz off, the M-th power Br/M off).
+fn guard_fix(s: PilotSync, what: String, rf: Option<ShiftRef>, a: &ChannelAnalysis) -> Fix {
+    if let Some(r) = rf
+        && let Some(d) = r.off_by(s.offset_hz)
+    {
+        return Fix::Refused(format!(
+            "{what}: correction {:+.4} Hz refused — the shift {:+.4} Hz would lie {d:+.2} Hz off \
+             {} {:+.4} Hz (beyond ±{:.3} Hz; the rotation is known only modulo Br, so this \
+             is an alias); kept {:+.4} Hz",
+            s.residual_hz,
+            s.offset_hz,
+            r.name(),
+            r.offset_hz,
+            r.bound_hz,
+            a.params.offset_hz
+        ));
+    }
+    Fix::Apply(s, what)
+}
+
+/// Status of a blind correction the M-th power refused (O-42); `whose`: "the channel's" or
+/// "the data channels'".
+fn blind_refusal(what: &str, whose: &str) -> String {
+    format!(
+        "{what}: {whose} M-th power is not coherent: no identified PSK / QAM, too noisy, or \
+         the residual offset too large (about ±Br/(18·M) for QPSK / 16-QAM, ±Br/(28·M) for \
+         64-QAM) — run Find CT / ADP or correct the offset coarsely first"
+    )
+}
+
+/// The Auto correction (O-36 from the pilots / service symbols, the alias and pilot model
+/// nearest the reference; O-42 blind from the data channels without them), guarded by the
+/// reference ([`guard_fix`]).
+fn auto_fix(a: &ChannelAnalysis, rf: Option<ShiftRef>) -> Fix {
     if auto_is_blind(a) {
-        a.blind_correct()
-            .map(|b| (b.sync, format!("Auto (blind, M = {})", b.m)))
+        match a.blind_correct() {
+            Some(b) => guard_fix(b.sync, format!("Auto (blind, M = {})", b.m), rf, a),
+            None => Fix::Nothing,
+        }
     } else {
-        a.auto_correct().map(|s| (s, "Auto".to_string()))
+        match a.auto_correct_near(rf.map(|r| r.offset_hz)) {
+            Some(s) => guard_fix(s, "Auto".to_string(), rf, a),
+            None => Fix::Nothing,
+        }
     }
 }
 
@@ -554,28 +758,65 @@ fn auto_fix(a: &ChannelAnalysis) -> Option<(sa_analysis::ofdm::channels::PilotSy
 /// (not one identified as a pilot or a carrier, nor the DC carrier: those sync to
 /// themselves, O-33).
 fn sync_is_blind(a: &ChannelAnalysis, sel: Option<i64>) -> bool {
-    a.pilots.is_empty()
-        && sel.is_some_and(|b| {
-            a.channel_bins.binary_search(&b).is_ok()
-                && a.dc_carrier != Some(b)
-                && !a.modulation.iter().any(|c| {
-                    c.bin == b && matches!(c.modulation, ChannelMod::Pilot | ChannelMod::Carrier)
-                })
-        })
+    sel.is_some_and(|b| a.sync_source(b) == SyncSource::Blind)
 }
 
-/// Sync to pilot of bin `b` (O-33), or the blind sync of a data channel without pilots
-/// (O-42), and its status name.
-fn sync_fix(
-    a: &ChannelAnalysis,
-    b: i64,
-) -> Option<(sa_analysis::ofdm::channels::PilotSync, String)> {
-    if sync_is_blind(a, Some(b)) {
-        a.blind_sync_channel(b)
-            .map(|s| (s.sync, format!("Synced (blind, M = {})", s.m)))
-    } else {
-        a.sync_to_pilot(b).map(|s| (s, "Synced".to_string()))
+/// Sync to pilot of the selected bin `b` (O-33): a pilot, carrier or other coherent bin syncs
+/// to itself, a data channel to the nearest pilot (its own rotation is the data's), or blind
+/// from its M-th power without pilots (O-42); guarded by the reference ([`guard_fix`]). A bin
+/// that is not coherent changes nothing.
+fn sync_fix(a: &ChannelAnalysis, b: i64, rf: Option<ShiftRef>) -> Fix {
+    let reference = rf.map(|r| r.offset_hz);
+    match a.sync_source(b) {
+        SyncSource::Blind => match a.blind_sync_channel(b) {
+            Some(s) => guard_fix(s.sync, format!("Synced (blind, M = {})", s.m), rf, a),
+            None => Fix::Refused(blind_refusal("Synced (blind)", "the channel's")),
+        },
+        SyncSource::NearestPilot { pilot } => match a.sync_to_pilot_near(pilot, reference) {
+            Some(s) => guard_fix(
+                s,
+                format!("Synced to pilot bin {pilot} (bin {b} is a data channel)"),
+                rf,
+                a,
+            ),
+            None => Fix::Refused(format!(
+                "Sync to pilot: the pilot in bin {pilot} has too few symbols; offset unchanged"
+            )),
+        },
+        // A coherent tone off the channels (a preamble tone, a neighbour transmission) may
+        // lie anywhere: its own rotation (the smallest residual), not guarded, with a note.
+        SyncSource::Tone(b) => match a.sync_to_tone(b) {
+            Some(s) => {
+                let what = match rf.and_then(|r| r.off_by(s.offset_hz).map(|d| (r, d))) {
+                    Some((r, d)) => format!(
+                        "Synced (bin {b}, {d:+.2} Hz off {} {:+.4} Hz: this tone is not on \
+                             the channels' grid)",
+                        r.name(),
+                        r.offset_hz
+                    ),
+                    None => "Synced".to_string(),
+                };
+                Fix::Apply(s, what)
+            }
+            None => incoherent(a, b),
+        },
+        SyncSource::Pilot(b) => match a.sync_to_pilot_near(b, reference) {
+            Some(s) => guard_fix(s, "Synced".to_string(), rf, a),
+            None => incoherent(a, b),
+        },
     }
+}
+
+/// Status of a Sync to pilot on a bin that is not coherent (the threshold for its number of
+/// values, as [`ChannelAnalysis::sync_to_pilot_near`] tests it).
+fn incoherent(a: &ChannelAnalysis, b: i64) -> Fix {
+    let n = a.channel(b).len();
+    let c = a.bin_coherence(b).unwrap_or(0.0);
+    let t = pilot_sync_threshold(n);
+    Fix::Refused(format!(
+        "Sync to pilot: bin {b} is not coherent (peak coherence {c:.2} < {t:.2}): not a pilot \
+         or a tone; offset unchanged"
+    ))
 }
 
 /// [`ofdm::analyze_channels`] on the symbols from sample `from` on (O-8): the analysis runs on
@@ -618,16 +859,31 @@ enum Taken<T> {
 }
 
 /// Take a finished job's outcome.
-fn take<T>(job: &mut Job<T>) -> Taken<T> {
+/// Take a finished job's outcome; its end is logged in `ended` for the busy indicator
+/// (O-44: `(job id, how it ended)`, drained by the app).
+fn take<T>(job: &mut Job<T>, ended: &mut Vec<(u64, crate::busy::Finish)>) -> Taken<T> {
     let Some(o) = job.as_mut().and_then(|j| j.take_result()) else {
         return Taken::Pending;
     };
+    let id = job.as_ref().map_or(0, |j| j.id());
+    let cancelled = job.as_ref().is_some_and(|j| j.is_cancel_requested());
     *job = None;
-    match o {
+    let t = match o {
         JobOutcome::Done(r) => Taken::Done(r),
         JobOutcome::Panicked(m) => Taken::Done(Err(format!("internal error: {m}"))),
         JobOutcome::Cancelled => Taken::Cancelled,
-    }
+    };
+    use crate::busy::Finish;
+    ended.push((
+        id,
+        match &t {
+            _ if cancelled => Finish::Cancelled,
+            Taken::Done(Ok(_)) => Finish::Done,
+            Taken::Done(Err(m)) => Finish::Failed(m.clone()),
+            Taken::Cancelled | Taken::Pending => Finish::Cancelled,
+        },
+    ));
+    t
 }
 
 /// Largest `symbols × LS` of the triangle map / stability (samples per evaluation).
@@ -721,6 +977,12 @@ impl OfdmWin {
             k_selected: None,
             k_auto: false,
             auto_correct_once: false,
+            blind_retry_from: None,
+            ref_layout: None,
+            typed_ref: None,
+            typed_restored: false,
+            ended: Vec::new(),
+            const_style: ConstStyle::default(),
             ch_from_tri: false,
             calc_shift: 0.0,
             calc_br: 0.0,
@@ -821,6 +1083,8 @@ impl OfdmWin {
             spec_scale: self.spec_scale,
             ch_from_sel: self.ch_from_sel,
             equalised: self.equalised,
+            typed_ref: self.typed_ref,
+            const_style: self.const_style,
         }
     }
 
@@ -869,6 +1133,12 @@ impl OfdmWin {
         self.calc_n = st.calc_n.max(1);
         self.chp = st.chp;
         self.chp_from_adp = None;
+        // A typed reference survives the restore's own preparation (only that one: a later
+        // fragment drops it); the next ADP result or Reset drops it too.
+        self.typed_ref = st.typed_ref.filter(|t| t.is_finite());
+        self.typed_restored = self.typed_ref.is_some() && (sel_changed || self.prep_job.is_some());
+        self.const_style = st.const_style;
+        self.ref_layout = None;
         self.cur_symbol = st.cur_symbol;
         self.sel_bin = st.sel_bin;
         self.relative = st.relative;
@@ -917,6 +1187,68 @@ impl OfdmWin {
         if self.prep.is_some() && a >= Auto::FindCt && self.ct_result.is_none() {
             self.start_find_ct();
         }
+    }
+
+    /// The window's running jobs for the busy indicator (U-38 / O-44): `(id, label,
+    /// progress)` of the analytic signal, Find CT, the triangle map, ADP and the channel
+    /// analysis (Auto / blind restarts are channel analyses).
+    pub fn busy_jobs(&self) -> Vec<(u64, String, f32)> {
+        fn one<T>(j: &Job<T>, title: &str, out: &mut Vec<(u64, String, f32)>) {
+            // A finished job stays listed until its result is collected ([`take`] records
+            // its end), so the busy tracker still knows it when the end arrives.
+            if let Some(h) = j.as_ref() {
+                out.push((h.id(), format!("{} — {title}", h.name()), h.progress()));
+            }
+        }
+        let mut v = Vec::new();
+        one(&self.prep_job, &self.title, &mut v);
+        one(&self.ct_job, &self.title, &mut v);
+        one(&self.tri_job, &self.title, &mut v);
+        one(&self.adp_job, &self.title, &mut v);
+        one(&self.ch_job, &self.title, &mut v);
+        v
+    }
+
+    /// Tests: run `job` as this window's analytic-signal preparation.
+    #[cfg(test)]
+    pub(crate) fn set_prep_job(&mut self, job: JobHandle<Result<Arc<Prepared>, String>>) {
+        self.prep_job = Some(job);
+    }
+
+    /// Tests: the preparation job has ended (its result not yet collected).
+    #[cfg(test)]
+    pub(crate) fn prep_job_finished(&self) -> bool {
+        self.prep_job.as_ref().is_some_and(|j| j.is_finished())
+    }
+
+    /// Tests: run `job` as this window's channel analysis.
+    #[cfg(test)]
+    pub(crate) fn set_ch_job(&mut self, job: JobHandle<Result<Arc<ChannelAnalysis>, String>>) {
+        self.ch_job = Some(job);
+    }
+
+    /// Collect finished jobs (and start what follows them), also for a window whose UI does
+    /// not run (collapsed): the busy indicator takes their ends from [`OfdmWin::ended`].
+    pub fn poll_jobs(&mut self) {
+        self.poll();
+    }
+
+    /// Stop job `id` (the busy indicator's Stop): `true` when it is one of this window's.
+    pub fn cancel_job(&self, id: u64) -> bool {
+        fn one<T>(j: &Job<T>, id: u64) -> bool {
+            match j.as_ref().filter(|h| h.id() == id) {
+                Some(h) => {
+                    h.cancel();
+                    true
+                }
+                None => false,
+            }
+        }
+        one(&self.prep_job, id)
+            || one(&self.ct_job, id)
+            || one(&self.tri_job, id)
+            || one(&self.adp_job, id)
+            || one(&self.ch_job, id)
     }
 
     /// No job running and nothing pending.
@@ -1112,6 +1444,105 @@ impl OfdmWin {
         }));
     }
 
+    /// Reference of the virtual shift for Sync to pilot / Auto of analysis `a` (O-33 / O-36):
+    /// a typed shift ± 5 % of the spacing, else the current ADP result's offset when it is for
+    /// the analysed LU / LG.
+    fn shift_ref(&self, a: &ChannelAnalysis) -> Option<ShiftRef> {
+        if let Some(t) = self.typed_ref.filter(|t| t.is_finite()) {
+            return Some(ShiftRef {
+                offset_hz: t,
+                bound_hz: alias_bound(0.0, a.shift),
+                typed: true,
+            });
+        }
+        let r = self.adp_current()?;
+        (r.lu == a.params.lu && r.lg == a.params.lg && r.offset_hz.is_finite()).then(|| ShiftRef {
+            offset_hz: r.offset_hz,
+            bound_hz: alias_bound(r.offset_unc_hz, a.shift),
+            typed: false,
+        })
+    }
+
+    /// The user typed virtual shift `hz` (O-33): it becomes the reference of Sync / Auto.
+    fn note_typed_shift(&mut self, hz: f64) {
+        self.typed_ref = Some(hz);
+        self.typed_restored = false;
+        self.ref_layout = None;
+    }
+
+    /// Reset to ADP shift (O-33): the virtual shift, LS, fractional LU and known symbol
+    /// rotation back to the current ADP result's, the rotation to 0, ADP the reference again
+    /// (a typed reference dropped), and analyse again (then Auto once with `then_auto`). The
+    /// other parameters (timing, backoff, symbols) stay.
+    fn reset_to_adp_shift(&mut self, a: &ChannelAnalysis, then_auto: bool) -> bool {
+        let Some(r) = self.adp_current().cloned() else {
+            return false;
+        };
+        let mut q = a.params;
+        q.offset_hz = r.offset_hz;
+        q.ls = r.ls;
+        q.lu_frac = Some(r.lu_frac);
+        q.symbol_rotation = r.symbol_rotation;
+        q.rotation = 0.0;
+        if self.typed_ref.take().is_some() {
+            self.ref_layout = None;
+        }
+        self.typed_restored = false;
+        self.chp = Some(q);
+        self.auto_correct_once = then_auto;
+        self.start_channels();
+        true
+    }
+
+    /// Analyse again at the reference's shift `r` (ADP's: as Reset to ADP shift; a typed one:
+    /// that shift with ADP's LS when there is an ADP result, the rotation 0), then Auto once
+    /// with `then_auto`.
+    fn restart_at_reference(&mut self, a: &ChannelAnalysis, r: ShiftRef, then_auto: bool) -> bool {
+        if !r.typed {
+            return self.reset_to_adp_shift(a, then_auto);
+        }
+        let mut q = a.params;
+        q.offset_hz = r.offset_hz;
+        if let Some(x) = self.adp_current().filter(|x| x.lu == q.lu && x.lg == q.lg) {
+            q.ls = x.ls;
+            q.lu_frac = Some(x.lu_frac);
+        }
+        q.rotation = 0.0;
+        self.chp = Some(q);
+        self.auto_correct_once = then_auto;
+        self.start_channels();
+        true
+    }
+
+    /// O-42: blind Auto found no lock (or a result beyond the bound) from a shift that is not
+    /// the reference's — its pull-in (about ±Br/(18·M), 0.42 Hz for a 30 Bd QPSK) is far
+    /// narrower than the alias bound: analyse again at the reference's shift and try Auto
+    /// once more. `false` (nothing started) when the shift already is the reference's.
+    fn retry_blind_at_reference(&mut self, a: &ChannelAnalysis, rf: Option<ShiftRef>) -> bool {
+        let Some(r) = rf else {
+            return false;
+        };
+        let d = a.params.offset_hz - r.offset_hz;
+        if !auto_is_blind(a) || d.abs() <= a.blind_pull_in_hz() {
+            return false;
+        }
+        let from = a.params;
+        if !self.restart_at_reference(a, r, true) {
+            return false;
+        }
+        // Back to this shift when the retry fails too.
+        self.blind_retry_from = Some(from);
+        self.status = Some(format!(
+            "Auto (blind): no lock from the virtual shift {:+.4} Hz ({:+.2} Hz off {} {:+.4} \
+             Hz; the blind pull-in is narrower): analysing again from that shift, then Auto",
+            a.params.offset_hz,
+            -d,
+            r.name(),
+            r.offset_hz
+        ));
+        true
+    }
+
     /// First sample of the prepared signal the channel analysis covers: the start of the
     /// search (Find CT / Survey, O-8), or 0 with "From the start of the selection" (O-41: the
     /// symbol grid of the same timing and LS extended backwards, symbol 0 the first whole
@@ -1148,6 +1579,10 @@ impl OfdmWin {
         {
             self.adp = None;
             self.adp_key = None;
+            self.ref_layout = None;
+            if !self.typed_restored {
+                self.typed_ref = None;
+            }
             // Channel parameters still as that ADP set them (the phase origin is set by every
             // channel run) are stale too: rebuilt from the candidate when needed. Edited ones
             // are the user's and stay.
@@ -1300,6 +1735,9 @@ impl OfdmWin {
         let p = ChannelParams::from_adp(&r, self.prep.as_ref().and_then(|pr| pr.band));
         self.chp = Some(p);
         self.chp_from_adp = Some(p);
+        self.ref_layout = None;
+        self.typed_ref = None;
+        self.typed_restored = false;
         if self.cand.is_some_and(|c| c.lu == r.lu) {
             // LU marker on the rising side of the exact triangle.
             let m = r.timing - self.tri_start as f64 - (r.lg as f64 / 4.0).round();
@@ -1366,19 +1804,56 @@ impl OfdmWin {
             (v != full).then_some(v)
         });
         self.mx_drag = None;
-        let fix = if self.auto_correct_once {
-            self.auto_correct_once = false;
-            auto_fix(&a)
+        let rf = self.shift_ref(&a);
+        // The channel layout at a shift within the reference's bound (the warning of a shift
+        // off the grid compares with it, O-33).
+        if let Some(r) = rf {
+            if r.off_by(a.params.offset_hz).is_none() {
+                self.ref_layout = Some((a.channel_bins.len(), a.pilots.len()));
+            }
         } else {
-            None
-        };
-        if let Some((s, what)) = &fix {
-            let mut q = a.params;
-            q.offset_hz = s.offset_hz;
-            q.ls = s.ls;
-            q.rotation = s.rotation;
-            self.chp = Some(q);
-            self.status = Some(sync_status(what, s));
+            self.ref_layout = None;
+        }
+        let mut applied = false;
+        let back = self.blind_retry_from.take();
+        if self.auto_correct_once {
+            self.auto_correct_once = false;
+            let fix = auto_fix(&a, rf);
+            // The retry at the reference failed too: back to the user's shift (analysed
+            // again there), nothing corrected.
+            if let (Some(p), Fix::Refused(_) | Fix::Nothing) = (back, &fix) {
+                self.status = Some(format!(
+                    "{}; also from {:+.4} Hz — back to the virtual shift {:+.4} Hz, offset \
+                     unchanged",
+                    blind_refusal("Auto (blind)", "the data channels'"),
+                    a.params.offset_hz,
+                    p.offset_hz
+                ));
+                self.chp = Some(p);
+                applied = true;
+            } else {
+                match fix {
+                    Fix::Apply(s, what) => {
+                        let mut q = a.params;
+                        q.offset_hz = s.offset_hz;
+                        q.ls = s.ls;
+                        q.rotation = s.rotation;
+                        self.chp = Some(q);
+                        self.status = Some(sync_status(&what, &s));
+                        applied = true;
+                    }
+                    Fix::Refused(m) => {
+                        if !self.retry_blind_at_reference(&a, rf) {
+                            self.status = Some(m);
+                        }
+                    }
+                    Fix::Nothing => {
+                        if !self.retry_blind_at_reference(&a, rf) && auto_is_blind(&a) {
+                            self.status = Some(blind_refusal("Auto (blind)", "the data channels'"));
+                        }
+                    }
+                }
+            }
         }
         // The channel view (U-11) survives a new result over the same bins (the selection is
         // kept visible); another bin range (Find CT, another LU) shows all channels.
@@ -1400,7 +1875,7 @@ impl OfdmWin {
         self.ch = Some(Arc::new(a));
         self.dropped_ch = None;
         self.spec_cache = None;
-        if fix.is_some() {
+        if applied {
             self.start_channels();
         }
     }
@@ -1420,12 +1895,18 @@ impl OfdmWin {
     }
 
     fn poll(&mut self) {
-        match take(&mut self.prep_job) {
+        match take(&mut self.prep_job, &mut self.ended) {
             Taken::Done(Ok(p)) => {
                 self.review_start = 0;
                 self.prep = Some(p);
                 self.prep_gen += 1;
+                self.ref_layout = None;
+                if !self.typed_restored {
+                    self.typed_ref = None;
+                }
                 self.drop_stale_adp();
+                // The restore's preparation is done: the next fragment drops a typed reference.
+                self.typed_restored = false;
                 self.tri_cache = None;
                 self.apply_prefill();
                 if self.auto >= Auto::FindCt {
@@ -1439,7 +1920,7 @@ impl OfdmWin {
             Taken::Cancelled => self.auto = Auto::None,
             Taken::Pending => {}
         }
-        match take(&mut self.ct_job) {
+        match take(&mut self.ct_job, &mut self.ended) {
             Taken::Done(Ok(r)) => self.set_ct_result(r),
             Taken::Done(Err(e)) => {
                 self.error = Some(e);
@@ -1451,7 +1932,7 @@ impl OfdmWin {
             Taken::Cancelled => self.auto = Auto::None,
             Taken::Pending => {}
         }
-        match take(&mut self.adp_job) {
+        match take(&mut self.adp_job, &mut self.ended) {
             Taken::Done(Ok((key, r))) => {
                 // A result for a candidate that is no longer selected, or computed on another
                 // fragment / Find CT result, is stale (`key` is the analysis the job ran on).
@@ -1474,17 +1955,31 @@ impl OfdmWin {
             Taken::Cancelled => self.auto = Auto::None,
             Taken::Pending => {}
         }
-        match take(&mut self.ch_job) {
+        match take(&mut self.ch_job, &mut self.ended) {
             Taken::Done(Ok(a)) => self.set_channels(Arc::unwrap_or_clone(a)),
+            // A failed or cancelled analysis (also Auto's restart, stopped from the window or
+            // the busy panel) leaves no Auto pending for the next, unrelated analysis.
             Taken::Done(Err(e)) => {
                 self.error = Some(e);
                 self.clear_channels();
                 self.auto = Auto::None;
+                self.auto_correct_once = false;
+                if let Some(p) = self.blind_retry_from.take() {
+                    self.chp = Some(p);
+                }
             }
-            Taken::Cancelled => self.auto = Auto::None,
+            Taken::Cancelled => {
+                self.auto = Auto::None;
+                self.auto_correct_once = false;
+                // A stopped blind retry: the parameters shown go back to the user's shift
+                // (the analysis there is still the current one).
+                if let Some(p) = self.blind_retry_from.take() {
+                    self.chp = Some(p);
+                }
+            }
             Taken::Pending => {}
         }
-        match take(&mut self.tri_job) {
+        match take(&mut self.tri_job, &mut self.ended) {
             Taken::Done(Ok(v)) => {
                 if self.marker_from_tri
                     && let Some(t) = &v.1
@@ -1584,8 +2079,11 @@ impl OfdmWin {
                     .weak(),
                 );
             }
+            // Truncated to the row (a long message must not widen the window and clip the
+            // Channels tab's right column, O-31); the whole text on hover.
             if let Some(s) = &self.status {
-                ui.label(RichText::new(s).color(GREEN));
+                ui.add(egui::Label::new(RichText::new(s).color(GREEN)).truncate())
+                    .on_hover_text(s);
             }
         });
         if let Some(e) = &self.error {
@@ -1754,6 +2252,8 @@ impl OfdmWin {
         self.ct.start = self.ct.start.min(lay.max_pos);
         let last = lay.current(lay.max_pos);
         let mut cur = lay.current(self.ct.start).min(last);
+        // The value box beside the slider (U-39) steps digits with the wheel itself.
+        let mut num_hover = false;
         let row = ui.horizontal_wrapped(|ui| {
             ui.label(format!("Total LS {}", lay.total))
                 .on_hover_text(format!(
@@ -1769,10 +2269,16 @@ impl OfdmWin {
             {
                 cur -= 1;
             }
-            ui.add(egui::Slider::new(&mut cur, 0..=last).step_by(1.0))
-                .on_hover_text(
-                    "Start of the Find CT window, in LS of MinBr; the wheel steps it (O-8)",
-                );
+            ui.add(
+                egui::Slider::new(&mut cur, 0..=last)
+                    .step_by(1.0)
+                    .show_value(false),
+            )
+            .on_hover_text("Start of the Find CT window, in LS of MinBr; the wheel steps it (O-8)");
+            num_hover = ui
+                .add(crate::ui_kit::NumDrag::new(&mut cur).range(0..=last))
+                .on_hover_text("Start of the Find CT window, in LS of MinBr")
+                .hovered();
             if ui
                 .add_enabled(cur < last, egui::Button::new("▶"))
                 .on_hover_text("Forward by one LS")
@@ -1782,7 +2288,7 @@ impl OfdmWin {
             }
         });
         self.survey_row = row.response.rect;
-        let over = ui.rect_contains_pointer(row.response.rect);
+        let over = ui.rect_contains_pointer(row.response.rect) && !num_hover;
         let d = wheel_steps(ui, over, false, &mut self.survey_wheel);
         cur = step_index(cur, d, last + 1);
         if cur != lay.current(self.ct.start).min(last) {
@@ -2079,7 +2585,13 @@ impl OfdmWin {
             }
             ui.separator();
             ui.label("Symbols");
-            ui.add(egui::Slider::new(&mut self.tri_symbols, 2..=400).logarithmic(true))
+            ui.add(
+                egui::Slider::new(&mut self.tri_symbols, 2..=400)
+                    .logarithmic(true)
+                    .show_value(false),
+            )
+            .on_hover_text("The triangle must not move when this changes (O-5)");
+            ui.add(crate::ui_kit::NumDrag::new(&mut self.tri_symbols).range(2..=400))
                 .on_hover_text("The triangle must not move when this changes (O-5)");
             ui.label(format!("start {}", self.tri_start));
         });
@@ -2292,8 +2804,11 @@ impl OfdmWin {
         ui.horizontal(|ui| {
             ui.label("Review");
             let max = n.saturating_sub(REVIEW_LEN);
-            ui.add(egui::Slider::new(&mut self.review_start, 0..=max).text("start"))
+            ui.add(egui::Slider::new(&mut self.review_start, 0..=max).show_value(false))
                 .on_hover_text("Monitor window of 1024 samples (O-6)");
+            ui.add(crate::ui_kit::NumDrag::new(&mut self.review_start).range(0..=max))
+                .on_hover_text("Monitor window of 1024 samples (O-6)");
+            ui.label("start");
             if crate::plot_util::zoom_reset_button(ui, true) {
                 self.review_full = true;
             }
@@ -2909,7 +3424,7 @@ impl OfdmWin {
             )
             .on_hover_text("FFT window start before the useful part (inside the CP)");
             ui.label("Virtual shift");
-            precise_value(
+            let r = precise_value(
                 ui,
                 crate::ui_kit::NumDrag::new(&mut p.offset_hz)
                     .speed(0.01)
@@ -2918,8 +3433,19 @@ impl OfdmWin {
             )
             .on_hover_text(
                 "The signal is multiplied by e^(−j2π·f·t) before the FFT; not moved \
-                     physically (O-33). Adjust until the constellation stops rotating",
+                     physically (O-33). Adjust until the constellation stops rotating. A typed \
+                     shift becomes the reference of Sync to pilot / Auto instead of ADP's (when \
+                     ADP's offset is on a wrong branch) until Reset to ADP shift or a new ADP",
             );
+            // A committed edit (end of a drag, Enter / focus loss after typing, a step by
+            // keyboard or wheel) to a value other than the analysed shift: the reference.
+            let committed = r.drag_stopped()
+                || r.lost_focus()
+                || (r.changed() && !r.dragged() && !r.has_focus());
+            let analysed = self.ch.as_ref().map(|a| a.params.offset_hz);
+            if committed && analysed != Some(p.offset_hz) && self.typed_ref != Some(p.offset_hz) {
+                self.note_typed_shift(p.offset_hz);
+            }
             if ui
                 .checkbox(&mut self.ch_from_sel, "From the start of the selection")
                 .on_hover_text(
@@ -2966,6 +3492,7 @@ impl OfdmWin {
         ui.horizontal_wrapped(|ui| {
             // Symbol stepping (O-37): ◀ ▶ by exactly one symbol, the slider (←/→ when it has
             // the focus), the wheel over this group.
+            let mut num_hover = false;
             let group = ui.horizontal(|ui| {
                 ui.label("Symbol");
                 let last = a.nsym.saturating_sub(1);
@@ -2977,12 +3504,21 @@ impl OfdmWin {
                     self.step_symbol(&a, -1);
                 }
                 let r = ui
-                    .add(egui::Slider::new(&mut self.cur_symbol, 0..=last).step_by(1.0))
+                    .add(
+                        egui::Slider::new(&mut self.cur_symbol, 0..=last)
+                            .step_by(1.0)
+                            .show_value(false),
+                    )
                     .on_hover_text(
                         "Current symbol: ←/→ step it while the slider has the focus; the \
                          wheel here or ⌘/Ctrl + wheel over the constellation step one symbol",
                     );
                 self.ch_rects.slider = Some(r.id);
+                // The value box (U-39): typing, or the wheel on one of its digits.
+                num_hover = ui
+                    .add(crate::ui_kit::NumDrag::new(&mut self.cur_symbol).range(0..=last))
+                    .on_hover_text("Current symbol (numbered from 0)")
+                    .hovered();
                 if ui
                     .add_enabled(self.cur_symbol < last, egui::Button::new("▶"))
                     .on_hover_text("Next symbol (PgDn)")
@@ -3006,7 +3542,7 @@ impl OfdmWin {
                 );
             });
             self.ch_rects.symbols = group.response.rect;
-            let over = ui.rect_contains_pointer(group.response.rect);
+            let over = ui.rect_contains_pointer(group.response.rect) && !num_hover;
             let d = wheel_steps(ui, over, false, &mut self.sym_wheel);
             self.step_symbol(&a, d);
             ui.separator();
@@ -3015,6 +3551,7 @@ impl OfdmWin {
             let stored = sel.is_some_and(|b| bin_is_stored(&a, b));
             // Without pilots a data channel is synced blind, from its M-th power (O-42).
             let blind_sync = sync_is_blind(&a, sel);
+            let rf = self.shift_ref(&a);
             if ui
                 .add_enabled(stored, egui::Button::new("Sync to pilot"))
                 .on_hover_text(if blind_sync {
@@ -3022,17 +3559,21 @@ impl OfdmWin {
                      M-th power of its values (M = 4 for QAM / QPSK, 2 for BPSK, 8 for 8-PSK); \
                      its rotation becomes a virtual frequency correction (O-42)"
                 } else {
-                    "Stop the rotation of the selected (pilot) channel: its rotation becomes a \
-                     virtual frequency correction (O-33)"
+                    "Stop the rotation of the selected pilot channel (a data channel syncs to the \
+                     nearest pilot): its rotation becomes a virtual frequency correction, the \
+                     alias nearest the reference (ADP's shift or a typed one); a coherent tone \
+                     off the channels syncs to itself wherever it lies; a bin that is not \
+                     coherent changes nothing (O-33)"
                 })
                 .on_disabled_hover_text(
                     "The selected bin is not analysed (a margin bin of the spectrum): select a \
                      channel or a bin inside the analysed bins",
                 )
                 .clicked()
+                && let Some(b) = sel
             {
-                match sel.and_then(|b| sync_fix(&a, b)) {
-                    Some((s, what)) => {
+                match sync_fix(&a, b, rf) {
+                    Fix::Apply(s, what) => {
                         let mut q = a.params;
                         q.offset_hz = s.offset_hz;
                         q.rotation = s.rotation;
@@ -3040,16 +3581,8 @@ impl OfdmWin {
                         self.status = Some(sync_status(&what, &s));
                         self.start_channels();
                     }
-                    None if blind_sync => {
-                        self.status = Some(
-                            "Synced (blind): the channel's M-th power is not coherent: no \
-                             identified PSK / QAM, too noisy, or the residual offset too large \
-                             (about ±Br/(18·M) for QPSK / 16-QAM, ±Br/(28·M) for 64-QAM) — run \
-                             Find CT / ADP or correct the offset coarsely first"
-                                .into(),
-                        );
-                    }
-                    None => {}
+                    Fix::Refused(m) => self.status = Some(m),
+                    Fix::Nothing => {}
                 }
             }
             let blind = auto_is_blind(&a);
@@ -3063,32 +3596,77 @@ impl OfdmWin {
                      (O-42)"
                 } else {
                     "Frequency and LS from all pilots, or from the service symbols of every \
-                     channel: stops the absolute constellations (O-36)"
+                     channel: stops the absolute constellations; the alias and pilot model \
+                     nearest the reference — ADP's shift, or a shift you typed (O-36). From a \
+                     shift off the reference, the channels are analysed again at its shift \
+                     first"
                 })
                 .clicked()
             {
-                match auto_fix(&a) {
-                    Some((s, what)) => {
-                        let mut q = a.params;
-                        q.offset_hz = s.offset_hz;
-                        q.ls = s.ls;
-                        q.rotation = s.rotation;
-                        self.chp = Some(q);
-                        self.status = Some(sync_status(&what, &s));
-                        self.start_channels();
-                    }
-                    None => {
-                        self.status = Some(if blind {
-                            "Auto (blind): the data channels' M-th power is not coherent: no \
-                             identified PSK / QAM, too noisy, or the residual offset too large \
-                             (about ±Br/(18·M) for QPSK / 16-QAM, ±Br/(28·M) for 64-QAM) — run \
-                             Find CT / ADP or correct the offset coarsely first"
-                                .into()
-                        } else {
-                            "Auto: no usable pilots".into()
-                        });
+                // From a shift beyond the reference's bound the channels, pilots and pilot
+                // model of this analysis may be wrong (and a fit on them may leave an LS
+                // error): analyse again at the reference's shift first, then Auto.
+                let off = rf.and_then(|r| r.off_by(a.params.offset_hz).map(|d| (r, d)));
+                if let Some((r, d)) = off
+                    && self.restart_at_reference(&a, r, true)
+                {
+                    self.status = Some(format!(
+                        "Auto: the virtual shift {:+.4} Hz is {d:+.2} Hz off {} {:+.4} Hz: \
+                         analysing again from that shift, then Auto",
+                        a.params.offset_hz,
+                        r.name(),
+                        r.offset_hz
+                    ));
+                } else {
+                    match auto_fix(&a, rf) {
+                        Fix::Apply(s, what) => {
+                            let mut q = a.params;
+                            q.offset_hz = s.offset_hz;
+                            q.ls = s.ls;
+                            q.rotation = s.rotation;
+                            self.chp = Some(q);
+                            self.status = Some(sync_status(&what, &s));
+                            self.start_channels();
+                        }
+                        Fix::Refused(m) => {
+                            if !self.retry_blind_at_reference(&a, rf) {
+                                self.status = Some(m);
+                            }
+                        }
+                        Fix::Nothing if self.retry_blind_at_reference(&a, rf) => {}
+                        Fix::Nothing => {
+                            self.status = Some(if blind {
+                                blind_refusal("Auto (blind)", "the data channels'")
+                            } else {
+                                "Auto: no usable pilots".into()
+                            });
+                        }
                     }
                 }
+            }
+            let can_reset = self.adp_current().is_some_and(|x| {
+                x.lu == a.params.lu
+                    && x.lg == a.params.lg
+                    && (self.typed_ref.is_some()
+                        || x.offset_hz != a.params.offset_hz
+                        || x.ls != a.params.ls)
+            });
+            if ui
+                .add_enabled(can_reset, egui::Button::new("Reset to ADP shift"))
+                .on_hover_text(
+                    "Put the virtual shift and LS back to ADP's and analyse again (after a Sync \
+                     or Auto that went to an alias, or a shift typed off the grid)",
+                )
+                .on_disabled_hover_text(
+                    "No ADP result for this LU / LG, or the shift and LS are ADP's already",
+                )
+                .clicked()
+                && self.reset_to_adp_shift(&a, false)
+            {
+                self.status = Some(format!(
+                    "Reset to ADP shift {:+.4} Hz",
+                    self.adp_current().map_or(0.0, |r| r.offset_hz)
+                ));
             }
             ui.separator();
             ui.label(format!(
@@ -3105,6 +3683,36 @@ impl OfdmWin {
         });
         if let Some(text) = scattered_text(&a) {
             ui.label(text);
+        }
+        // A typed reference (O-33): shown while it is active, with a way back to ADP's.
+        if let Some(t) = self.typed_ref {
+            let mut reset = false;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Reference: typed {t:+.2} Hz")).color(AMBER))
+                    .on_hover_text(
+                        "Sync to pilot and Auto take the alias nearest this typed shift (± 5 % \
+                         of the spacing) instead of ADP's offset, until Reset to ADP shift or a \
+                         new ADP result",
+                    );
+                reset = ui
+                    .small_button("Use ADP's")
+                    .on_hover_text("Reset to ADP shift: ADP's shift, LS and reference again")
+                    .clicked();
+            });
+            if reset && self.reset_to_adp_shift(&a, false) {
+                self.status = Some(format!(
+                    "Reset to ADP shift {:+.4} Hz",
+                    self.adp_current().map_or(0.0, |r| r.offset_hz)
+                ));
+            }
+        }
+        // A shift off ADP's grid (O-33): the channels and pilots may be misdetected.
+        if let Some(r) = self.shift_ref(&a)
+            && let Some(d) = r.off_by(a.params.offset_hz)
+        {
+            let text = off_grid_text(&a, r, d, self.ref_layout);
+            ui.add(egui::Label::new(RichText::new(&text).color(AMBER)).truncate())
+                .on_hover_text(&text);
         }
         let h = ui.available_height();
         let w = ui.available_width();
@@ -3990,14 +4598,36 @@ impl OfdmWin {
         let mut over = false;
         ui.horizontal(|ui| {
             for (i, title) in [abs_title, "Relative v(k)·v*(k−1)"].into_iter().enumerate() {
-                let (resp, painter) = ui.allocate_painter(Vec2::splat(size), Sense::hover());
+                let (resp, painter) = ui.allocate_painter(Vec2::splat(size), Sense::click());
                 let rect = resp.rect;
                 rects[i] = rect;
                 over |= resp.hovered();
+                let cs = &mut self.const_style;
                 resp.on_hover_text(
                     "⌘/Ctrl + wheel: previous / next symbol. Show plays the channel symbol by \
-                     symbol",
-                );
+                     symbol. Right-click: point style",
+                )
+                .context_menu(|ui| {
+                    ui.label(RichText::new("Point style").strong());
+                    for (st, name) in PointStyle::ALL {
+                        if ui.radio(cs.style == st, name).clicked() {
+                            cs.style = st;
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    ui.add_enabled_ui(cs.style != PointStyle::Density, |ui| {
+                        ui.label(RichText::new("Point size").strong());
+                        for n in 1..=5u8 {
+                            if ui.radio(cs.size == n, format!("{n} px")).clicked() {
+                                cs.size = n;
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        ui.checkbox(&mut cs.connect, "Connect consecutive points");
+                    });
+                });
                 painter.rect_filled(rect, 0.0, Color32::from_rgb(10, 12, 30));
                 let grid = Stroke::new(1.0, Color32::from_gray(60));
                 painter.line_segment(
@@ -4015,19 +4645,23 @@ impl OfdmWin {
                     grid,
                 );
                 painter.circle_stroke(rect.center(), rect.width() / 2.0 / 1.8, grid);
-                if let Some((_, t)) = &self.pts_tex {
-                    painter.image(
-                        t[i].id(),
-                        rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                }
                 let pts = if i == 0 {
                     &self.acc_pts.abs
                 } else {
                     &self.acc_pts.rel
                 };
+                if self.const_style.style == PointStyle::Density {
+                    if let Some((_, t)) = &self.pts_tex {
+                        painter.image(
+                            t[i].id(),
+                            rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+                } else {
+                    draw_points(&painter, rect, 1.8, pts, self.const_style);
+                }
                 let clusters = ofdm::channels::angle_clusters(pts);
                 painter.text(
                     rect.left_top() + Vec2::new(4.0, 2.0),
@@ -4779,6 +5413,35 @@ fn bin_is_stored(a: &ChannelAnalysis, b: i64) -> bool {
     b >= a.bin_lo && b < a.bin_lo + a.nbins as i64
 }
 
+/// Warning of a virtual shift `d` Hz off the reference (ADP's or a typed one; beyond the alias
+/// bound, O-33), with the channel layout at the reference's shift when it differs
+/// (`ref_layout`: channels, pilots).
+fn off_grid_text(
+    a: &ChannelAnalysis,
+    r: ShiftRef,
+    d: f64,
+    ref_layout: Option<(usize, usize)>,
+) -> String {
+    let here = (a.channel_bins.len(), a.pilots.len());
+    let layout = match ref_layout {
+        Some(l) if l != here => format!(
+            "; {} channels, {} pilots here, {} channels, {} pilots at the reference's shift",
+            here.0, here.1, l.0, l.1
+        ),
+        _ => String::new(),
+    };
+    format!(
+        "Virtual shift {:+.4} Hz is {d:+.2} Hz off {} {:+.4} Hz (reference: {}; beyond ±{:.3} \
+         Hz): off the channel grid, channels, pilots and constellations may be wrong{layout} — \
+         Reset to ADP shift",
+        a.params.offset_hz,
+        r.name(),
+        r.offset_hz,
+        if r.typed { "typed" } else { "ADP" },
+        r.bound_hz
+    )
+}
+
 /// Note next to the spectrum title when the current symbol is shown on its own frequency grid
 /// (O-30, GitHub #34): the virtual shift used and its distance from the channel grid.
 fn own_grid_text(g: &SymbolGrid) -> String {
@@ -5192,6 +5855,14 @@ mod o8_tests;
 #[cfg(test)]
 mod u11_tester_tests;
 
+/// Sync to pilot on a data channel, Auto from an alias, Reset to ADP shift, the shift warning
+/// and a long status line (O-33 / O-36 / O-31).
+#[cfg(test)]
+mod o33_tests;
+/// Tester's O-33 / O-36 / O-31 Channels-tab tests (Sync / Auto / Reset / Use ADP's by
+/// clicks, the typed reference, refusals, cancel during a restart, narrow status line).
+#[cfg(test)]
+mod o33t_tester_tests;
 /// Tester's O-40 / O-41 workflow and edge tests.
 #[cfg(test)]
 mod o40_tester_tests;
@@ -5208,6 +5879,9 @@ mod o42t_tester_tests;
 /// cells.
 #[cfg(test)]
 mod o43t_tester_tests;
+/// Tester's O-44 point-style menu and the window's busy jobs.
+#[cfg(test)]
+mod o44t_tester_tests;
 /// Level (Y) zoom of the Channels spectrum (O-30, U-10).
 #[cfg(test)]
 mod yzoom_tests;

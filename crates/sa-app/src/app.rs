@@ -52,6 +52,9 @@ mod k5_tests;
 mod k5t_tests;
 #[cfg(test)]
 mod lock_tester_tests;
+/// Tester's O-44: the OFDM window's real jobs in the busy indicator.
+#[cfg(test)]
+mod o44t_tester_tests;
 #[cfg(test)]
 mod pp25_tester_tests;
 #[cfg(test)]
@@ -1349,12 +1352,40 @@ impl SaApp {
     /// indicator); apply Stop / Dismiss / collapse.
     fn busy_frame(&mut self, ctx: &egui::Context) {
         let now = self.busy_clock.now();
+        // The OFDM windows' own jobs (O-44): their ends first (the tracker still knows them;
+        // as for the main jobs, a cancellation leaves a notice only after the panel's Stop),
+        // then the running ones with the main jobs.
+        // Collected here, not only by their UI (a collapsed window draws nothing) or by the
+        // settle check after this (it stops at the first unsettled window).
+        for w in &mut self.ofdms {
+            w.poll_jobs();
+        }
+        let ended: Vec<(u64, crate::busy::Finish)> = self
+            .ofdms
+            .iter_mut()
+            .flat_map(|w| std::mem::take(&mut w.ended))
+            .collect();
+        let mut alert = false;
+        for (id, fin) in ended {
+            let user_stop = self.busy_user_stops.remove(&id);
+            // Cancelled by the program (superseded, a new analysis): no notice.
+            if fin == crate::busy::Finish::Cancelled && !user_stop {
+                continue;
+            }
+            alert |= self.busy_finish(id, fin);
+        }
+        if alert {
+            self.busy_alert();
+        }
+        let ofdm_jobs: Vec<(u64, String, f32)> =
+            self.ofdms.iter().flat_map(|w| w.busy_jobs()).collect();
         self.busy.update(
             now,
             self.jobs
                 .iter()
                 .filter(|j| !j.audio)
-                .map(|j| (j.handle.id(), j.label.as_str(), j.handle.progress())),
+                .map(|j| (j.handle.id(), j.label.as_str(), j.handle.progress()))
+                .chain(ofdm_jobs.iter().map(|(i, l, p)| (*i, l.as_str(), *p))),
         );
         if !self.settings.busy.indicator {
             return;
@@ -1374,6 +1405,8 @@ impl SaApp {
                 crate::busy::BusyAction::Stop(id) => {
                     if let Some(j) = self.jobs.iter().find(|j| j.handle.id() == id) {
                         j.handle.cancel();
+                        self.busy_user_stops.insert(id);
+                    } else if self.ofdms.iter().any(|w| w.cancel_job(id)) {
                         self.busy_user_stops.insert(id);
                     }
                 }
