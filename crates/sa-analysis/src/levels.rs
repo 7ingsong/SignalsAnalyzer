@@ -47,6 +47,12 @@
 //!    counts, above [`LINEAR_FLOOR_DB`]`.1` only the plain one (normal recordings keep their
 //!    levels exactly), in between they are blended (smoothstep), so Top never jumps. An
 //!    all-silent view (median 0 dB) keeps the plain rule.
+//! 7. **PSD scale** (S-10, GitHub #45): the values are the dBFS levels plus the PSD constant
+//!    (`sa_dsp::level::psd_offset_db`, [`psd_values`]), in dB/Hz, and [`auto_levels_plain`]
+//!    applies the plain rule of step 5 (Top = p99.5 + 5 dB, at least median + 35 dB, the range
+//!    30–120 dB with the floor 6 dB above Bottom) without the empty-band and quiet-recording
+//!    branches: a density has no SA "+1" floor, quiet recordings are on a true log scale. With
+//!    a fixed Image, [`auto_top_db`].
 //!
 //! The UI recomputes it only when the view (range / parameters) changed and the tiles of the
 //! new view are complete, with a hysteresis of [`HYSTERESIS_DB`], so the picture does not
@@ -402,6 +408,38 @@ pub fn sa_values(mut vals: Vec<f32>, k: f32) -> Vec<f32> {
     vals
 }
 
+/// dBFS values (e.g. [`visible_values`]) as PSD levels in dB/Hz: `v + offset_db` with the
+/// PSD constant `offset_db` (`sa_dsp::level::psd_offset_db`); digital silence (≤
+/// [`SILENCE_DB`]) is left out unless everything is silent (then it stays at the floor).
+pub fn psd_values(mut vals: Vec<f32>, offset_db: f32) -> Vec<f32> {
+    if vals.iter().any(|&v| v > SILENCE_DB) {
+        vals.retain(|&v| v > SILENCE_DB);
+    }
+    for v in &mut vals {
+        *v = sa_dsp::level::psd_level(*v, offset_db);
+    }
+    vals
+}
+
+/// Statistics of plain log levels (PSD in dB/Hz, [`psd_values`]): median, 99.5th percentile
+/// and maximum, digital silence left out.
+pub fn stats_plain(vals: Vec<f32>) -> Option<LevelStats> {
+    stats_of(vals)
+}
+
+/// The plain rule of [`auto_levels`] (step 7, the PSD scale): `(top, range)` with
+/// `top = p99.5 + 5 dB`, at least median + [`MIN_ABOVE_FLOOR_DB`], the range putting the
+/// median [`FLOOR_MARGIN_DB`] above Bottom within [`AUTO_RANGE_DB`]; no quiet-recording
+/// branch.
+pub fn auto_levels_plain(s: &LevelStats) -> (f32, f32) {
+    let (rmin, rmax) = AUTO_RANGE_DB;
+    let top = (s.high_db + HEADROOM_DB)
+        .max(s.median_db + MIN_ABOVE_FLOOR_DB)
+        .min(s.median_db + rmax - FLOOR_MARGIN_DB);
+    let range = (top - s.median_db + FLOOR_MARGIN_DB).clamp(rmin, rmax);
+    (top, range)
+}
+
 /// Statistics of SA levels ([`sa_values`]) with the empty-band rule of step 5: when the median
 /// is on SA's floor (≤ [`EMPTY_FLOOR_DB`]) and the high percentile is more than
 /// [`EMPTY_SIGNAL_DB`] above it, the median is taken over the occupied values (> the floor).
@@ -426,11 +464,7 @@ pub fn stats_sa(vals: Vec<f32>) -> Option<LevelStats> {
 /// [`FLOOR_MARGIN_DB`] above Bottom, limited to [`AUTO_RANGE_DB`] (Top comes down when the
 /// range is at its maximum).
 pub fn auto_levels(s: &LevelStats) -> (f32, f32) {
-    let (rmin, rmax) = AUTO_RANGE_DB;
-    let top = (s.high_db + HEADROOM_DB)
-        .max(s.median_db + MIN_ABOVE_FLOOR_DB)
-        .min(s.median_db + rmax - FLOOR_MARGIN_DB);
-    let range = (top - s.median_db + FLOOR_MARGIN_DB).clamp(rmin, rmax);
+    let (top, range) = auto_levels_plain(s);
     let Some(w) = quiet_weight(s) else {
         return (top, range);
     };
@@ -934,6 +968,7 @@ mod tests {
             .collect();
         let x = Samples::Complex(x.into());
         let p = sa_dsp::StftParams {
+            avg: 1,
             fft_size: 1024,
             hop: 512,
             window: sa_dsp::WindowKind::Kaiser { beta: 8.0 },
@@ -1069,5 +1104,41 @@ mod tests {
         // Very wide spread: bins widen, at most 4096 of them.
         let h = histogram(&[-300.0, 3000.0], 0.5).unwrap();
         assert!(h.counts.len() <= 4097 && h.bin_db > 0.5);
+    }
+
+    /// S-10: PSD levels are the dBFS values plus the constant; the automatic levels use the
+    /// plain rule even where SA's scale would take its quiet-recording branch.
+    #[test]
+    fn psd_levels_use_the_plain_rule() {
+        let vals = vec![-300.0, -100.0, -90.0, -95.0, -40.0];
+        let v = psd_values(vals, -36.0);
+        assert_eq!(v, vec![-136.0, -126.0, -131.0, -76.0]);
+        let st = LevelStats {
+            median_db: -130.0,
+            high_db: -100.0,
+            max_db: -90.0,
+            samples: 100,
+        };
+        let (top, range) = auto_levels_plain(&st);
+        assert_eq!(top, -95.0);
+        assert_eq!(range, 41.0);
+        // Strong signals: capped so the range stays ≤ 120 dB.
+        let st = LevelStats {
+            high_db: 50.0,
+            ..st
+        };
+        let (top, range) = auto_levels_plain(&st);
+        assert_eq!(top, -130.0 + 114.0);
+        assert_eq!(range, 120.0);
+        // A quiet SA-scale view takes the amplitude rule; the plain rule does not.
+        let quiet = LevelStats {
+            median_db: 0.1,
+            high_db: 2.0,
+            max_db: 3.0,
+            samples: 100,
+        };
+        assert_ne!(auto_levels(&quiet), auto_levels_plain(&quiet));
+        // All silent: the floor.
+        assert_eq!(psd_values(vec![-300.0; 3], -30.0), vec![-300.0; 3]);
     }
 }

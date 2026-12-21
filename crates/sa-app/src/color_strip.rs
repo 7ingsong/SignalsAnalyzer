@@ -55,6 +55,27 @@ pub const RANGE_DB: (f32, f32) = (1.0, 200.0);
 /// Level limits (dB).
 pub const LEVEL_DB: (f32, f32) = (-300.0, 100.0);
 
+/// Tooltips `(Auto button, strip)` of the sonogram's strip on the PSD scale (S-10).
+pub const PSD_TIPS: (&str, &str) = (
+    "Automatic levels from the visible picture: Top = 99.5th percentile + 5 dB (at least \
+     median + 35 dB), the range 30–120 dB with the noise floor 6 dB above Bottom, in dB/Hz \
+     (Scale PSD); recomputed when the view or SizeFFT, Shear, WinF, Avg change. Double-click \
+     the strip does the same.",
+    "Colour control: Bottom (blue) → first palette colour, Top (orange) → last, linear in \
+     dB/Hz between (Scale PSD: power spectral density; with ALC dB below each column's \
+     peak). Drag a line to move it, between them to move both, elsewhere to scroll the axis; \
+     wheel: zoom the axis; double-click or Auto: automatic levels; right-click: palette.",
+);
+
+/// Default axis of the sonogram's strip on the PSD scale (S-10): Bottom − 5 … Top + 5 dB/Hz,
+/// on 10 dB steps.
+pub fn psd_axis(map: &LevelMap) -> StripAxis {
+    StripAxis {
+        lo: ((map.bottom() - 5.0) / 10.0).floor() * 10.0,
+        hi: ((map.top() + 5.0) / 10.0).ceil() * 10.0,
+    }
+}
+
 /// Units and limits of a strip's axis: the sonogram's dB ([`StripScale::DB`]) or the raw
 /// values of a VMW raster ([`StripScale::values`]).
 #[derive(Debug, Clone, Copy, PartialEq)]

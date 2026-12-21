@@ -96,6 +96,7 @@ fn old_session_fixed_top_is_converted() {
         let mut v = view(complex);
         v.restore_session(&st);
         let p = StftParams {
+            avg: 1,
             fft_size: fft,
             hop: fft,
             window,

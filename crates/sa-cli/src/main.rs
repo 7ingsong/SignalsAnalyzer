@@ -578,9 +578,16 @@ struct SonogramArgs {
     #[arg(long, allow_negative_numbers = true)]
     top: Option<f32>,
     /// Level scale: `sa` — SA's 20·log10(|X|/N + 1) on the 16-bit scale (0 dB = silence,
-    /// ≈ 96 dB = 16-bit range), as the app; `dbfs` — 0 dBFS = full-scale tone.
+    /// ≈ 96 dB = 16-bit range), as the app; `dbfs` — 0 dBFS = full-scale tone; `psd` — power
+    /// spectral density in dB/Hz (|X|²/(fs·Σw²), one-sided for real input, two-sided for
+    /// I/Q): the noise floor does not move with --fft or --win (S-10).
     #[arg(long, default_value = "sa")]
     scale: String,
+    /// Avg: Welch averaging of K = 1, 2, 4 or 8 FFT blocks per column (50 % overlap, centred
+    /// on the column; a column spans (K+1)·SizeFFT/2 samples): less speckle, weak steady
+    /// signals stand out, short bursts and keying smear (S-10).
+    #[arg(long, default_value_t = 1, value_parser = parse_avg)]
+    avg: usize,
     /// ALC: normalize every FFT block by its strongest component.
     #[arg(long)]
     alc: bool,
@@ -2902,15 +2909,26 @@ pub(crate) fn is_discard(p: &std::path::Path) -> bool {
         || (cfg!(windows) && p.to_str().is_some_and(|s| s.eq_ignore_ascii_case("NUL")))
 }
 
+/// `--avg`: one of [`sa_dsp::AVG_CHOICES`].
+fn parse_avg(s: &str) -> Result<usize, String> {
+    let k: usize = s.parse().map_err(|e| format!("{e}"))?;
+    if sa_dsp::AVG_CHOICES.contains(&k) {
+        Ok(k)
+    } else {
+        Err(format!("Avg must be 1, 2, 4 or 8, got {k}"))
+    }
+}
+
 fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
     let window = sa_dsp::WindowKind::parse(&a.win, a.beta)
         .with_context(|| format!("unknown window '{}'", a.win))?;
     let palette = sa_render::Palette::parse(&a.palette)
         .with_context(|| format!("unknown palette '{}'", a.palette))?;
-    let sa_scale = match a.scale.to_ascii_lowercase().as_str() {
-        "sa" => true,
-        "dbfs" => false,
-        other => bail!("unknown scale '{other}' (sa, dbfs)"),
+    let (sa_scale, psd) = match a.scale.to_ascii_lowercase().as_str() {
+        "sa" => (true, false),
+        "dbfs" => (false, false),
+        "psd" => (false, true),
+        other => bail!("unknown scale '{other}' (sa, dbfs, psd)"),
     };
     let doc = fsk_cmd::load_doc(&a.file, &a.raw.with_segment(&a.seg), a.channel)?;
     let sig = doc.signal;
@@ -2918,6 +2936,7 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
         .hop
         .unwrap_or_else(|| auto_hop(sig.samples.len(), a.fft, a.max_width));
     let params = sa_dsp::StftParams {
+        avg: a.avg,
         fft_size: a.fft,
         hop,
         window,
@@ -2962,7 +2981,8 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
     let spec = stft.compute_all(&sig.samples, pool);
     // The column peaks (ALC) of the shown rows, then the rows (moved, not copied, when
     // neither cropped nor pooled).
-    let (full, full_bins, col_peaks) = if (k0, k1) == (0, all_bins) {
+    let kind = sig.samples.kind();
+    let (mut full, full_bins, mut col_peaks) = if (k0, k1) == (0, all_bins) {
         (spec.data, spec.bins, spec.peaks)
     } else {
         let cropped: Vec<f32> = spec
@@ -2976,12 +2996,27 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
             .collect();
         (cropped, k1 - k0, peaks)
     };
+    // PSD (S-10): the dB/Hz value is the dBFS level plus a constant (applied through Top
+    // below); the DC and Nyquist bins of a real signal are not doubled: +3.01 dB there.
+    let psd_off = sa_dsp::level::psd_offset_db(&params, kind, sr) as f32;
+    if psd {
+        for k in (k0..k1).filter(|&k| sa_dsp::level::psd_edge_db(&params, kind, k) != 0.0) {
+            let e = sa_dsp::level::psd_edge_db(&params, kind, k);
+            for (col, pk) in full.chunks_mut(full_bins.max(1)).zip(col_peaks.iter_mut()) {
+                let v = &mut col[k - k0];
+                if *v > sa_dsp::FLOOR_DB {
+                    *v += e;
+                    *pk = pk.max(*v);
+                }
+            }
+        }
+    }
     let (data, bins) = if factor > 1 {
         pool_bins(&full, full_bins, factor)
     } else {
         (full, full_bins)
     };
-    let k = sa_dsp::level::sa_level_k(&params, sig.samples.kind()) as f32;
+    let k = sa_dsp::level::sa_level_k(&params, kind) as f32;
     if let Some(t) = a.top
         && sa_scale
         && !a.alc
@@ -3033,6 +3068,38 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
                     }
                     None => (80.0, a.image.unwrap_or(80.0), true),
                 }
+            } else if psd {
+                // The plain rule on dB/Hz (no quiet-recording branch), as the app.
+                let keep: Vec<bool> = (0..bins)
+                    .map(|i| band.is_none_or(|(lo, hi)| (lo..=hi).contains(&freq_of(i))))
+                    .collect();
+                let all = !keep.iter().any(|&x| x);
+                let vals: Vec<f32> = data
+                    .chunks(bins.max(1))
+                    .flat_map(|col| {
+                        col.iter()
+                            .zip(&keep)
+                            .filter(|(_, k)| all || **k)
+                            .map(|(v, _)| *v)
+                    })
+                    .collect();
+                let stride = vals.len().div_ceil(sa_analysis::levels::MAX_SAMPLES).max(1);
+                let vals: Vec<f32> = vals
+                    .into_iter()
+                    .step_by(stride)
+                    .filter(|v| v.is_finite())
+                    .collect();
+                let psd_vals = sa_analysis::levels::psd_values(vals, psd_off);
+                match sa_analysis::levels::stats_plain(psd_vals) {
+                    Some(st) => match a.image {
+                        Some(r) => (sa_analysis::levels::auto_top_db(&st, r), r, true),
+                        None => {
+                            let (top, range) = sa_analysis::levels::auto_levels_plain(&st);
+                            (top, range, true)
+                        }
+                    },
+                    None => (0.0, a.image.unwrap_or(50.0), true),
+                }
             } else {
                 let image = a.image.unwrap_or(50.0);
                 (
@@ -3069,8 +3136,13 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
     } else {
         (data, col_peaks)
     };
+    // PSD: `top_db` is in dB/Hz; the picture's values are dBFS (level = dBFS + offset).
     let map = sa_render::LevelMap {
-        top_db,
+        top_db: if psd && !a.alc {
+            top_db - psd_off
+        } else {
+            top_db
+        },
         range_db,
         alc: a.alc,
     };
@@ -3088,12 +3160,22 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
     }
     writeln!(
         out,
-        "Wrote {}x{} sonogram ({} FFT columns, hop {hop}{}, {} per pixel; {} bins{}, {} per pixel; \
-         {} Hz/bin) to {}",
+        "Wrote {}x{} sonogram ({} FFT columns, hop {hop}{}{}, {} per pixel; {} bins{}, {} per \
+         pixel; {} Hz/bin) to {}",
         img.width,
         img.height,
         cols,
         if a.hop.is_none() { " auto" } else { "" },
+        if a.avg > 1 {
+            format!(
+                ", Avg {} = {} samples = {:.1} ms",
+                a.avg,
+                params.column_span(),
+                params.column_span() as f64 / sr * 1000.0
+            )
+        } else {
+            String::new()
+        },
         pool,
         k1 - k0,
         if (k0, k1) == (0, all_bins) {
@@ -3113,7 +3195,13 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
         writeln!(
             out,
             "  Top {top_db:.1} {}{}, Image {range_db:.1} dB",
-            if sa_scale { "dB (SA)" } else { "dBFS" },
+            if sa_scale {
+                "dB (SA)"
+            } else if psd {
+                "dB/Hz"
+            } else {
+                "dBFS"
+            },
             if auto { " (auto)" } else { "" },
         )?;
     }

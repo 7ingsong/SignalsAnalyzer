@@ -77,6 +77,7 @@ struct Opts<'a> {
 fn expected_png(samples: &Samples, o: &Opts<'_>) -> Vec<u8> {
     let window = sa_dsp::WindowKind::parse(o.win, o.beta).unwrap();
     let p = sa_dsp::StftParams {
+        avg: 1,
         fft_size: o.fft,
         hop: o.hop,
         window,
@@ -374,6 +375,7 @@ fn image_content_sanity() {
     // Recompute the image to inspect pixels (byte-equal to the PNG, checked in run_case).
     let stft = sa_dsp::Stft::new(
         sa_dsp::StftParams {
+            avg: 1,
             fft_size: 1024,
             hop: 1024,
             window: sa_dsp::WindowKind::Hann,
@@ -522,6 +524,7 @@ fn weak_recording_auto_level() {
     };
     let stft = sa_dsp::Stft::new(
         sa_dsp::StftParams {
+            avg: 1,
             fft_size: 1024,
             hop: 1024,
             window: sa_dsp::WindowKind::parse("kaiser", 8.0).unwrap(),
@@ -608,6 +611,7 @@ fn sa_scale_is_the_default() {
     let text = ok(&["sonogram", "--hop", "1024", s(&wav), "-o", s(&png)]);
     assert!(text.contains("dB (SA) (auto)"), "{text}");
     let p = sa_dsp::StftParams {
+        avg: 1,
         fft_size: 1024,
         hop: 1024,
         window: sa_dsp::WindowKind::parse("kaiser", 8.0).unwrap(),

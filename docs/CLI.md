@@ -145,7 +145,15 @@ Windows: `kaiser` (with `--beta`), `hann`, `hamming`, `blackman`, `blackman-harr
 scale `20·log10(|X|/N + 1)` (0 dB = silence, ≈ 96 dB = 16-bit range; `--scale dbfs` for 0 dBFS =
 full-scale tone). Top and the range (`--image`) are automatic, as in the app's colour control,
 unless `--top DB` / `--image DB` are given. `--hres` applies SA's HRes (sharpening along
-frequency).
+frequency). `--scale psd` shows the power spectral density in dB/Hz (one-sided for real input,
+two-sided for I/Q; the noise floor does not move with `--fft` / `--win`; `--top` is then in
+dB/Hz and the automatic levels use the plain rule). `--avg K` (1, 2, 4, 8) averages K FFT
+blocks per column with 50 % overlap (Welch; the report prints the span, e.g.
+`Avg 4 = 2560 samples = 320.0 ms`).
+
+```sh
+sa sonogram weak.wav --scale psd --avg 4 -o weak.png   # dB/Hz, less speckle
+```
 
 Without `--hop` the Shear is automatic: about 1024 columns over the record (at most
 `--max-width`), between SizeFFT/8 and SizeFFT (the report prints `hop N auto`); `--hop N`

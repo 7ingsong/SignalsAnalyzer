@@ -1,8 +1,11 @@
 //! The sonogram (working) window body laid out as in SA 6.2.x (UI-1, SA help item22 /
 //! item269_2):
 //!
-//! * upper toolbar: `SizeFFT · Shear · Image · WinF · Fl · Fu · ALC · HRes · Info · Waveform`
-//!   (S-1…S-6, S-8; the automatic level and Top live in the Image combo, Kaiser β in WinF);
+//! * upper toolbar: `SizeFFT · Shear · Image · WinF · Scale · Avg · Fl · Fu · ALC · HRes ·
+//!   Info · Waveform` (S-1…S-6, S-8, S-10; the automatic level and Top live in the Image
+//!   combo, Kaiser β in WinF); Scale `SA | PSD` and Avg `1 | 2 | 4 | 8` are ours (S-10,
+//!   GitHub #45): PSD shows dB/Hz (the picture, the cursor readout, the colour strip and
+//!   Top), Avg is Welch averaging in the STFT (a new tile generation, as SizeFFT);
 //! * the GPU sonogram with axes, V/H markers (S-7, M-1), the semi-transparent Info overlay
 //!   (Fu, Fc, Fl, dF, t1, t2, dT, S, Br, Sc — see [`crate::info_overlay`]), the cursor readout
 //!   (M-3) and floating measurement labels; levels on SA's scale `20·log10(|X|/N + 1)`
@@ -157,6 +160,38 @@ pub struct StartupView {
     pub hres: bool,
     /// Blocky (nearest) drawing of stretched images instead of bicubic.
     pub no_interp: bool,
+    /// PSD scale (S-10) instead of SA's.
+    pub psd: bool,
+    /// Avg (S-10).
+    pub avg: Option<usize>,
+}
+
+/// Level scale of the sonogram display (S-10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SonoScale {
+    /// SA's `20·log10(|X|/N + 1)` on the 16-bit scale (0 dB = silence).
+    #[default]
+    Sa,
+    /// Power spectral density in dB/Hz (`sa_dsp::level::psd_offset_db`).
+    Psd,
+}
+
+impl SonoScale {
+    /// The toolbar's name.
+    pub fn name(self) -> &'static str {
+        match self {
+            SonoScale::Sa => "SA",
+            SonoScale::Psd => "PSD",
+        }
+    }
+
+    /// Unit of the levels.
+    pub fn unit(self) -> &'static str {
+        match self {
+            SonoScale::Sa => "dB",
+            SonoScale::Psd => "dB/Hz",
+        }
+    }
 }
 
 /// Which window the sonogram body belongs to (popup menu and lower toolbar).
@@ -193,8 +228,9 @@ pub struct SonoSettings {
     /// HRes (SA 6.1.2.0); absent in sessions saved before it existed (off).
     #[serde(default)]
     pub hres: bool,
-    /// Scale of the levels in `map`: 1 = SA's `20·log10(|X|/N + 1)`; 0 (sessions saved
-    /// before it existed) = dBFS, converted on load.
+    /// Scale of the levels in `map` and of the display: 1 = SA's `20·log10(|X|/N + 1)`;
+    /// 2 = PSD in dB/Hz (S-10); 0 (sessions saved before SA's scale existed) = dBFS,
+    /// converted to SA's scale on load.
     #[serde(default)]
     pub level_scale: u8,
     /// The automatic levels set the range too (colour control); `false` (and sessions saved
@@ -204,14 +240,23 @@ pub struct SonoSettings {
     /// Smooth (bicubic) drawing of stretched images (GitHub issue #1); on by default.
     #[serde(default = "yes")]
     pub interp: bool,
+    /// Avg (S-10): Welch blocks per column; absent in sessions saved before it existed (1).
+    #[serde(default = "one")]
+    pub avg: usize,
 }
 
 fn yes() -> bool {
     true
 }
 
+fn one() -> usize {
+    1
+}
+
 /// [`SonoSettings::level_scale`] of SA's scale.
 pub const LEVEL_SCALE_SA: u8 = 1;
+/// [`SonoSettings::level_scale`] of the PSD scale (S-10): levels in dB/Hz.
+pub const LEVEL_SCALE_PSD: u8 = 2;
 
 /// Session state of a sonogram window ([`SonogramView::session_state`]).
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -343,6 +388,12 @@ pub struct SonogramView {
     range_auto: bool,
     /// SA level factor `k` of the current STFT parameters (`sa_dsp::level::sa_level_k`).
     level_k: f32,
+    /// Level scale (S-10): SA or PSD.
+    scale: SonoScale,
+    /// Avg (S-10): Welch blocks per column.
+    avg: usize,
+    /// PSD constant of the current STFT parameters (`sa_dsp::level::psd_offset_db`).
+    psd_off: f32,
     /// The colour control.
     strip: ColorStrip,
     /// Hop for which SA's time scale (1 FFT column per point) was set; `None`: not yet.
@@ -447,6 +498,7 @@ impl SonogramView {
     ) -> Self {
         let params = StftParams::default();
         let level_k = sa_dsp::level::sa_level_k(&params, info.kind) as f32;
+        let psd_off = sa_dsp::level::psd_offset_db(&params, info.kind, info.sample_rate) as f32;
         let wave = WaveStrip::new(samples.clone());
         let model = SonogramModel::new(samples, info.sample_rate, params)
             .expect("default STFT parameters are valid");
@@ -490,6 +542,9 @@ impl SonogramView {
             interp: true,
             range_auto: true,
             level_k,
+            scale: SonoScale::Sa,
+            avg: 1,
+            psd_off,
             strip: ColorStrip::default(),
             fit_hop: None,
             last_plot_w: None,
@@ -549,6 +604,8 @@ impl SonogramView {
         self.window = o.window;
         self.beta = o.beta;
         self.hres = o.hres;
+        self.scale = o.scale;
+        self.avg = o.avg;
         self.map = o.map;
         self.palette = o.palette;
         self.interp = o.interp;
@@ -564,9 +621,92 @@ impl SonogramView {
         self.update_level_k();
     }
 
-    /// Recompute [`SonogramView::level_k`] for the current STFT parameters.
+    /// Recompute [`SonogramView::level_k`] and the PSD constant for the current STFT
+    /// parameters.
     fn update_level_k(&mut self) {
-        self.level_k = sa_dsp::level::sa_level_k(&self.params(), self.info.kind) as f32;
+        let p = self.params();
+        self.level_k = sa_dsp::level::sa_level_k(&p, self.info.kind) as f32;
+        self.psd_off =
+            sa_dsp::level::psd_offset_db(&p, self.info.kind, self.info.sample_rate) as f32;
+    }
+
+    /// Level scale (S-10).
+    #[cfg(test)]
+    pub fn scale(&self) -> SonoScale {
+        self.scale
+    }
+
+    /// Avg (S-10).
+    #[cfg(test)]
+    pub fn avg(&self) -> usize {
+        self.avg
+    }
+
+    /// Switch the level scale (S-10). A fixed Top keeps its level (converted through dBFS);
+    /// the automatic levels are recomputed; the colour strip's axis returns to its default.
+    pub fn set_scale(&mut self, scale: SonoScale) {
+        if scale == self.scale {
+            return;
+        }
+        if !self.auto_level && !self.map.alc {
+            let dbfs = self.level_to_dbfs(self.map.top_db);
+            self.scale = scale;
+            self.map.top_db = self.dbfs_to_level(dbfs);
+        }
+        self.scale = scale;
+        self.strip.axis = None;
+        self.level_key = None;
+        self.level_done = false;
+    }
+
+    /// The displayed level (SA dB or dB/Hz) of a bin at `db` dBFS (not ALC).
+    fn dbfs_to_level(&self, db: f32) -> f32 {
+        match self.scale {
+            SonoScale::Sa => sa_dsp::level::sa_level(db, self.level_k),
+            SonoScale::Psd => sa_dsp::level::psd_level(db, self.psd_off),
+        }
+    }
+
+    /// Inverse of [`SonogramView::dbfs_to_level`].
+    fn level_to_dbfs(&self, v: f32) -> f32 {
+        match self.scale {
+            SonoScale::Sa => sa_dsp::level::dbfs_from_sa_level(v, self.level_k),
+            SonoScale::Psd => v - self.psd_off,
+        }
+    }
+
+    /// Cursor readout of a bin at `db` dBFS at frequency `f`: SA dB, or dB/Hz with the
+    /// DC / Nyquist correction of a real signal (S-10).
+    fn readout_level(&self, db: f32, f: f64) -> String {
+        match self.scale {
+            SonoScale::Sa => format!("{:.1} dB", sa_dsp::level::sa_level(db, self.level_k)),
+            SonoScale::Psd => {
+                let p = self.params();
+                let bin = p.freq_to_bin(self.info.kind, self.sr(), f).round().max(0.0) as usize;
+                let v = sa_dsp::level::psd_level(db, self.psd_off)
+                    + if db > sa_dsp::FLOOR_DB {
+                        sa_dsp::level::psd_edge_db(&p, self.info.kind, bin)
+                    } else {
+                        0.0
+                    };
+                format!("{v:.1} dB/Hz")
+            }
+        }
+    }
+
+    /// The level map and level factor the renderer gets: SA's scale as is; PSD on the dBFS
+    /// path (`k = 0`) with Top moved by the PSD constant (ALC: relative to the column peak).
+    fn render_map(&self) -> (LevelMap, f32) {
+        match self.scale {
+            SonoScale::Sa => (self.map, self.level_k),
+            SonoScale::Psd => {
+                let mut m = self.map;
+                if !m.alc {
+                    m.top_db -= self.psd_off;
+                }
+                (m, 0.0)
+            }
+        }
     }
 
     /// The upper-toolbar settings (SizeFFT, Shear, WinF, Image, palette, edge) — what Undo /
@@ -592,9 +732,13 @@ impl SonogramView {
             auto_level: self.auto_level,
             edge_hz: self.edge_hz,
             hres: self.hres,
-            level_scale: LEVEL_SCALE_SA,
+            level_scale: match self.scale {
+                SonoScale::Sa => LEVEL_SCALE_SA,
+                SonoScale::Psd => LEVEL_SCALE_PSD,
+            },
             range_auto: self.range_auto,
             interp: self.interp,
+            avg: self.avg,
         }
     }
 
@@ -622,15 +766,31 @@ impl SonogramView {
         self.hres = s.hres;
         self.range_auto = s.range_auto;
         self.interp = s.interp;
+        let scale = if s.level_scale == LEVEL_SCALE_PSD {
+            SonoScale::Psd
+        } else {
+            SonoScale::Sa
+        };
+        if scale != self.scale {
+            self.scale = scale;
+            self.strip.axis = None;
+            self.level_key = None;
+        }
+        self.avg = if sa_dsp::AVG_CHOICES.contains(&s.avg) {
+            s.avg
+        } else {
+            1
+        };
         if self.model.set_params(self.params()).is_err() {
             let d = StftParams::default();
             self.fft_size = d.fft_size;
             self.hop = d.hop;
             self.hop_ratio = Some(1);
+            self.avg = d.avg;
             let _ = self.model.set_params(self.params());
         }
         self.update_level_k();
-        if s.level_scale != LEVEL_SCALE_SA && !s.auto_level {
+        if s.level_scale == 0 && !s.auto_level {
             // A fixed Top saved in dBFS: the same level on SA's scale.
             self.map.top_db = self.top_from_dbfs(s.map.top_db);
         }
@@ -679,7 +839,8 @@ impl SonogramView {
             if !st.auto_level
                 && let Some(t) = s.top_db
             {
-                self.map.top_db = if st.level_scale == LEVEL_SCALE_SA {
+                // SA's scale or PSD: the saved level; 0 (older sessions): dBFS.
+                self.map.top_db = if st.level_scale != 0 {
                     t
                 } else {
                     self.top_from_dbfs(t)
@@ -734,6 +895,8 @@ impl SonogramView {
             range_auto: self.range_auto,
             hres: self.hres,
             interp: self.interp,
+            scale: self.scale,
+            avg: self.avg,
         }
     }
 
@@ -759,6 +922,11 @@ impl SonogramView {
         self.range_auto = d.range_auto;
         self.hres = d.hres;
         self.interp = d.interp;
+        if self.scale != d.scale {
+            self.strip.axis = None;
+        }
+        self.scale = d.scale;
+        self.avg = d.avg;
         self.level_key = None;
         self.level_done = false;
         if self.model.set_params(self.params()).is_err() {
@@ -767,6 +935,7 @@ impl SonogramView {
             self.fft_size = p.fft_size;
             self.hop = p.hop;
             self.hop_ratio = Some(1);
+            self.avg = p.avg;
             let _ = self.model.set_params(self.params());
         }
         self.update_level_k();
@@ -882,6 +1051,12 @@ impl SonogramView {
         }
         self.map.alc |= st.alc;
         self.hres |= st.hres;
+        if st.psd {
+            self.scale = SonoScale::Psd;
+        }
+        if let Some(k) = st.avg {
+            self.avg = k;
+        }
         self.interp &= !st.no_interp;
         self.show_waveform |= st.show_waveform;
         if let Some(i) = st.image_db {
@@ -910,6 +1085,7 @@ impl SonogramView {
             self.fft_size = d.fft_size;
             self.hop = d.hop;
             self.hop_ratio = Some(1);
+            self.avg = d.avg;
             // Keep the toolbar and the model in sync (defaults are always valid).
             let _ = self.model.set_params(self.params());
         }
@@ -926,6 +1102,7 @@ impl SonogramView {
 
     fn params(&self) -> StftParams {
         StftParams {
+            avg: self.avg,
             fft_size: self.fft_size,
             hop: self.hop.max(1),
             window: match self.window {
@@ -1022,6 +1199,15 @@ impl SonogramView {
         self.overlay(ui, plot, sel, shared, &mut actions);
         self.paint_readout(ui, plot);
         let auto_on = self.auto_level && !self.map.alc;
+        // PSD (S-10): the strip's default axis follows the dB/Hz levels (SA's is 0…100 dB).
+        (self.strip.fallback, self.strip.tips) = match self.scale {
+            SonoScale::Psd if !self.map.alc => (
+                Some(color_strip::psd_axis(&self.map)),
+                Some(color_strip::PSD_TIPS),
+            ),
+            SonoScale::Psd => (None, Some(color_strip::PSD_TIPS)),
+            SonoScale::Sa => (None, None),
+        };
         let strip = self.strip.ui(
             ui,
             strip_rect,
@@ -1139,12 +1325,19 @@ impl SonogramView {
             Some((a, b)) if r.f_lo.max(a) < r.f_hi.min(b) => (r.f_lo.max(a), r.f_hi.min(b)),
             _ => (r.f_lo, r.f_hi),
         };
+        let scale = self.scale;
+        let psd_off = self.psd_off;
+        // The visible levels on the display's scale (SA dB or dB/Hz, S-10).
+        let shown = |v: Vec<f32>| match scale {
+            SonoScale::Sa => levels::sa_values(v, k),
+            SonoScale::Psd => levels::psd_values(v, psd_off),
+        };
         // Histogram of the visible levels (none with ALC: relative per column).
         self.strip.hist = if self.map.alc {
             None
         } else {
             levels::visible_values(tiles, r.t0, r.t1, f_lo, f_hi)
-                .and_then(|v| levels::histogram(&levels::sa_values(v, k), levels::HISTOGRAM_BIN_DB))
+                .and_then(|v| levels::histogram(&shown(v), levels::HISTOGRAM_BIN_DB))
         };
         // A partial first image is refined once complete.
         self.level_pending = missing > 0;
@@ -1153,18 +1346,26 @@ impl SonogramView {
             self.level_done = true;
             return;
         }
-        let Some(st) = levels::visible_values(tiles, r.t0, r.t1, f_lo, f_hi)
-            .and_then(|v| levels::stats_sa(levels::sa_values(v, k)))
+        let Some(st) =
+            levels::visible_values(tiles, r.t0, r.t1, f_lo, f_hi).and_then(|v| match scale {
+                SonoScale::Sa => levels::stats_sa(shown(v)),
+                SonoScale::Psd => levels::stats_plain(shown(v)),
+            })
         else {
             return;
         };
-        let (top, range) = if self.range_auto {
-            levels::auto_levels(&st)
-        } else {
-            (
+        // PSD: the plain rule (no quiet-recording branch, S-10).
+        let (top, range) = match (scale, self.range_auto) {
+            (SonoScale::Sa, true) => levels::auto_levels(&st),
+            (SonoScale::Sa, false) => (
                 levels::auto_top_sa(&st, self.map.range_db),
                 self.map.range_db,
-            )
+            ),
+            (SonoScale::Psd, true) => levels::auto_levels_plain(&st),
+            (SonoScale::Psd, false) => (
+                levels::auto_top_db(&st, self.map.range_db),
+                self.map.range_db,
+            ),
         };
         let cur = self.level_done.then_some(self.map.top_db);
         // The hysteresis scales with the narrower palette (a quiet recording's ≈ 4 dB range:
@@ -1283,7 +1484,8 @@ impl SonogramView {
                              + 5 dB, at least median + 35 dB; the range (Image) automatic too \
                              (the noise floor 6 dB above Bottom) unless an Image value was \
                              chosen; recomputed when the view or SizeFFT, Shear, WinF change. \
-                             Levels in SA's dB: 20·log10(|X|/N + 1), 0 dB = silence.",
+                             Levels in SA's dB: 20·log10(|X|/N + 1), 0 dB = silence; with \
+                             Scale PSD in dB/Hz (without SA's quiet-recording rule).",
                         );
                     if r.changed() {
                         self.level_key = None;
@@ -1298,7 +1500,7 @@ impl SonogramView {
                                     .range(color_strip::LEVEL_DB.0..=color_strip::LEVEL_DB.1)
                                     .speed(0.5)
                                     .max_decimals(1)
-                                    .suffix(" dB"),
+                                    .suffix(format!(" {}", self.scale.unit())),
                             )
                             .on_hover_text(
                                 "Level drawn with the top colour. Editing it switches the \
@@ -1366,6 +1568,7 @@ impl SonogramView {
                 })
                 .response
                 .on_hover_text("WinF: window function of the FFT");
+            self.scale_avg_combos(ui);
             let (full_lo, full_hi) = self.view.full_freq();
             let (lo_changed, hi_changed) = self.view.freq_changed();
             let mut lo = self.view.r.f_lo;
@@ -1427,6 +1630,52 @@ impl SonogramView {
             let r = ui.checkbox(&mut self.info_on, "").on_hover_text(tip);
             crate::tour::anchor(ui, "sono:info", r.rect);
         });
+    }
+
+    /// `Scale [SA ▾] · Avg [1 ▾]` of the upper toolbar (S-10, GitHub #45).
+    fn scale_avg_combos(&mut self, ui: &mut egui::Ui) {
+        let id = self.model_id;
+        ui.label("Scale");
+        let mut scale = self.scale;
+        egui::ComboBox::from_id_salt(("scale", id))
+            .width(46.0)
+            .selected_text(scale.name())
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut scale, SonoScale::Sa, "SA")
+                    .on_hover_text("SA's level: 20·log10(|X|/N + 1) on the 16-bit scale");
+                ui.selectable_value(&mut scale, SonoScale::Psd, "PSD (dB/Hz)")
+                    .on_hover_text("Power spectral density, dB/Hz");
+            })
+            .response
+            .on_hover_text(
+                "Scale of the levels. SA: SA's 20·log10(|X|/N + 1) on the 16-bit scale \
+                 (0 dB = silence); the noise floor moves with SizeFFT and WinF. PSD: power \
+                 spectral density |X|²/(fs·Σw²) in dB/Hz (one-sided for a real signal, \
+                 two-sided for I/Q): the noise floor stays put when SizeFFT or WinF change, so \
+                 a fixed Top / Image and the cursor readout keep their meaning and noise \
+                 floors of records compare. A display option: the picture is the same STFT.",
+            );
+        if scale != self.scale {
+            self.set_scale(scale);
+        }
+        ui.label("Avg");
+        let span = avg_span_text(self.fft_size, self.avg, self.sr());
+        egui::ComboBox::from_id_salt(("avg", id))
+            .width(36.0)
+            .selected_text(self.avg.to_string())
+            .show_ui(ui, |ui| {
+                for k in sa_dsp::AVG_CHOICES {
+                    ui.selectable_value(&mut self.avg, k, k.to_string())
+                        .on_hover_text(avg_span_text(self.fft_size, k, self.sr()));
+                }
+            })
+            .response
+            .on_hover_text(format!(
+                "Avg: Welch averaging — the mean power of K FFT blocks with 50 % overlap, \
+                 centred on each column. Less speckle: weak steady signals stand out (Avg 4 \
+                 to search for them); short bursts and keying smear (Avg 1 for them). Works \
+                 with both scales. {span}"
+            ));
     }
 
     /// Pan the time axis by `dt` seconds (view navigation): the markers follow in
@@ -1700,7 +1949,7 @@ impl SonogramView {
             let level = self
                 .model
                 .level_at(t, f)
-                .map(|l| format!("{:.1} dB", sa_dsp::level::sa_level(l, self.level_k)))
+                .map(|l| self.readout_level(l, f))
                 .unwrap_or_else(|| "-".into());
             self.readout = Some(format!(
                 "t {}   f {}   level {}",
@@ -2094,6 +2343,7 @@ impl SonogramView {
             tiles.tiles
         };
         if render_ok && !shown.is_empty() {
+            let (map, scale_k) = self.render_map();
             painter.add(egui_wgpu::Callback::new_paint_callback(
                 plot,
                 sa_render::gpu::SonogramCallback {
@@ -2104,9 +2354,9 @@ impl SonogramView {
                     f_lo: v.f_lo,
                     f_hi: v.f_hi,
                     size_px: [plot.width() * ppp, plot.height() * ppp],
-                    map: self.map,
+                    map,
                     palette: self.palette,
-                    scale_k: self.level_k,
+                    scale_k,
                     interp: self.interp,
                     // The root window's frame number: views in floating windows (other
                     // viewports, G-10) share one LRU clock with the main window's.
@@ -3532,6 +3782,34 @@ pub struct DisplaySettings {
     pub range_auto: bool,
     pub hres: bool,
     pub interp: bool,
+    /// Level scale (S-10).
+    pub scale: SonoScale,
+    /// Avg (S-10).
+    pub avg: usize,
+}
+
+/// Time span of one sonogram column with Avg `k` (S-10), e.g.
+/// `Avg 4 = 2.5×SizeFFT = 320 ms`.
+pub fn avg_span_text(fft_size: usize, k: usize, sr: f64) -> String {
+    let p = StftParams {
+        fft_size,
+        avg: k,
+        ..StftParams::default()
+    };
+    let span = p.column_span() as f64;
+    let ratio = span / fft_size.max(1) as f64;
+    let ms = span / sr.max(1e-9) * 1000.0;
+    let ms = if ms >= 100.0 {
+        format!("{ms:.0} ms")
+    } else {
+        format!("{ms:.1} ms")
+    };
+    let ratio = if ratio.fract() == 0.0 {
+        format!("{ratio:.0}")
+    } else {
+        format!("{ratio:.1}")
+    };
+    format!("Avg {k} = {ratio}×SizeFFT = {ms}")
 }
 
 /// Smallest SizeFFT of SA's list: the floor of a SizeFFT clamped to a short result.
@@ -3674,6 +3952,115 @@ mod tests {
         assert_eq!(clamp_stft(1024, 128, Some(0), 80_000), (1024, 128, None));
     }
 
+    /// S-10: Scale and Avg are sonogram settings: the session keeps them, older sessions load
+    /// with SA / 1, Avg changes the STFT (a new generation) and the scale switch keeps a fixed
+    /// Top's level.
+    #[test]
+    fn scale_and_avg_settings_and_sessions() {
+        let ctx = egui::Context::default();
+        let sr = 8000.0;
+        let sig = Signal::new(sa_gen::tone(sr, 40_000, 1000.0, 0.5, 0.0), sr, "t");
+        let mut v = SonogramView::new(1, sig.samples.clone(), sig.info.clone(), &ctx);
+        assert_eq!((v.scale(), v.avg()), (SonoScale::Sa, 1));
+        // Fixed Top on SA's scale → PSD: the same dBFS level.
+        v.auto_level = false;
+        v.map.top_db = 60.0;
+        let dbfs = sa_dsp::level::dbfs_from_sa_level(60.0, v.level_k);
+        v.set_scale(SonoScale::Psd);
+        assert!(
+            (v.map.top_db - (dbfs + v.psd_off)).abs() < 1e-3,
+            "{}",
+            v.map.top_db
+        );
+        // The renderer gets the dBFS path with Top moved back.
+        let (m, k) = v.render_map();
+        assert_eq!(k, 0.0);
+        assert!((m.top_db - dbfs).abs() < 1e-3);
+        v.set_scale(SonoScale::Sa);
+        assert!((v.map.top_db - 60.0).abs() < 1e-2, "{}", v.map.top_db);
+        v.set_scale(SonoScale::Psd);
+        // Avg: a new generation with the new parameters.
+        let g = v.model.generation();
+        v.avg = 4;
+        v.model.set_params(v.params()).unwrap();
+        assert!(v.model.generation() > g);
+        assert_eq!(v.model.layout().params.avg, 4);
+        // Session round trip (JSON, as the session file).
+        let st = v.session_state();
+        let json = serde_json::to_value(&st).unwrap();
+        assert_eq!(json["settings"]["level_scale"], LEVEL_SCALE_PSD);
+        assert_eq!(json["settings"]["avg"], 4);
+        let back: SonoState = serde_json::from_value(json.clone()).unwrap();
+        let mut w = SonogramView::new(2, sig.samples.clone(), sig.info.clone(), &ctx);
+        w.restore_session(&back);
+        assert_eq!((w.scale(), w.avg()), (SonoScale::Psd, 4));
+        assert_eq!(w.params(), v.params());
+        assert_eq!(w.model.layout().params.avg, 4);
+        assert!((w.map.top_db - v.map.top_db).abs() < 1e-4);
+        assert_eq!(w.settings(), v.settings());
+        // An older session: no `avg`, `level_scale` 1 → SA, Avg 1.
+        let mut old = json;
+        old["settings"].as_object_mut().unwrap().remove("avg");
+        old["settings"]["level_scale"] = 1.into();
+        let old: SonoState = serde_json::from_value(old).unwrap();
+        w.restore_session(&old);
+        assert_eq!((w.scale(), w.avg()), (SonoScale::Sa, 1));
+        assert_eq!(w.model.layout().params.avg, 1);
+        // An invalid Avg in a hand-edited session falls back to 1.
+        let mut bad = v.settings();
+        bad.avg = 3;
+        w.set_settings(&bad);
+        assert_eq!(w.avg(), 1);
+        // Undo / Redo see a scale or Avg change as a settings change.
+        let mut a = v.settings();
+        a.avg = 2;
+        assert_ne!(a, v.settings());
+    }
+
+    #[test]
+    fn avg_span_tooltip() {
+        assert_eq!(
+            avg_span_text(1024, 4, 8000.0),
+            "Avg 4 = 2.5×SizeFFT = 320 ms"
+        );
+        assert_eq!(avg_span_text(1024, 1, 8000.0), "Avg 1 = 1×SizeFFT = 128 ms");
+        assert_eq!(
+            avg_span_text(256, 8, 48000.0),
+            "Avg 8 = 4.5×SizeFFT = 24.0 ms"
+        );
+        assert_eq!(
+            avg_span_text(1024, 2, 8000.0),
+            "Avg 2 = 1.5×SizeFFT = 192 ms"
+        );
+    }
+
+    /// S-10: the cursor readout in dB/Hz, with the DC correction of a real signal.
+    #[test]
+    fn psd_readout() {
+        let ctx = egui::Context::default();
+        let sr = 8000.0;
+        let sig = Signal::new(sa_gen::tone(sr, 40_000, 1000.0, 0.5, 0.0), sr, "t");
+        let mut v = SonogramView::new(1, sig.samples, sig.info, &ctx);
+        assert_eq!(
+            v.readout_level(-20.0, 1000.0),
+            format!("{:.1} dB", sa_dsp::level::sa_level(-20.0, v.level_k))
+        );
+        v.set_scale(SonoScale::Psd);
+        let off = v.psd_off;
+        assert_eq!(
+            v.readout_level(-20.0, 1000.0),
+            format!("{:.1} dB/Hz", -20.0 + off)
+        );
+        assert_eq!(
+            v.readout_level(-20.0, 0.0),
+            format!("{:.1} dB/Hz", -20.0 + off + 3.0103)
+        );
+        assert_eq!(
+            v.readout_level(-20.0, sr / 2.0),
+            format!("{:.1} dB/Hz", -20.0 + off + 3.0103)
+        );
+    }
+
     /// U-19: a derived view takes over the display settings, clamped to its signal.
     #[test]
     fn inherit_display_settings() {
@@ -3699,9 +4086,10 @@ mod tests {
             auto_level: false,
             edge_hz: None,
             hres: true,
-            level_scale: LEVEL_SCALE_SA,
+            level_scale: LEVEL_SCALE_PSD,
             range_auto: false,
             interp: false,
+            avg: 4,
         });
         let d = src.display_settings();
         // A result as long as the source: everything as in the source.

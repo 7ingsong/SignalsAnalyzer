@@ -15,6 +15,7 @@ const IMAGE: f32 = 50.0;
 
 fn params(n: usize) -> StftParams {
     StftParams {
+        avg: 1,
         fft_size: n,
         hop: n,
         window: WindowKind::Hann,

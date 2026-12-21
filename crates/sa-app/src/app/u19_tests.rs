@@ -137,6 +137,7 @@ fn custom() -> SonoSettings {
         level_scale: crate::sonogram_view::LEVEL_SCALE_SA,
         range_auto: false,
         interp: false,
+        avg: 1,
     }
 }
 

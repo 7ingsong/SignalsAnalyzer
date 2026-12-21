@@ -132,6 +132,7 @@ pub fn compute(
     let kind = chunks.first().map_or(SignalKind::Real, Samples::kind);
     let fft = p.fft_size.max(8);
     let sp = StftParams {
+        avg: 1,
         fft_size: fft,
         hop: fft,
         window: WindowKind::Hann,

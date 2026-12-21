@@ -3483,6 +3483,7 @@ dependencies = [
  "sa-core",
  "sa-gen",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

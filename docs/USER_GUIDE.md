@@ -226,7 +226,7 @@ sa sonogram rec.cf32 --raw-sr 2.4e6 --start 60 --duration 10 -o seg.png
 
 ### Upper toolbar
 
-`SizeFFT · Shear · Image · WinF · Fl · Fu · ALC · HRes · Info · Waveform`
+`SizeFFT · Shear · Image · WinF · Scale · Avg · Fl · Fu · ALC · HRes · Info · Waveform`
 
 | Control | Meaning |
 |---|---|
@@ -234,14 +234,16 @@ sa sonogram rec.cf32 --raw-sr 2.4e6 --start 60 --duration 10 -o seg.png
 | **Shear** | Step between FFT blocks; quick choices Size, Size/2, Size/4, Size/8 |
 | **Image** | Dynamic range shown below **Top**; this combo also holds the automatic level and the Top value |
 | **WinF** | Window. First SA's six, in SA's order: Kaiser 8, Kaiser 6, Kaiser 4, Hamming, Triangular, None (rectangular); then ours: Hann, Blackman, Blackman-Harris, Flat-top. With a Kaiser selected, **Kaiser b** sets any β (the combo then shows "Kaiser, b=…"). Symmetric (positions i/(N−1)) as in SA |
+| **Scale** | Level scale: **SA** (default, SA's dB, see below) or **PSD** (power spectral density in dB/Hz, see [PSD scale](#psd-scale-and-avg)) |
+| **Avg** | Welch averaging of 1 (default), 2, 4 or 8 FFT blocks per column, 50 % overlap: less speckle, weak steady signals stand out; short bursts and keying smear. The tooltip gives the time span of a column, e.g. `Avg 4 = 2.5×SizeFFT = 320 ms` |
 | **Fl / Fu** | Lower / upper frequency of the view (highlighted when not the full band) |
 | **ALC** | Automatic level control |
 | **HRes** | High-resolution sonogram (SA 6.1.2.0), SA's method: an unsharp mask along frequency (kernel `L·x − neighbours`, `L = (round(pixels per bin) + 1)·18` pixels) on every displayed column — narrower traces, a darker, flatter floor. Each column is rescaled to its strongest signal, so do not measure levels with HRes on. Off by default. CLI: `sa sonogram --hres` |
 | **Info** | The Info overlay (⌘I); off by default (Options ▸ Info by default) |
 | **Waveform** | The Waveform strip under the sonogram (off by default; see [Waveform strip](#waveform-strip)) |
 
-Image, Top, ALC and the palette only change the shader. SizeFFT, Shear and WinF recompute the
-sonogram tiles in the background while the old image stays visible.
+Image, Top, ALC, Scale and the palette only change the shader. SizeFFT, Shear, WinF and Avg
+recompute the sonogram tiles in the background while the old image stays visible.
 
 The sonogram is max-pooled in time and in frequency to the screen resolution, so short bursts
 and narrow lines stay visible even at SizeFFT 65536; zooming in shows the full resolution.
@@ -294,6 +296,30 @@ Typing a Top value switches the automatic level off (`--top DB` on the command l
 `sa sonogram` uses the same automatic level unless `--top` is given. On the command line
 `--f LO:HI` draws only the rows of a band, and without `--hop` the Shear is chosen for about
 1024 columns (see [CLI.md](CLI.md#sonogram)).
+
+### PSD scale and Avg
+
+With **Scale PSD** (GitHub #45) the sonogram shows the power spectral density `|X|²/(fs·Σw²)` in dB/Hz: one-sided for a real
+signal (doubled except at DC and Nyquist), two-sided for I/Q. It is the same picture as SA's
+scale with another level axis, but the noise floor no longer moves with SizeFFT or WinF (on
+SA's scale it drops 3 dB per SizeFFT doubling): white noise of variance σ² reads
+`10·log10(2σ²/fs)` dB/Hz on a real record, `10·log10(σ²/fs)` on I/Q. So a fixed Top / Image
+stays valid when SizeFFT, WinF or the record change, the cursor readout is an absolute density,
+and the noise floors of two records compare directly. A tone reads its power over the window's
+noise bandwidth in Hz, so it rises 3 dB per SizeFFT doubling, as a density should. Quiet
+recordings need no special rule on this scale (it is a true log scale): the automatic levels
+use the plain rule (Top = 99.5th percentile + 5 dB, at least median + 35 dB, the floor 6 dB
+above Bottom). The colour strip, Top and the readout are in dB/Hz. With ALC the levels are dB
+below each column's peak (without SA's "+1" compression near −69 dB). HRes works on both
+scales. Switching the scale with a fixed Top keeps its level.
+
+**Avg K** averages K FFT blocks of SizeFFT samples with 50 % overlap, centred on each column,
+in linear power, before the scale is applied (so it works with SA and PSD). A column then spans
+(K+1)·SizeFFT/2 samples. The speckle of the noise floor falls by about √K (about 5.6 dB → 2.3 dB
+at Avg 4 and 1.6 dB at Avg 8), so weak steady carriers and slow signals stand out — use Avg 4 to
+search for them. Short bursts lose peak level and FSK keying smears, so keep Avg 1 for bursts and
+keying. At the start and end of the record only blocks wholly inside the record count. The file
+preview always shows SA / 1. On the command line: `sa sonogram --scale psd --avg 4`.
 
 ### Waveform strip
 

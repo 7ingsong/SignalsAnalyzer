@@ -30,6 +30,7 @@ fn s(p: &Path) -> &str {
 fn expected_png(samples: &Samples, palette: sa_render::Palette) -> Vec<u8> {
     let window = sa_dsp::WindowKind::parse("kaiser", 8.0).unwrap();
     let p = sa_dsp::StftParams {
+        avg: 1,
         fft_size: 1024,
         hop: 1024,
         window,

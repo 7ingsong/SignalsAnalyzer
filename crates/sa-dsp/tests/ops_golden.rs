@@ -122,6 +122,7 @@ fn filter_on_noise_via_stft() {
     )
     .unwrap();
     let p = StftParams {
+        avg: 1,
         fft_size: 1024,
         hop: 512,
         window: WindowKind::BlackmanHarris,

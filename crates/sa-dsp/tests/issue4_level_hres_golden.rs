@@ -72,6 +72,7 @@ fn sa_symmetric_sum(name: &str, n: usize) -> f64 {
 
 fn params(n: usize, window: WindowKind) -> StftParams {
     StftParams {
+        avg: 1,
         fft_size: n,
         hop: n,
         window,

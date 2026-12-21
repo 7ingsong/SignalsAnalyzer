@@ -149,6 +149,7 @@ pub fn profile_dims(sr: f64, len: usize, kind: SignalKind) -> (usize, usize, usi
         fft
     };
     let params = StftParams {
+        avg: 1,
         fft_size: fft,
         hop,
         window: WindowKind::Hann,
@@ -163,6 +164,7 @@ pub fn profile(sig: &Signal, progress: Progress<'_>) -> Result<Profile, OpError>
     let len = sig.info.len;
     let (fft, hop, _) = profile_dims(sr, len, sig.samples.kind());
     let params = StftParams {
+        avg: 1,
         fft_size: fft,
         hop,
         window: WindowKind::Hann,

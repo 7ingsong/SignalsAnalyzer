@@ -23,6 +23,17 @@
 //! ALC (SA): `|X|/N` of each column is first scaled so that the column maximum is 2900, i.e.
 //! `v = 20·log10(2900·|X|/|X|max + 1)`; [`sa_level_alc`] returns it relative to the peak
 //! (`v − 20·log10(2901)`, so the peak reads 0 dB).
+//!
+//! **PSD scale** (S-10, GitHub #45): the power spectral density in dB/Hz,
+//! `PSD = |X_f|²/(fs·Σw²)`, one-sided for real signals (×2 except DC and Nyquist), two-sided
+//! for I/Q. It is the same STFT: `PSD_dB = L + c` with the per-parameter constant
+//! [`psd_offset_db`] `c = 10·log10(g·ref²/(fs·Σw²))` (`g` = 2 real, 1 complex), plus
+//! [`psd_edge_db`] (+3.01 dB) on the DC and Nyquist bins of a real signal, which carry the
+//! STFT's −6.02 dB mirror correction but are not doubled. White noise of variance σ² reads
+//! `10·log10(2σ²/fs)` (real) or `10·log10(σ²/fs)` (I/Q, `σ²` the complex variance) whatever
+//! SizeFFT and WinF (exact in expectation; the f32 STFT keeps it within 0.01 dB); a tone's
+//! level moves by `−10·log10(ENBW·fs/N)` with them, as a density should. With ALC the
+//! display is dB below the column peak (the dBFS ALC: no SA "+1" compression).
 
 use sa_core::SignalKind;
 
@@ -44,6 +55,44 @@ pub fn sa_level_k(params: &StftParams, kind: SignalKind) -> f64 {
         SignalKind::Complex => w.sum(),
     };
     FULL_SCALE_16 * tone_gain / n as f64
+}
+
+/// The PSD constant of the module docs: `PSD_dB = L + psd_offset_db` (dB/Hz) for a bin at `L`
+/// dBFS of an STFT with `params` on a `kind` signal sampled at `sample_rate` Hz (not the DC
+/// or Nyquist bin of a real signal: add [`psd_edge_db`] there). Avg (Welch) averages powers,
+/// so it does not change the constant.
+pub fn psd_offset_db(params: &StftParams, kind: SignalKind, sample_rate: f64) -> f64 {
+    let n = params.fft_size.max(1);
+    let w = Window::new_symmetric(params.window, n);
+    let (tone_gain, g) = match kind {
+        SignalKind::Real => (w.sum() / 2.0, 2.0),
+        SignalKind::Complex => (w.sum(), 1.0),
+    };
+    let sum_sq: f64 = w.coeffs.iter().map(|c| c * c).sum();
+    let fs = if sample_rate > 0.0 { sample_rate } else { 1.0 };
+    10.0 * (g * tone_gain * tone_gain / (fs * sum_sq.max(f64::MIN_POSITIVE))).log10()
+}
+
+/// Extra PSD correction (dB) of bin `k`: `10·log10(2)` on the DC and Nyquist bins of a real
+/// signal (their −6.02 dB amplitude correction against the missing ×2 of a one-sided density),
+/// 0 elsewhere and for I/Q.
+pub fn psd_edge_db(params: &StftParams, kind: SignalKind, k: usize) -> f32 {
+    if kind == SignalKind::Real && (k == 0 || k == params.fft_size / 2) {
+        3.010_3
+    } else {
+        0.0
+    }
+}
+
+/// PSD (dB/Hz) of a bin at `db` dBFS with the constant `offset` ([`psd_offset_db`]);
+/// digital silence ([`FLOOR_DB`]) stays [`FLOOR_DB`].
+#[inline]
+pub fn psd_level(db: f32, offset: f32) -> f32 {
+    if db.is_nan() || db <= FLOOR_DB {
+        FLOOR_DB
+    } else {
+        db + offset
+    }
 }
 
 /// SA level (dB, 0 = silence) of a bin at `db` dBFS: `20·log10(k·10^(db/20) + 1)`.
@@ -91,6 +140,7 @@ mod tests {
 
     fn params(window: WindowKind) -> StftParams {
         StftParams {
+            avg: 1,
             fft_size: 1024,
             hop: 1024,
             window,

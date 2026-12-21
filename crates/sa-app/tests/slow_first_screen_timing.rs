@@ -66,6 +66,7 @@ fn first_screen_10min_48k_end_to_end() {
             &real,
             ChannelSelection::LEFT,
             StftParams {
+                avg: 1,
                 fft_size: 1024,
                 hop: 256,
                 window: WindowKind::Hann,
@@ -82,6 +83,7 @@ fn first_screen_10min_48k_end_to_end() {
             &real,
             ChannelSelection::LEFT,
             StftParams {
+                avg: 1,
                 fft_size: 8192,
                 hop: 8192,
                 window: WindowKind::default(),

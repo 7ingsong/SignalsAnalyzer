@@ -96,6 +96,7 @@ fn png_of(data: &[f32], peaks: &[f32], bins: usize, top: f32, range: f32, k: f32
 
 fn kaiser8(fft: usize) -> sa_dsp::StftParams {
     sa_dsp::StftParams {
+        avg: 1,
         fft_size: fft,
         hop: fft,
         window: sa_dsp::WindowKind::Kaiser { beta: 8.0 },

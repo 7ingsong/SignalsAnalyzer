@@ -17,6 +17,7 @@ rayon.workspace = true
 [dev-dependencies]
 sa-gen.workspace = true
 criterion.workspace = true
+serde_json.workspace = true
 
 [[bench]]
 name = "stft"

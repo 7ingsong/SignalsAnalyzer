@@ -637,6 +637,7 @@ mod tests {
             level_scale: crate::sonogram_view::LEVEL_SCALE_SA,
             range_auto: true,
             interp: true,
+            avg: 1,
         }
     }
 

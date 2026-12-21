@@ -133,6 +133,12 @@ struct Args {
     /// Draw stretched sonograms blocky (nearest) instead of bicubic.
     #[arg(long)]
     no_interp: bool,
+    /// Sonogram level scale: sa (default) or psd (dB/Hz, S-10).
+    #[arg(long, value_name = "SCALE")]
+    scale: Option<String>,
+    /// Sonogram Avg: Welch blocks per column, 1, 2, 4 or 8 (S-10).
+    #[arg(long, value_name = "K")]
+    avg: Option<usize>,
     /// Initial time zoom A:B seconds.
     #[arg(long, value_name = "A:B", value_parser = parse_pair, allow_hyphen_values = true)]
     view_time: Option<(f64, f64)>,
@@ -514,6 +520,25 @@ fn main() -> eframe::Result {
             }
         });
     }
+    let psd = match args
+        .scale
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("sa") => false,
+        Some("psd") => true,
+        Some(other) => {
+            eprintln!("unknown scale '{other}' (sa, psd)");
+            std::process::exit(2);
+        }
+    };
+    if let Some(k) = args.avg
+        && !sa_dsp::AVG_CHOICES.contains(&k)
+    {
+        eprintln!("Avg must be 1, 2, 4 or 8, got {k}");
+        std::process::exit(2);
+    }
     let view = sonogram_view::StartupView {
         fft_size: args.fft,
         hop: args.hop,
@@ -522,6 +547,8 @@ fn main() -> eframe::Result {
         alc: args.alc,
         hres: args.hres,
         no_interp: args.no_interp,
+        psd,
+        avg: args.avg,
         show_waveform: args.waveform,
         image_db: args.image,
         top_db: args.top,
