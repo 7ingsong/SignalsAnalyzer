@@ -86,10 +86,11 @@ fn d1_two_sps_timing_of_15_minutes_at_48k() {
          {el_man:.2} s (+{mem_man:.0} MB); phase only: {el_ph:.2} s (+{mem_ph:.0} MB)"
     );
     assert!(ph_locked, "phase only at the true Br: eye open");
-    // A few seconds on a desktop (≈ 3…4.5 s on the reference Mac); the shared CI runners (`CI`
-    // set) are about 3× slower: there the bound only catches a gross slowdown.
+    // A few seconds on a desktop (≈ 3…5.5 s on the reference Mac); the shared CI runners (`CI`
+    // set) are up to about 6× slower here (32.5 s measured on GitHub's Linux runner): there the
+    // bound only catches a gross slowdown.
     let limit = if std::env::var_os("CI").is_some() {
-        30.0
+        60.0
     } else {
         10.0
     };
