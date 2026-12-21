@@ -256,9 +256,23 @@ pub fn guarded_auto(rec: &Rec, start: f64, rf: Ref) -> AutoRun {
 
 /// [`guarded_auto`] from an existing analysis.
 pub fn guarded_auto_from(rec: &Rec, a: ChannelAnalysis, rf: Ref) -> AutoRun {
+    let r = guarded_auto_once(rec, a, rf, false);
+    // Blind Auto with no lock or a result beyond the bound, from a shift that is not the
+    // reference's (its pull-in is narrower than the bound): once more from the reference
+    // (the GUI's / CLI's rule).
+    let refused = matches!(r.fix, Fix::Nothing | Fix::Refused(_));
+    if refused && auto_is_blind(&r.a) && (r.a.params.offset_hz - rf.hz).abs() > 1e-9 {
+        let mut again = guarded_auto_once(rec, r.a, rf, true);
+        again.restarted = true;
+        return again;
+    }
+    r
+}
+
+fn guarded_auto_once(rec: &Rec, a: ChannelAnalysis, rf: Ref, force: bool) -> AutoRun {
     let mut a = a;
     let mut restarted = false;
-    if rf.beyond(a.params.offset_hz) {
+    if force || rf.beyond(a.params.offset_hz) {
         restarted = true;
         let mut q = a.params;
         q.offset_hz = rf.hz;

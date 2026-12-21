@@ -1510,6 +1510,29 @@ impl OfdmWin {
         true
     }
 
+    /// O-42: blind Auto found no lock (or a result beyond the bound) from a shift that is not
+    /// the reference's — its pull-in (about ±Br/(18·M), 0.42 Hz for a 30 Bd QPSK) is far
+    /// narrower than the alias bound: analyse again at the reference's shift and try Auto
+    /// once more. `false` (nothing started) when the shift already is the reference's.
+    fn retry_blind_at_reference(&mut self, a: &ChannelAnalysis, rf: Option<ShiftRef>) -> bool {
+        let Some(r) = rf else {
+            return false;
+        };
+        let d = a.params.offset_hz - r.offset_hz;
+        if !auto_is_blind(a) || d.abs() < 1e-9 || !self.restart_at_reference(a, r, true) {
+            return false;
+        }
+        self.status = Some(format!(
+            "Auto (blind): no lock from the virtual shift {:+.4} Hz ({:+.2} Hz off {} {:+.4} \
+             Hz; the blind pull-in is narrower): analysing again from that shift, then Auto",
+            a.params.offset_hz,
+            -d,
+            r.name(),
+            r.offset_hz
+        ));
+        true
+    }
+
     /// First sample of the prepared signal the channel analysis covers: the start of the
     /// search (Find CT / Survey, O-8), or 0 with "From the start of the selection" (O-41: the
     /// symbol grid of the same timing and LS extended backwards, symbol 0 the first whole
@@ -1794,8 +1817,16 @@ impl OfdmWin {
                     self.status = Some(sync_status(&what, &s));
                     applied = true;
                 }
-                Fix::Refused(m) => self.status = Some(m),
-                Fix::Nothing => {}
+                Fix::Refused(m) => {
+                    if !self.retry_blind_at_reference(&a, rf) {
+                        self.status = Some(m);
+                    }
+                }
+                Fix::Nothing => {
+                    if !self.retry_blind_at_reference(&a, rf) && auto_is_blind(&a) {
+                        self.status = Some(blind_refusal("Auto (blind)", "the data channels'"));
+                    }
+                }
             }
         }
         // The channel view (U-11) survives a new result over the same bins (the selection is
@@ -1900,12 +1931,18 @@ impl OfdmWin {
         }
         match take(&mut self.ch_job, &mut self.ended) {
             Taken::Done(Ok(a)) => self.set_channels(Arc::unwrap_or_clone(a)),
+            // A failed or cancelled analysis (also Auto's restart, stopped from the window or
+            // the busy panel) leaves no Auto pending for the next, unrelated analysis.
             Taken::Done(Err(e)) => {
                 self.error = Some(e);
                 self.clear_channels();
                 self.auto = Auto::None;
+                self.auto_correct_once = false;
             }
-            Taken::Cancelled => self.auto = Auto::None,
+            Taken::Cancelled => {
+                self.auto = Auto::None;
+                self.auto_correct_once = false;
+            }
             Taken::Pending => {}
         }
         match take(&mut self.tri_job, &mut self.ended) {
@@ -3528,7 +3565,12 @@ impl OfdmWin {
                             self.status = Some(sync_status(&what, &s));
                             self.start_channels();
                         }
-                        Fix::Refused(m) => self.status = Some(m),
+                        Fix::Refused(m) => {
+                            if !self.retry_blind_at_reference(&a, rf) {
+                                self.status = Some(m);
+                            }
+                        }
+                        Fix::Nothing if self.retry_blind_at_reference(&a, rf) => {}
                         Fix::Nothing => {
                             self.status = Some(if blind {
                                 blind_refusal("Auto (blind)", "the data channels'")

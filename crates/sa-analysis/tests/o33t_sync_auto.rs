@@ -532,7 +532,6 @@ fn sync_outside_the_stored_bins() {
 /// shift (only beyond the bound) nor corrects: it refuses ("run Find CT / ADP or correct the
 /// offset coarsely first") although ADP's offset is known — from 2 Hz off it works (restart).
 #[test]
-#[ignore = "bug: Auto (blind) from 0.5…1.875 Hz off ADP's (inside the alias bound) is refused; no restart from ADP's shift"]
 fn blind_auto_within_the_bound() {
     let rec = Rec::new(&Spec::new(Layout::Blind, 20.0));
     let rf = rec.adp_ref();
@@ -588,7 +587,7 @@ fn tone_side_ok(bin: i64, d: f64) -> Result<(), String> {
 /// alias is taken confidently: +14.8 Hz reads −15.2 Hz, +15.2 Hz reads −14.8 Hz, no note
 /// (any amplitude 0.0015…0.003, seeds 5 and 6).
 #[test]
-#[ignore = "bug: tone beside the fixed pilot near +Br/2 synced to the wrong alias (30 Hz off) without the uncertain note"]
+
 fn tone_beside_the_pilot_near_half_br() {
     let bad: Vec<String> = [14.8, 15.2]
         .iter()
@@ -602,7 +601,7 @@ fn tone_beside_the_pilot_near_half_br() {
 /// the note naming the other alias; the plain residual comes without a note (+17 Hz reads
 /// −13 Hz silently: the case the requirement names).
 #[test]
-#[ignore = "bug: tone in the edge stored bin beyond ±Br/2 synced to the wrong alias without the uncertain note"]
+
 fn tone_in_the_edge_bin_beyond_half_br() {
     let bad: Vec<String> = [-18.0, -16.0, 15.2, 17.0]
         .iter()

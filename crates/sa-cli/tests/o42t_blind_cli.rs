@@ -289,7 +289,7 @@ fn blind_auto_model_b_and_with_pilots() {
     assert!((sb - sp).abs() < 3e-3, "blind {sb} vs pilots {sp}");
 }
 
-/// Noise only: blind Auto is refused (`{"applied": false}` and nothing else), --equalised
+/// Noise only: blind Auto is refused (`{"applied": false}` with the reference and bound only), --equalised
 /// reports no EVM (null; text: no data channel), and nothing panics.
 #[test]
 fn noise_record_refused() {
@@ -312,7 +312,15 @@ fn noise_record_refused() {
     ];
     let v = json(&args);
     eprintln!("noise: {} / {}", v["blind_auto"], v["evm"]);
-    assert_eq!(v["blind_auto"], serde_json::json!({"applied": false}));
+    assert_eq!(
+        v["blind_auto"],
+        serde_json::json!({"applied": false, "reference_hz": 0.0, "bound_hz": v["blind_auto"]["bound_hz"]})
+    );
+    assert!(
+        v["blind_auto"]["bound_hz"]
+            .as_f64()
+            .is_some_and(|b| b > 0.0)
+    );
     let t = ok(&args);
     assert!(
         t.contains("blind auto: the data channels' M-th power is not coherent"),

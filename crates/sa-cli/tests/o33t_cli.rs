@@ -313,7 +313,6 @@ fn blind_auto_restart_json() {
 /// Same gap as `o33t_sync_auto::blind_auto_within_the_bound` through the CLI: 1.25 Hz off
 /// ADP's (within its bound) `--blind-auto` neither restarts nor corrects.
 #[test]
-#[ignore = "bug: --blind-auto from 0.5…1.875 Hz off ADP's (inside the alias bound) is refused; no restart from ADP's offset"]
 fn blind_auto_within_the_bound() {
     let v = json(blind(), &["--offset=2.05", "--blind-auto"]);
     let b = &v["blind_auto"];

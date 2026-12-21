@@ -278,17 +278,24 @@ fn tone_sync_amp(
     Some((a, s))
 }
 
-/// A tone too weak for its leakage into the neighbours (the pilot in bin 81, the unused bin
-/// 83) to tell its side (+12 Hz: the aliases +12 and −18 Hz both lie within ±spacing/2): the
-/// plain residual (the one within ±Br/2), with a note naming the other alias.
+/// A weak tone at +12 Hz in bin 82 (the aliases +12 and −18 Hz both lie within
+/// ±spacing/2; bin 81 is the pilot, so only bin 83 can tell the side): the right alias, or the
+/// plain residual (the one within ±Br/2) with a note naming the other — never a confident
+/// wrong side.
 #[test]
 fn weak_tone_side_uncertain() {
-    let (_, s) = tone_sync_amp(12.0, 0.0006).expect("coherent tone");
-    assert!(
-        (s.offset_hz - (TRUE_OFFSET + 12.0)).abs() < 0.1,
-        "{:+.4}",
-        s.offset_hz
-    );
-    let w = s.warning.expect("the side is uncertain");
-    assert!(w.contains("uncertain") && w.contains("may be -18."), "{w}");
+    for amp in [0.0006, 0.0003, 0.0002] {
+        let Some((_, s)) = tone_sync_amp(12.0, amp) else {
+            continue;
+        };
+        eprintln!("amp {amp}: {:+.4} {:?}", s.offset_hz, s.warning);
+        assert!(
+            (s.offset_hz - (TRUE_OFFSET + 12.0)).abs() < 0.1,
+            "amp {amp}: {:+.4}",
+            s.offset_hz
+        );
+        if let Some(w) = s.warning {
+            assert!(w.contains("uncertain") && w.contains("may be -18."), "{w}");
+        }
+    }
 }

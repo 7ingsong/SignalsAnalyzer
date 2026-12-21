@@ -1081,7 +1081,9 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
                         "auto: no pilots or service symbols to correct from; offset unchanged"
                     )?;
                 }
-                auto_report = serde_json::json!({"applied": false});
+                auto_report = serde_json::json!({
+                    "applied": false, "reference_hz": reference, "bound_hz": bound,
+                });
             }
         }
     }
@@ -1089,7 +1091,36 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
     let mut blind_report = serde_json::Value::Null;
     if a.blind_auto {
         let evm_before = ch.evm_report(None);
-        match ch.blind_correct() {
+        let mut bc = ch.blind_correct();
+        // The blind pull-in (about ±Br/(18·M)) is far narrower than the alias bound: no lock
+        // (or a result beyond the bound) from an offset that is not ADP's → analyse again at
+        // ADP's offset and try once more (as the Channels tab's Auto (blind)).
+        if bc
+            .as_ref()
+            .is_none_or(|b| (b.sync.offset_hz - reference).abs() > bound)
+            && let Some(r) = adp.as_ref().filter(|_| from_adp)
+            && (cp.offset_hz - reference).abs() > 1e-9
+        {
+            let given = cp.offset_hz;
+            if !a.input.json {
+                writeln!(
+                    out,
+                    "blind auto: no lock from the offset {given:+.4} Hz ({:+.2} Hz off ADP's \
+                     {reference:+.4} Hz; the blind pull-in is narrower): analysed again at \
+                     ADP's offset",
+                    given - reference
+                )?;
+            }
+            cp.offset_hz = r.offset_hz;
+            cp.ls = r.ls;
+            cp.symbol_rotation = r.symbol_rotation;
+            cp.rotation = 0.0;
+            ch = ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &cp, &sa_dsp::no_progress)
+                .map_err(|e| op_error("channels", e))?;
+            restarted_from = restarted_from.or(Some(given));
+            bc = ch.blind_correct();
+        }
+        match bc {
             Some(bs) => {
                 let s = &bs.sync;
                 let before = cp.offset_hz;
@@ -1157,7 +1188,9 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
                          Find CT / ADP or correct the offset coarsely first); offset unchanged"
                     )?;
                 }
-                blind_report = serde_json::json!({"applied": false});
+                blind_report = serde_json::json!({
+                    "applied": false, "reference_hz": reference, "bound_hz": bound,
+                });
             }
         }
     }

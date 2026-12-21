@@ -3258,8 +3258,9 @@ impl ChannelAnalysis {
 
     /// O-33 Sync to a tone that is not part of the channels ([`SyncSource::Tone`]: a preamble
     /// tone, a neighbour transmission): the residual frequency that stops its rotation — no
-    /// reference, no pilot model; of its aliases (modulo SR/LS) the one within ±spacing/2 on the
-    /// side of the neighbour bin with more of the tone. A continuous tone in
+    /// reference, no pilot model; of its aliases (modulo SR/LS) within ±spacing/2 the one whose
+    /// predicted leakage into the usable neighbour bins fits (or the plain residual with an
+    /// "uncertain" warning when they do not tell). A continuous tone in
     /// bin b turns by 2π·K·b per symbol relative to the FFT frame of symbol-long hops
     /// (`LS = LU·(1 + K)`), which is removed (the known grid rotation of the channels is not
     /// the tone's). `None` when the bin is not coherent ([`pilot_sync_threshold`]) or has
@@ -3287,9 +3288,9 @@ impl ChannelAnalysis {
         let mut residual = alpha * self.sr / (TAU * self.params.ls);
         // The rotation gives the residual modulo Br = SR/LS, but a tone strongest in bin b lies
         // within ±spacing/2 = ±SR/(2·LU) of its centre, wider than ±Br/2 with a CP: of the
-        // aliases in (−spacing/2, spacing/2] take the one on the side of the neighbour bin
-        // that holds more of the tone (its leakage turns at the same rate per symbol in every
-        // bin — the tone's frequency times LS; data there average out).
+        // aliases in (−spacing/2, spacing/2] take the one that fits the tone's leakage into
+        // the neighbour bins (it turns at the same rate per symbol in every bin — the tone's
+        // frequency times LS; data there average out).
         let br = self.sr / self.params.ls;
         let half = 0.5 * self.shift.abs();
         let cands: Vec<f64> = (-2..=2)
@@ -3302,54 +3303,105 @@ impl ChannelAnalysis {
             // its noise: the median of the same mean at rates 4…20 DFT bins of the symbol
             // sequence away (data or noise give a random mean of that size; a pilot there, a
             // fixed rate, adds nothing at most of them — unlike its rms).
-            let leak = |d: i64| -> Option<(f64, f64)> {
+            let mean_c = |v: &[C64], w: f64| {
+                v.iter()
+                    .enumerate()
+                    .map(|(i, x)| x * C64::from_polar(1.0, -w * i as f64))
+                    .sum::<C64>()
+                    / v.len() as f64
+            };
+            let mean_at = |v: &[C64], w: f64| mean_c(v, w).norm();
+            // A neighbour that is a pilot or carrier is not used: its own line may turn at
+            // the tone's rate (a pilot one bin away, near ±Br/2) and swamp the leakage; nor
+            // one outside the stored bins. Returns (complex leakage, noise floor).
+            let leak = |d: i64| -> Option<(C64, f64)> {
+                if self.is_pilot_like(b + d) {
+                    return None;
+                }
                 let v = self.channel(b + d);
                 if v.len() < 4 {
                     return None;
                 }
                 let n = v.len() as f64;
-                let at = |w: f64| {
-                    (v.iter()
-                        .enumerate()
-                        .map(|(i, x)| x * C64::from_polar(1.0, -w * i as f64))
-                        .sum::<C64>()
-                        / n)
-                        .norm()
-                };
                 let mut floor: Vec<f64> = (4..=20)
                     .flat_map(|m| [m as f64, -(m as f64)])
-                    .map(|m| at(omega + TAU * m / n))
+                    .map(|m| mean_at(&v, omega + TAU * m / n))
                     .collect();
                 floor.sort_by(f64::total_cmp);
-                Some((at(omega), floor[floor.len() / 2]))
+                Some((mean_c(&v, omega), floor[floor.len() / 2]))
             };
             let hi_c = cands.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             let lo_c = cands.iter().copied().fold(f64::INFINITY, f64::min);
-            // A neighbour outside the stored bins cannot tell: the alias nearest the centre.
-            residual = match (leak(-1), leak(1)) {
-                // The two leakages differ by less than about 2σ (twice the floors' quadrature
-                // sum): the side is not settled — the plain residual (|r| ≤ Br/2), with a note
+            let other = if (residual - hi_c).abs() < 1e-9 {
+                lo_c
+            } else {
+                hi_c
+            };
+            let spacing = self.shift.abs();
+            let uncertain = |why: String| {
+                format!(
+                    "the tone's side of bin {b} is uncertain ({why}): took a residual of \
+                     {residual:+.2} Hz, it may be {other:+.2} Hz"
+                )
+            };
+            // Each usable neighbour's leakage relative to the tone's value in bin b against
+            // the rectangular window's for either alias: a tone x bins from the centre leaks
+            // x / (x − d) of its value into bin b + d (times the window-position phase
+            // e^{j2π·d·(backoff + 1/2)/LU}) — opposite signs for the two aliases. The alias
+            // with the smaller misfit (in units of the neighbours' noise floors), when the two
+            // misfits differ by at least 2σ.
+            let tone = mean_c(&self.channel(b), omega);
+            let lu = self.params.lu_frac.unwrap_or(self.params.lu as f64);
+            let used: Vec<(f64, C64, f64)> = [-1i64, 1]
+                .into_iter()
+                .filter_map(|d| leak(d).map(|(l, sd)| (d as f64, l, sd.max(1e-300))))
+                .collect();
+            let misfit = |r: f64| {
+                let x = r / spacing;
+                used.iter()
+                    .map(|&(d, l, sd)| {
+                        let ph = C64::from_polar(1.0, TAU * d * (self.params.backoff + 0.5) / lu);
+                        ((l - tone * ph * (x / (x - d))).norm() / sd).powi(2)
+                    })
+                    .sum::<f64>()
+                    .sqrt()
+            };
+            let pick = if used.is_empty() {
+                Err(format!(
+                    "bins {} and {} are pilots or not stored",
+                    b - 1,
+                    b + 1
+                ))
+            } else {
+                let (m_hi, m_lo) = (misfit(hi_c), misfit(lo_c));
+                if (m_hi - m_lo).abs() < 2.0 {
+                    Err(match used.as_slice() {
+                        [(d, ..)] => format!(
+                            "its leakage into bin {} does not tell within the noise; bin {} is \
+                             a pilot or not stored",
+                            b + *d as i64,
+                            b - *d as i64
+                        ),
+                        _ => format!(
+                            "its leakage into bins {} and {} does not tell within the noise",
+                            b - 1,
+                            b + 1
+                        ),
+                    })
+                } else if m_hi < m_lo {
+                    Ok(hi_c)
+                } else {
+                    Ok(lo_c)
+                }
+            };
+            residual = match pick {
+                Ok(r) => r,
+                // The side is not settled: the plain residual (|r| ≤ Br/2), with a note
                 // naming the other alias.
-                (Some((lo, s_lo)), Some((hi, s_hi)))
-                    if (hi - lo).abs() < 2.0 * (s_lo * s_lo + s_hi * s_hi).sqrt() =>
-                {
-                    let other = if (residual - hi_c).abs() < 1e-9 {
-                        lo_c
-                    } else {
-                        hi_c
-                    };
-                    warning = Some(format!(
-                        "the tone's side of bin {b} is uncertain (its leakage into bins {} and \
-                         {} is about equal within the noise): took a residual of {residual:+.2} Hz, it \
-                         may be {other:+.2} Hz",
-                        b - 1,
-                        b + 1
-                    ));
+                Err(why) => {
+                    warning = Some(uncertain(why));
                     residual
                 }
-                (Some((lo, _)), Some((hi, _))) if hi > lo => hi_c,
-                (Some(_), Some(_)) => lo_c,
-                _ => residual,
             };
         }
         Some(PilotSync {

@@ -1902,8 +1902,11 @@ tabs:
     pilots a data channel syncs blind (below). A coherent tone outside the channels (a weak
     preamble tone, a neighbour transmission) syncs to itself wherever it lies, with a note
     when it is off the channels' grid. A tone more than Br/2 from its bin's centre is told
-    from its alias 30 Hz away by which neighbour bin holds more of it; when that is not clear
-    above the noise (a very weak tone), the status says `the tone's side of bin N is
+    from its alias 30 Hz away by its leakage into the neighbour bins (a tone x bins from the
+    centre leaks x/(x − d) of its value into bin b + d: opposite signs for the two aliases);
+    a neighbour that is a pilot or carrier (its own line may turn at the tone's rate) or lies
+    outside the stored bins is not used. When the usable neighbours do not tell above the
+    noise (a very weak tone, or none usable), the status says `the tone's side of bin N is
     uncertain … may be …` and names the other value. A bin that is not coherent changes nothing (`bin N is
     not coherent …`). A pilot's rotation gives the offset only modulo Br, and the
     two pilot models differ by a few hertz (7.5 Hz for a K = 1/4 modem's pilot on bin 81), so
@@ -2044,7 +2047,11 @@ tabs:
     coherent: no identified PSK / QAM, too noisy, or a residual offset beyond what blind Auto
     covers — in practice about ±Br/(18·M) for QPSK / 16-QAM and ±Br/(28·M) for 64-QAM,
     less with a timing drift (66.7 Bd 16-QAM ≈ ±0.9 Hz; ADP's offset is far better): run
-    Find CT / ADP again or correct the offset coarsely first. At an exact alias the result is
+    Find CT / ADP again or correct the offset coarsely first. When the virtual shift is not
+    the reference's (ADP's, or a typed one) and blind Auto finds no lock or a result beyond
+    the alias bound, it analyses again at the reference's shift and tries once more (`Auto
+    (blind): no lock from the virtual shift … analysing again from that shift, then Auto`;
+    `sa ofdm channels --blind-auto` likewise from ADP's offset). At an exact alias the result is
     wrong without a refusal: at Δ = Br/M QPSK and 16-QAM are accepted with a residual of
     about 0 (a lock Br/M off), and at Δ = Br/8 a QPSK signal is classed π/4-DQPSK with
     M = 8. These ambiguities are fundamental; ADP's offset normally rules them out, so run

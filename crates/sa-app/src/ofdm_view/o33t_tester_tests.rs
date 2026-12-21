@@ -515,7 +515,6 @@ fn next_adp_result_drops_the_typed_reference() {
 /// `auto_correct_once` stays set when the channel job is cancelled (`poll`:
 /// `Taken::Cancelled => self.auto = Auto::None` only), so the next Analyze applies Auto.
 #[test]
-#[ignore = "bug: a cancelled Auto restart leaves auto_correct_once set; the next analysis applies Auto unasked"]
 fn cancel_during_the_restart() {
     let mut h = window();
     h.analyse_at(TRUE_OFFSET - 7.5);
