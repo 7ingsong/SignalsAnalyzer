@@ -10,9 +10,11 @@
 //! - **Per-digit adjustment**: the wheel over a digit raises (up) or lowers (down) the value by
 //!   that digit's place, with carry and borrow (1499.9 → 1599.9 on the hundreds; 9.99 → 10.00
 //!   on the hundredths), clamped to the range. While the field is being edited (it has the
-//!   keyboard focus) the *active digit* is the one left of the caret: Up / Down step it,
-//!   Left / Right move to the previous / next digit. The digit under the pointer (or the
-//!   active one while editing) is underlined. The wheel over a field never scrolls the panel.
+//!   keyboard focus) the *active digit* is the one left of the caret (when the edit starts,
+//!   the digit on the display's finest place): Up / Down step it, Left / Right move to the
+//!   previous / next digit. The digit under the pointer (or the active one while editing) is
+//!   underlined. A field takes the wheel only when pointed at (see [`field_wheel`]); while it
+//!   has the wheel the panel under it does not scroll.
 //!
 //! A digit's place is found by parsing the number's text with that digit changed by one, so it
 //! is right for any positional decimal text (separators, negative values, any number of
@@ -105,9 +107,10 @@ pub fn text_decimals(text: &str) -> usize {
 }
 
 /// `value` moved by `n` steps of `step` (negative `n` lowers it), clamped to `range`. Carry and
-/// borrow come from the addition. A value with no more than `decimals` (and the step's)
-/// decimal places is rounded to them, so no binary noise is added (0.1 + 0.2 = 0.3); a value
-/// with finer digits (a high-precision value shown rounded) keeps them.
+/// borrow come from the addition. The result is rounded to the most decimals of the value
+/// itself (when it has at most 15), `decimals` (the text's) and the step, so no binary noise
+/// is added (0.1 + 0.2 = 0.3; 1.23456 + 0.1 = 1.33456) and a value with finer digits than
+/// shown keeps them; a value with more than 15 decimals is not rounded.
 pub fn step_value(
     value: f64,
     step: f64,
@@ -120,10 +123,11 @@ pub fn step_value(
     } else {
         0
     };
-    let d = decimals.max(step_dec).min(15);
+    // The value's own decimals (none within 15: a full-precision value, kept as it is).
+    let own = (0..=15).find(|&d| egui::emath::round_to_decimals(value, d) == value);
     let mut v = value + n as f64 * step;
-    if egui::emath::round_to_decimals(value, d) == value {
-        v = egui::emath::round_to_decimals(v, d);
+    if let Some(own) = own {
+        v = egui::emath::round_to_decimals(v, own.max(decimals).max(step_dec).min(15));
     }
     let (lo, hi) = (*range.start(), *range.end());
     if lo <= hi {
@@ -196,39 +200,141 @@ pub fn nearest_digit(spans: &[(usize, f32, f32)], x: f32) -> Option<usize> {
         .map(|s| s.0)
 }
 
-/// Whole wheel steps over the control `id` this frame (up positive), from the raw wheel events
-/// without Ctrl / Cmd (zoom); a trackpad's travel accumulates. Clears the frame's scroll so the
-/// panel under the control does not scroll.
-pub(crate) fn take_wheel_steps(ui: &egui::Ui, id: egui::Id) -> i64 {
-    let acc_id = id.with("nd_wheel");
-    let mut acc: f32 = ui.data_mut(|d| d.get_temp(acc_id)).unwrap_or(0.0);
-    ui.input_mut(|i| {
+/// A wheel that scrolled a panel this recently keeps scrolling it when a field slides under
+/// the resting pointer (seconds).
+pub(crate) const WHEEL_LATCH_S: f64 = 0.3;
+
+/// Wheel input of the whole context, shared by every numeric field: the time of the last frame
+/// whose wheel input no field took (it scrolled a panel or nothing).
+#[derive(Clone, Copy)]
+struct WheelTrack {
+    /// A frame with wheel input not yet settled: its time and whether a field took it.
+    pending: Option<(f64, bool)>,
+    last_untaken: f64,
+}
+
+fn wheel_track_id() -> egui::Id {
+    egui::Id::unique("sa_num_wheel_track")
+}
+
+/// Per field: hovered last frame, and whether the field owns the wheel (the pointer moved
+/// over it, or it took a wheel event during this hover).
+#[derive(Clone, Copy, Default)]
+struct FieldWheel {
+    latched: bool,
+    acc: f32,
+}
+
+/// Whole wheel steps for the numeric field `id` this frame (up positive), and the wheel
+/// latching rule (U-39):
+///
+/// - a field takes the wheel only while hovered, and only when it owns it: the pointer moved
+///   while over it (the user pointed at it), or no panel scrolled in the last
+///   [`WHEEL_LATCH_S`] seconds (a field that slides under a resting pointer while the panel
+///   scrolls does not catch the next notches);
+/// - a field that took a wheel event keeps it for the rest of the hover; while it owns the
+///   wheel the panel under it does not scroll;
+/// - Ctrl / Cmd + wheel (zoom) is ignored; momentum events (the system continuing a trackpad
+///   swipe) never step; a trackpad's travel accumulates (40 points per step, reset when the
+///   hover or a gesture starts); a line is a step, a page one step.
+pub(crate) fn field_wheel(ui: &egui::Ui, id: egui::Id, hovered: bool) -> i64 {
+    let now = ui.input(|i| i.time);
+    // Settle the previous frame with wheel input.
+    let mut track: WheelTrack =
+        ui.data_mut(|d| d.get_temp(wheel_track_id()))
+            .unwrap_or(WheelTrack {
+                pending: None,
+                last_untaken: f64::NEG_INFINITY,
+            });
+    if let Some((t, taken)) = track.pending
+        && t != now
+    {
+        if !taken {
+            track.last_untaken = t;
+        }
+        track.pending = None;
+    }
+    let mut lines = 0.0f32;
+    let mut any = false;
+    let mut start = false;
+    ui.input(|i| {
         for e in &i.events {
             if let Event::MouseWheel {
                 unit,
                 delta,
                 modifiers,
-                ..
+                phase,
+                source,
             } = e
             {
                 if modifiers.ctrl || modifiers.command {
                     continue;
                 }
+                any = true;
+                if *phase == egui::TouchPhase::Start {
+                    start = true;
+                    lines = 0.0;
+                }
+                if *source == egui::MouseWheelSource::Momentum {
+                    continue;
+                }
                 let d = if delta.y != 0.0 { delta.y } else { delta.x };
-                acc += match unit {
+                lines += match unit {
                     MouseWheelUnit::Line => d,
-                    MouseWheelUnit::Page => d * 3.0,
+                    MouseWheelUnit::Page => d.signum(),
                     MouseWheelUnit::Point => d / WHEEL_POINTS_PER_STEP,
                 };
             }
         }
-        if !i.modifiers.ctrl && !i.modifiers.command {
-            i.smooth_scroll_delta = egui::Vec2::ZERO;
+    });
+    if any && track.pending.is_none() {
+        track.pending = Some((now, false));
+    }
+    let fid = id.with("nd_wheel");
+    let mut st: Option<FieldWheel> = ui.data_mut(|d| d.get_temp(fid));
+    let mut steps = 0;
+    if hovered {
+        let mut f = st.unwrap_or_default();
+        if start {
+            f.acc = 0.0;
+        }
+        if ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+            f.latched = true;
+        }
+        if any && !f.latched && now - track.last_untaken > WHEEL_LATCH_S {
+            f.latched = true;
+        }
+        if f.latched {
+            if any {
+                if let Some((_, taken)) = &mut track.pending {
+                    *taken = true;
+                }
+                f.acc += lines;
+                let whole = f.acc.trunc();
+                f.acc -= whole;
+                steps = whole as i64;
+            }
+            // The panel under the field does not scroll (also the smoothing's remainder).
+            ui.input_mut(|i| {
+                if !i.modifiers.ctrl && !i.modifiers.command {
+                    i.smooth_scroll_delta = egui::Vec2::ZERO;
+                }
+            });
+        }
+        st = Some(f);
+    } else {
+        st = None;
+    }
+    ui.data_mut(|d| {
+        d.insert_temp(wheel_track_id(), track);
+        match st {
+            Some(f) => {
+                d.insert_temp(fid, f);
+            }
+            None => d.remove::<FieldWheel>(fid),
         }
     });
-    let steps = acc.trunc();
-    ui.data_mut(|d| d.insert_temp(acc_id, acc - steps));
-    steps as i64
+    steps
 }
 
 /// Consume presses of `key` with no modifier at all (Shift+arrow keeps selecting text).
@@ -305,6 +411,46 @@ pub(crate) fn caret(ctx: &egui::Context, id: egui::Id) -> Option<usize> {
     TextEditState::load(ctx, id)
         .and_then(|s| s.cursor.char_range())
         .map(|r| r.primary.index.0)
+}
+
+/// The digit of `edit` on the place of the last digit of `display` (the shown value's finest
+/// digit), or the last digit of `edit`: where an edit starts when the edit text has more digits
+/// than the display (full precision).
+pub fn start_digit(
+    edit: &str,
+    display: &str,
+    parse: &dyn Fn(&str) -> Option<f64>,
+) -> Option<usize> {
+    let last = |t: &str| digit_indices(t).last().copied();
+    last(display)
+        .and_then(|k| digit_step(display, k, parse))
+        .and_then(|step| digit_with_step(edit, step, parse))
+        .or_else(|| last(edit))
+}
+
+/// The active digit of text edit `id` showing `edit` (`display`: the field's shown text): the
+/// digit left of the caret, or [`start_digit`] while the whole text is selected (the edit just
+/// started) or without a caret.
+pub(crate) fn active_digit(
+    ctx: &egui::Context,
+    id: egui::Id,
+    edit: &str,
+    display: &str,
+    parse: &dyn Fn(&str) -> Option<f64>,
+) -> Option<usize> {
+    let len = edit.chars().count();
+    let range = TextEditState::load(ctx, id).and_then(|s| s.cursor.char_range());
+    match range {
+        Some(r) => {
+            let (a, b) = (r.primary.index.0.min(len), r.secondary.index.0.min(len));
+            if a.min(b) == 0 && a.max(b) == len && len > 0 {
+                start_digit(edit, display, parse)
+            } else {
+                digit_at_caret(edit, a)
+            }
+        }
+        None => start_digit(edit, display, parse),
+    }
 }
 
 /// Whether this frame's input types into the focused text (text, paste, cut, IME, Backspace /
@@ -411,7 +557,10 @@ impl<'a> NumDrag<'a> {
         self.min_decimals(n).max_decimals(n)
     }
 
-    /// Own text of a value (`decimals`: the range egui would use).
+    /// Own text of a value (`decimals`: the range egui would use). The text must keep the
+    /// value's units and plain digits (no rescaling such as kHz for a value in Hz, no
+    /// thousands separators other than spaces): the per-digit places are found with egui's
+    /// default parser. A text without digits (`auto`) is fine (the wheel steps by the speed).
     pub fn custom_formatter(
         mut self,
         f: impl 'a + Fn(f64, RangeInclusive<usize>) -> String,
@@ -421,6 +570,8 @@ impl<'a> NumDrag<'a> {
     }
 }
 
+// The one place that builds an egui::DragValue (clippy.toml forbids it elsewhere).
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 impl egui::Widget for NumDrag<'_> {
     fn ui(self, ui: &mut egui::Ui) -> egui::Response {
         let NumDrag {
@@ -477,7 +628,8 @@ impl egui::Widget for NumDrag<'_> {
             }
         };
 
-        // Editing: Up / Down step the digit left of the caret, Left / Right move it. After
+        // Editing: Up / Down step the active digit (left of the caret; while the whole text
+        // is selected, the digit on the display's finest place), Left / Right move it. After
         // typing (the edit text may differ from the formatted value; egui commits every
         // keystroke) Up / Down step the digit at the caret's index in the formatted text and
         // Left / Right move the caret as usual, until a step reformats the text.
@@ -485,6 +637,8 @@ impl egui::Widget for NumDrag<'_> {
         if !editing {
             ui.data_mut(|d| d.remove::<bool>(dirty_id));
         }
+        // The value as shown when not editing (the reference for where an edit starts).
+        let display = |v: f64| number_formatter.format(v, auto..=max_dec);
         let font = ui.style().drag_value_text_style.resolve(ui.style());
         let margin = ui.spacing().button_padding;
         let align = ui.layout().horizontal_align();
@@ -493,38 +647,27 @@ impl egui::Widget for NumDrag<'_> {
                 ui.data_mut(|d| d.insert_temp(dirty_id, true));
             }
             let dirty = ui.data(|d| d.get_temp::<bool>(dirty_id)).unwrap_or(false);
+            // Up / Down always belong to the field (egui's own step would apply otherwise).
             let (up, down) = ui.input_mut(|i| {
                 (
                     consume_plain(i, Key::ArrowUp),
                     consume_plain(i, Key::ArrowDown),
                 )
             });
-            let (left, right) = if dirty {
-                (0, 0)
-            } else {
-                ui.input_mut(|i| {
-                    (
-                        consume_plain(i, Key::ArrowLeft),
-                        consume_plain(i, Key::ArrowRight),
-                    )
-                })
-            };
             let text = fmt(get());
-            let len = text.chars().count();
-            let c = caret(&ctx, id).unwrap_or(len).min(len);
-            let mut active = digit_at_caret(&text, c);
+            let mut active = if dirty {
+                let len = text.chars().count();
+                digit_at_caret(&text, caret(&ctx, id).unwrap_or(len).min(len))
+            } else {
+                active_digit(&ctx, id, &text, &display(get()), &parse)
+            };
             let mut caret_to = None;
-            if left + right > 0
-                && let Some(mut k) = active
-            {
-                for _ in 0..left {
-                    k = neighbour_digit(&text, k, -1);
+            if !dirty && let Some(k) = active {
+                let m = move_digit(ui, &text, k);
+                if m != k {
+                    active = Some(m);
+                    caret_to = Some(m + 1);
                 }
-                for _ in 0..right {
-                    k = neighbour_digit(&text, k, 1);
-                }
-                active = Some(k);
-                caret_to = Some(k + 1);
             }
             let n = up as i64 - down as i64;
             if n != 0
@@ -565,7 +708,9 @@ impl egui::Widget for NumDrag<'_> {
         let mut r = egui::Widget::ui(dv, ui);
         let editing = enabled && ui.memory(|m| m.has_focus(id));
 
-        if enabled && r.hovered() && !(allow_drag && r.dragged()) {
+        let over = enabled && r.hovered() && !(allow_drag && r.dragged());
+        let steps = field_wheel(ui, id, over);
+        if over {
             let text_of = |v: f64| {
                 if editing {
                     (fmt(v), 0)
@@ -580,7 +725,6 @@ impl egui::Widget for NumDrag<'_> {
             let (spans, _) = digit_spans(ui, r.rect, &full, skip, font.clone(), margin, align);
             let px = ui.input(|i| i.pointer.hover_pos()).map(|p| p.x);
             let hovered = px.and_then(|x| nearest_digit(&spans, x));
-            let steps = take_wheel_steps(ui, id);
             if steps != 0 {
                 let num = fmt(get());
                 if let Some((v, step)) = step_digit(&num, hovered, steps) {
@@ -611,8 +755,7 @@ impl egui::Widget for NumDrag<'_> {
         }
         if editing && !ui.data(|d| d.get_temp::<bool>(dirty_id)).unwrap_or(false) {
             let text = fmt(get());
-            let c = caret(&ctx, id).unwrap_or(text.chars().count());
-            if let Some(k) = digit_at_caret(&text, c) {
+            if let Some(k) = active_digit(&ctx, id, &text, &display(get()), &parse) {
                 let (spans, y) = digit_spans(ui, r.rect, &text, 0, font, margin, align);
                 underline(ui, &spans, y, k);
             }
@@ -622,6 +765,41 @@ impl egui::Widget for NumDrag<'_> {
         }
         r
     }
+}
+
+/// Left / Right presses (no modifier) on the active digit `k` of `text`: the digit they move
+/// to. The presses are consumed only when the digit changes; at the first / last digit they are
+/// left to the text edit, so the caret can still reach the start and the end of the text.
+pub(crate) fn move_digit(ui: &egui::Ui, text: &str, k: usize) -> usize {
+    let count = |key| {
+        ui.input(|i| {
+            i.events
+                .iter()
+                .filter(|e| {
+                    matches!(e, Event::Key { key: kk, pressed: true, modifiers, .. }
+                        if *kk == key && *modifiers == Modifiers::NONE)
+                })
+                .count()
+        })
+    };
+    let (left, right) = (count(Key::ArrowLeft), count(Key::ArrowRight));
+    if left + right == 0 {
+        return k;
+    }
+    let mut m = k;
+    for _ in 0..left {
+        m = neighbour_digit(text, m, -1);
+    }
+    for _ in 0..right {
+        m = neighbour_digit(text, m, 1);
+    }
+    if m != k {
+        ui.input_mut(|i| {
+            consume_plain(i, Key::ArrowLeft);
+            consume_plain(i, Key::ArrowRight);
+        });
+    }
+    m
 }
 
 #[cfg(test)]
@@ -677,6 +855,12 @@ mod tests {
         // No binary noise on clean values.
         assert_eq!(step_value(0.2, 0.1, 1, 1, &all), 0.3);
         assert_eq!(step_value(1.25, 0.1, 1, 2, &all), 1.35);
+        // Finer digits than the text (1.23456 shown as 1.23) are kept, without noise.
+        assert_eq!(step_value(1.23456, 0.1, 1, 2, &all), 1.33456);
+        assert_eq!(step_value(1800.123456, 100.0, 1, 2, &all), 1900.123456);
+        // More than 15 decimals: not rounded.
+        let fine = 0.1f64 + 0.2;
+        assert_eq!(step_value(fine, 1.0, 1, 1, &all), fine + 1.0);
         // Several steps at once.
         assert_eq!(step_value(5.0, 1.0, -3, 0, &all), 2.0);
         // Negative values: up raises the value, crossing zero; no "-0".
@@ -845,6 +1029,10 @@ mod tests {
                     f,
                 );
             }
+        }
+
+        fn type_text(&mut self, t: &str, f: &mut dyn FnMut(&mut egui::Ui)) {
+            self.frame(vec![Event::Text(t.into())], f);
         }
 
         /// The text shapes' galley texts and positions.
@@ -1336,5 +1524,288 @@ mod tests {
         // Leaving the field commits nothing more.
         h.click(pos2(790.0, 590.0), &mut f);
         assert_eq!(got(), (-0.65, 7));
+    }
+
+    fn wheel_ev(lines: f32, source: MouseWheelSource) -> Event {
+        Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta: vec2(0.0, lines),
+            phase: TouchPhase::Move,
+            source,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    /// Wheel latching: a field that comes under a resting pointer while the wheel scrolls
+    /// something else does not take the next notches; after a rest of more than
+    /// WHEEL_LATCH_S it does; pointing at it (pointer motion) takes the wheel at once;
+    /// momentum events never step.
+    #[test]
+    fn wheel_latches_only_on_a_field_pointed_at() {
+        let mut h = H::new();
+        let v = Cell::new(50u32);
+        let s = RefCell::new(Seen::default());
+        // The field moves down by `space` points (as if a panel scrolled it).
+        let space = Cell::new(0.0f32);
+        let mut inner = row(&v, &s, |x| (x.to_string(), 0), |x| NumDrag::new(x));
+        let mut f = |ui: &mut egui::Ui| {
+            ui.add_space(space.get());
+            inner(ui);
+        };
+        h.frames(2, &mut f);
+        let r0 = s.borrow().rect.unwrap();
+        // The pointer rests 100 points below the field; a wheel there takes nothing.
+        let p = r0.center() + vec2(0.0, 100.0);
+        h.frame(vec![Event::PointerMoved(p)], &mut f);
+        h.frame(vec![wheel_ev(-1.0, MouseWheelSource::Wheel)], &mut f);
+        // The field slides under the resting pointer.
+        space.set(100.0);
+        h.frames(1, &mut f);
+        assert!(s.borrow().rect.unwrap().contains(p));
+        h.frame(vec![wheel_ev(1.0, MouseWheelSource::Wheel)], &mut f);
+        h.frame(vec![wheel_ev(1.0, MouseWheelSource::Wheel)], &mut f);
+        assert_eq!(
+            v.get(),
+            50,
+            "notches right after a scroll elsewhere are not taken"
+        );
+        // After a rest the wheel belongs to the field under the pointer.
+        h.frames(8, &mut f);
+        h.frame(vec![wheel_ev(1.0, MouseWheelSource::Wheel)], &mut f);
+        assert_ne!(v.get(), 50, "taken after a rest");
+        let taken = v.get();
+        // Momentum never steps.
+        h.frame(vec![wheel_ev(1.0, MouseWheelSource::Momentum)], &mut f);
+        assert_eq!(v.get(), taken);
+
+        // Pointing at the field takes the wheel at once, even right after a scroll elsewhere.
+        let mut h = H::new();
+        space.set(0.0);
+        v.set(50);
+        h.frames(2, &mut f);
+        let r0 = s.borrow().rect.unwrap();
+        h.frame(
+            vec![Event::PointerMoved(r0.center() + vec2(0.0, 100.0))],
+            &mut f,
+        );
+        h.frame(vec![wheel_ev(-1.0, MouseWheelSource::Wheel)], &mut f);
+        let c = centre(&s.borrow(), 1);
+        h.frame(vec![Event::PointerMoved(c)], &mut f);
+        h.frame(vec![wheel_ev(1.0, MouseWheelSource::Wheel)], &mut f);
+        assert_eq!(v.get(), 51);
+    }
+
+    /// The generator case: a dialog scrolled by the wheel brings a field under the resting
+    /// pointer; the following notches keep scrolling the dialog and leave the value alone.
+    #[test]
+    fn scrolling_panel_keeps_the_wheel_when_a_field_slides_under() {
+        let mut h = H::new();
+        let v = Cell::new(8000u32);
+        let s = RefCell::new(Seen::default());
+        let offset = Cell::new(0.0f32);
+        let mut inner = row(&v, &s, |x| (x.to_string(), 0), |x| NumDrag::new(x));
+        let mut f = |ui: &mut egui::Ui| {
+            let out = egui::ScrollArea::vertical()
+                .id_salt("dialog")
+                .max_height(300.0)
+                .show(ui, |ui| {
+                    for i in 0..12 {
+                        ui.label(format!("row {i}"));
+                    }
+                    inner(ui);
+                    for i in 0..100 {
+                        ui.label(format!("more {i}"));
+                    }
+                });
+            offset.set(out.state.clamped_offset().y);
+        };
+        h.frames(2, &mut f);
+        let field = s.borrow().rect.unwrap();
+        // Rest the pointer above the field, inside the panel.
+        let p = pos2(field.center().x, field.center().y - 120.0);
+        h.frame(vec![Event::PointerMoved(p)], &mut f);
+        let mut under = false;
+        // Slow trackpad travel (6 points a frame) so the field cannot jump past the pointer.
+        let pad = || Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0.0, -6.0),
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Trackpad,
+            modifiers: Modifiers::NONE,
+        };
+        for _ in 0..200 {
+            h.frame(vec![pad()], &mut f);
+            if s.borrow().rect.unwrap().contains(p) {
+                under = true;
+                break;
+            }
+        }
+        assert!(under, "the field came under the pointer");
+        let off = offset.get();
+        for _ in 0..3 {
+            h.frame(vec![wheel_ev(-1.0, MouseWheelSource::Wheel)], &mut f);
+        }
+        h.frames(3, &mut f);
+        assert_eq!(v.get(), 8000, "the value did not change");
+        assert!(offset.get() > off, "the panel kept scrolling");
+    }
+
+    /// A NumDrag whose edit text has full precision (OFDM's precise fields: `{v}` while
+    /// editing) starts the edit on the display's finest digit, not on the 8th decimal; the
+    /// underline in edit mode is where egui paints that digit.
+    #[test]
+    fn edit_starts_on_the_displays_finest_digit() {
+        let mut h = H::new();
+        let v = Cell::new(1.234_567_89f64);
+        let s = RefCell::new(Seen::default());
+        let mut f = |ui: &mut egui::Ui| {
+            ui.horizontal(|ui| {
+                let mut x = v.get();
+                let id = ui.next_auto_id();
+                let editing = ui.memory(|m| m.has_focus(id));
+                let mut dv = NumDrag::new(&mut x).speed(0.001).max_decimals(4);
+                if editing {
+                    dv = dv.custom_formatter(|v, _| format!("{v}"));
+                }
+                let r = ui.add(dv);
+                v.set(x);
+                seen(ui, &r, "1.2346", 0, &mut s.borrow_mut());
+            });
+        };
+        h.frames(2, &mut f);
+        let c = s.borrow().rect.unwrap().center();
+        h.click(c, &mut f);
+        assert!(s.borrow().focus);
+        // The underline is under the 4th decimal of the painted edit text "1.23456789".
+        let texts = h.texts();
+        let t = h
+            .shapes
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Text(t) if t.galley.text() == "1.23456789" => Some(t.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{texts:?}"));
+        let l = t.galley.pos_from_cursor(CCursor::new(5)).min.x + t.pos.x;
+        let r = t.galley.pos_from_cursor(CCursor::new(6)).min.x + t.pos.x;
+        let ul = h.underlines();
+        assert_eq!(ul.len(), 1, "{ul:?}");
+        assert!(
+            (ul[0].0 - l).abs() < 1.0 && (ul[0].1 - r).abs() < 1.0,
+            "{ul:?} vs {l}..{r}"
+        );
+        h.key(Key::ArrowUp, &mut f);
+        assert!(approx(v.get(), 1.234_667_89), "{}", v.get());
+    }
+
+    /// num_field on a rounded display ({x:.2} of 1.23456): a wheel step keeps the finer
+    /// digits; the click's digit stays active when the edit text becomes full precision; the
+    /// underline (hover and edit, framed and frameless) is where egui paints the digit.
+    #[test]
+    fn num_field_rounded_display_keeps_finer_digits() {
+        for frame in [true, false] {
+            let mut h = H::new();
+            let v = Cell::new(1.234_56f64);
+            let changed = Cell::new(0);
+            let rect = Cell::new(Rect::NOTHING);
+            let mut f = |ui: &mut egui::Ui| {
+                let mut x = v.get();
+                let (c, r) = super::super::num_field_with(
+                    ui,
+                    "nf",
+                    &mut x,
+                    |x| format!("{x:.2}"),
+                    super::super::parse_num,
+                    100.0,
+                    true,
+                    frame,
+                );
+                v.set(x);
+                changed.set(changed.get() + c as usize);
+                rect.set(r.rect);
+            };
+            h.frames(2, &mut f);
+            let glyph = |h: &H, text: &str, k: usize| {
+                let t = h
+                    .shapes
+                    .iter()
+                    .find_map(|s| match s {
+                        egui::Shape::Text(t) if t.galley.text() == text => Some(t.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{text}: {:?}", h.texts()));
+                let l = t.galley.pos_from_cursor(CCursor::new(k)).min.x + t.pos.x;
+                let r = t.galley.pos_from_cursor(CCursor::new(k + 1)).min.x + t.pos.x;
+                (l, r, t.pos.y + t.galley.size().y / 2.0)
+            };
+            // Hover the tenths of "1.23": underlined where painted.
+            let (l, r, y) = glyph(&h, "1.23", 2);
+            h.frame(vec![Event::PointerMoved(pos2((l + r) / 2.0, y))], &mut f);
+            let ul = h.underlines();
+            assert_eq!(ul.len(), 1, "{frame}: {ul:?}");
+            assert!(
+                (ul[0].0 - l).abs() < 1.0 && (ul[0].1 - r).abs() < 1.0,
+                "{frame}: {ul:?}"
+            );
+            // Wheel up on the tenths: 1.33456, not 1.33.
+            h.frame(vec![wheel_ev(1.0, MouseWheelSource::Wheel)], &mut f);
+            assert!(approx(v.get(), 1.334_56), "{frame}: {}", v.get());
+            assert_eq!(changed.get(), 1);
+            // Click on the hundredths: the edit text is full precision, the hundredths stay
+            // active (underlined where painted) and Up steps them.
+            h.frames(1, &mut f);
+            let (l, r, y) = glyph(&h, "1.33", 3);
+            h.click(pos2(r - 0.5, y), &mut f);
+            let (l2, r2, _) = glyph(&h, "1.33456", 3);
+            let ul = h.underlines();
+            assert_eq!(ul.len(), 1, "{frame}: {ul:?}");
+            assert!(
+                (ul[0].0 - l2).abs() < 1.0 && (ul[0].1 - r2).abs() < 1.0,
+                "{frame}: {ul:?}"
+            );
+            let _ = l;
+            h.key(Key::ArrowUp, &mut f);
+            assert!(approx(v.get(), 1.344_56), "{frame}: {}", v.get());
+            assert_eq!(changed.get(), 2);
+        }
+    }
+
+    /// num_field arrows: Left at the first digit and Right at the last are left to the text
+    /// edit (the caret reaches the ends); after typing Left / Right move the caret as usual;
+    /// an empty field takes no Up / Down.
+    #[test]
+    fn num_field_arrows_leave_the_ends_and_typing_alone() {
+        let mut h = H::new();
+        let v = Cell::new(12.5f64);
+        let id = egui::Id::unique("nf2");
+        let mut f = |ui: &mut egui::Ui| {
+            let mut x = v.get();
+            super::super::num_field(ui, "nf2", &mut x, |x| format!("{x}"), 100.0, true);
+            v.set(x);
+        };
+        h.frames(2, &mut f);
+        let rect = h.texts();
+        let (_, p) = rect.iter().find(|(t, _)| t == "12.5").unwrap().clone();
+        // Click at the end, then Left × 3: 5 → 2 → 1 → (first digit) caret to 0.
+        h.click(pos2(p.x + 60.0, p.y + 5.0), &mut f);
+        let caret = |h: &H| caret(&h.ctx, id);
+        for _ in 0..2 {
+            h.key(Key::ArrowLeft, &mut f);
+        }
+        assert_eq!(caret(&h), Some(1), "after the tens digit");
+        h.key(Key::ArrowLeft, &mut f);
+        assert_eq!(caret(&h), Some(0), "the caret reaches the start");
+        // Typing: Left / Right move the caret one character.
+        h.key(Key::End, &mut f);
+        h.type_text("7", &mut f);
+        h.key(Key::ArrowLeft, &mut f);
+        assert_eq!(caret(&h), Some(4), "one character left after typing");
+        // An empty field: Up does nothing (and does not panic).
+        for _ in 0..6 {
+            h.key(Key::Backspace, &mut f);
+        }
+        h.key(Key::Delete, &mut f);
+        h.key(Key::ArrowUp, &mut f);
+        assert_eq!(v.get(), 12.5);
     }
 }

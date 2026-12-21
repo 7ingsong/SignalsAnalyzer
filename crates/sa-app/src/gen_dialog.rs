@@ -11,7 +11,7 @@ use eframe::egui::{self, Color32, RichText};
 use sa_gen::{GenKind, GenSpec, OfdmModulation, OfdmPreset, PulseKind};
 
 use crate::loader::SaveFormat;
-use crate::ui_kit::num_field;
+use crate::ui_kit::{num_field, num_field_valid};
 
 /// What the user asked for.
 #[derive(Debug, Clone, PartialEq)]
@@ -233,11 +233,13 @@ impl GenDialog {
         ui.label("Sample rate, Hz");
         let at_fd = s.kind == GenKind::Ofdm && s.ofdm.at_fd;
         ui.add_enabled_ui(!at_fd, |ui| {
-            num_field(ui, "gen_sr", &mut s.sr, fmt_num, 110.0, false);
+            num_field_valid(ui, "gen_sr", &mut s.sr, fmt_num, 110.0, false, |v| v > 0.0);
         });
         ui.end_row();
         ui.label("Duration, s");
-        num_field(ui, "gen_dur", &mut s.dur, fmt_num, 110.0, false);
+        num_field_valid(ui, "gen_dur", &mut s.dur, fmt_num, 110.0, false, |v| {
+            v >= 0.0
+        });
         ui.end_row();
         ui.label("Output");
         ui.horizontal(|ui| {
@@ -250,7 +252,9 @@ impl GenDialog {
         } else {
             "Amplitude"
         });
-        num_field(ui, "gen_amp", &mut s.amp, fmt_num, 110.0, false);
+        num_field_valid(ui, "gen_amp", &mut s.amp, fmt_num, 110.0, false, |v| {
+            v >= 0.0
+        });
         ui.end_row();
     }
 
@@ -268,7 +272,9 @@ impl GenDialog {
         }
         if k.uses_baud() {
             ui.label("Baud rate (Br), Bd");
-            num_field(ui, "gen_baud", &mut s.baud, fmt_num, 110.0, false);
+            num_field_valid(ui, "gen_baud", &mut s.baud, fmt_num, 110.0, false, |v| {
+                v > 0.0
+            });
             ui.end_row();
         }
         if k.has_order() {
@@ -303,11 +309,13 @@ impl GenDialog {
                     PulseKind::Rect => {}
                     PulseKind::Rrc => {
                         ui.label("α");
-                        num_field(ui, "gen_alpha", &mut s.alpha, fmt_num, 50.0, false);
+                        num_field_valid(ui, "gen_alpha", &mut s.alpha, fmt_num, 50.0, false, |v| {
+                            v > 0.0 && v <= 1.0
+                        });
                     }
                     PulseKind::Gauss => {
                         ui.label("B·T");
-                        num_field(ui, "gen_bt", &mut s.bt, fmt_num, 50.0, false);
+                        num_field_valid(ui, "gen_bt", &mut s.bt, fmt_num, 50.0, false, |v| v > 0.0);
                     }
                 }
             });
@@ -327,7 +335,7 @@ impl GenDialog {
         match k {
             GenKind::Gmsk => {
                 ui.label("B·T");
-                num_field(ui, "gen_bt", &mut s.bt, fmt_num, 110.0, false);
+                num_field_valid(ui, "gen_bt", &mut s.bt, fmt_num, 110.0, false, |v| v > 0.0);
                 ui.end_row();
             }
             GenKind::Gfsk => {
@@ -335,7 +343,7 @@ impl GenDialog {
                 num_field(ui, "gen_h", &mut s.h, fmt_num, 110.0, false);
                 ui.end_row();
                 ui.label("B·T");
-                num_field(ui, "gen_bt", &mut s.bt, fmt_num, 110.0, false);
+                num_field_valid(ui, "gen_bt", &mut s.bt, fmt_num, 110.0, false, |v| v > 0.0);
                 ui.end_row();
             }
             GenKind::Fsk => {
@@ -435,18 +443,28 @@ impl GenDialog {
         ui.end_row();
         ui.label("Fd (formation rate), Hz");
         let mut fd = o.fd.unwrap_or(base.fd);
-        num_field(ui, "gen_fd", &mut fd, fmt_num, 110.0, false);
+        num_field_valid(ui, "gen_fd", &mut fd, fmt_num, 110.0, false, |v| v > 0.0);
         ui.end_row();
         // Spacing and Br are Fd/LU and Fd/LS: editing them changes Fd (`--fd`).
         ui.label("Spacing (Fd/LU), Hz");
         let mut spacing = fd / lu.max(1) as f64;
-        if num_field(ui, "gen_spacing", &mut spacing, fmt_num, 110.0, false).0 {
+        if num_field_valid(
+            ui,
+            "gen_spacing",
+            &mut spacing,
+            fmt_num,
+            110.0,
+            false,
+            |v| v > 0.0,
+        )
+        .0
+        {
             fd = spacing * lu.max(1) as f64;
         }
         ui.end_row();
         ui.label("Br (Fd/(LU+LG)), Bd");
         let mut br = fd / (lu + lg).max(1) as f64;
-        if num_field(ui, "gen_obr", &mut br, fmt_num, 110.0, false).0 {
+        if num_field_valid(ui, "gen_obr", &mut br, fmt_num, 110.0, false, |v| v > 0.0).0 {
             fd = br * (lu + lg).max(1) as f64;
         }
         ui.end_row();

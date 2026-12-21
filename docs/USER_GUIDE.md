@@ -616,13 +616,20 @@ whatever the drag option says:
 - **Wheel over a digit**: point at a digit and turn the wheel; up raises the value by that
   digit's place, down lowers it, with carry and borrow (1499.9 → 1599.9 on the hundreds,
   9.99 → 10.00 on the hundredths). The digit under the pointer is underlined. The value stays
-  within the field's range. The wheel over a field does not scroll the panel.
+  within the field's range. A field takes the wheel when you point at it (move the pointer
+  onto it), or when you rest on it and turn the wheel after the panel stopped scrolling: while
+  you scroll a dialog with the wheel, a field that slides under the pointer does not catch the
+  next notches. While a field has the wheel, the panel under it does not scroll.
 - **While typing in a field** (after a click on it): the digit left of the text cursor is the
-  active one (underlined; at first the last digit). **Up / Down** raise / lower it, **Left /
-  Right** move to the previous / next digit. Enter or a click elsewhere ends the edit.
+  active one (underlined; when the edit starts, the last digit shown, or the digit you clicked).
+  **Up / Down** raise / lower it, **Left / Right** move to the previous / next digit (at the
+  first / last digit they move the text cursor as usual; after you type, they move the cursor
+  until the next step). Enter or a click elsewhere ends the edit.
 - Negative values work the same way (up always raises the value: −12.5 → −2.5 on the tens).
   The frequency, BR and TS text fields that commit on Enter take the wheel and the arrows too;
-  a wheel or arrow step commits at once.
+  a wheel or arrow step commits at once and keeps the digits finer than shown (a carrier of
+  1800.123456 Hz shown as 1800.12 becomes 1900.123456 on the hundreds). In the generator a
+  step never makes the sample rate, duration, amplitude or Br invalid.
 
 ### Busy indicator
 
