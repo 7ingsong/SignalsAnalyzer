@@ -1901,7 +1901,10 @@ tabs:
     pilot carrier, coherent only every third symbol) says nothing about the offset. Without
     pilots a data channel syncs blind (below). A coherent tone outside the channels (a weak
     preamble tone, a neighbour transmission) syncs to itself wherever it lies, with a note
-    when it is off the channels' grid. A bin that is not coherent changes nothing (`bin N is
+    when it is off the channels' grid. A tone more than Br/2 from its bin's centre is told
+    from its alias 30 Hz away by which neighbour bin holds more of it; when that is not clear
+    above the noise (a very weak tone), the status says `the tone's side of bin N is
+    uncertain … may be …` and names the other value. A bin that is not coherent changes nothing (`bin N is
     not coherent …`). A pilot's rotation gives the offset only modulo Br, and the
     two pilot models differ by a few hertz (7.5 Hz for a K = 1/4 modem's pilot on bin 81), so
     Sync and Auto take the alias nearest ADP's offset and refuse a result farther than

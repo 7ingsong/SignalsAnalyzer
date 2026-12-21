@@ -337,6 +337,8 @@ fn draw_points(
         )
     };
     let size = f32::from(style.size.clamp(1, 5));
+    // Everything, the connecting line too, stays inside the box (large relative values).
+    let painter = painter.with_clip_rect(rect);
     if style.connect && pts.len() > 1 {
         let line: Vec<Pos2> = pts.iter().map(to).collect();
         painter.add(egui::Shape::line(
@@ -344,7 +346,6 @@ fn draw_points(
             Stroke::new(1.0, colour.gamma_multiply(0.35)),
         ));
     }
-    let painter = painter.with_clip_rect(rect);
     for z in pts {
         let p = to(z);
         match style.style {
@@ -1128,10 +1129,10 @@ impl OfdmWin {
         self.calc_n = st.calc_n.max(1);
         self.chp = st.chp;
         self.chp_from_adp = None;
-        // A typed reference survives the restore's preparation; the next ADP result or Reset
-        // drops it.
+        // A typed reference survives the restore's own preparation (only that one: a later
+        // fragment drops it); the next ADP result or Reset drops it too.
         self.typed_ref = st.typed_ref.filter(|t| t.is_finite());
-        self.typed_restored = self.typed_ref.is_some();
+        self.typed_restored = self.typed_ref.is_some() && (sel_changed || self.prep_job.is_some());
         self.const_style = st.const_style;
         self.ref_layout = None;
         self.cur_symbol = st.cur_symbol;
@@ -1189,7 +1190,9 @@ impl OfdmWin {
     /// analysis (Auto / blind restarts are channel analyses).
     pub fn busy_jobs(&self) -> Vec<(u64, String, f32)> {
         fn one<T>(j: &Job<T>, title: &str, out: &mut Vec<(u64, String, f32)>) {
-            if let Some(h) = j.as_ref().filter(|h| !h.is_finished()) {
+            // A finished job stays listed until its result is collected ([`take`] records
+            // its end), so the busy tracker still knows it when the end arrives.
+            if let Some(h) = j.as_ref() {
                 out.push((h.id(), format!("{} — {title}", h.name()), h.progress()));
             }
         }
@@ -1202,10 +1205,28 @@ impl OfdmWin {
         v
     }
 
+    /// Tests: run `job` as this window's analytic-signal preparation.
+    #[cfg(test)]
+    pub(crate) fn set_prep_job(&mut self, job: JobHandle<Result<Arc<Prepared>, String>>) {
+        self.prep_job = Some(job);
+    }
+
+    /// Tests: the preparation job has ended (its result not yet collected).
+    #[cfg(test)]
+    pub(crate) fn prep_job_finished(&self) -> bool {
+        self.prep_job.as_ref().is_some_and(|j| j.is_finished())
+    }
+
     /// Tests: run `job` as this window's channel analysis.
     #[cfg(test)]
     pub(crate) fn set_ch_job(&mut self, job: JobHandle<Result<Arc<ChannelAnalysis>, String>>) {
         self.ch_job = Some(job);
+    }
+
+    /// Collect finished jobs (and start what follows them), also for a window whose UI does
+    /// not run (collapsed): the busy indicator takes their ends from [`OfdmWin::ended`].
+    pub fn poll_jobs(&mut self) {
+        self.poll();
     }
 
     /// Stop job `id` (the busy indicator's Stop): `true` when it is one of this window's.
@@ -1827,6 +1848,8 @@ impl OfdmWin {
                     self.typed_ref = None;
                 }
                 self.drop_stale_adp();
+                // The restore's preparation is done: the next fragment drops a typed reference.
+                self.typed_restored = false;
                 self.tri_cache = None;
                 self.apply_prefill();
                 if self.auto >= Auto::FindCt {

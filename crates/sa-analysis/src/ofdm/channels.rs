@@ -3296,27 +3296,59 @@ impl ChannelAnalysis {
             .map(|j| residual + j as f64 * br)
             .filter(|r| *r > -half && *r <= half)
             .collect();
+        let mut warning = None;
         if cands.len() > 1 {
-            let leak = |d: i64| -> Option<f64> {
+            // Leakage into bin b + d (|mean of its values turned back at the tone's rate|) and
+            // its noise: the median of the same mean at rates 4…20 DFT bins of the symbol
+            // sequence away (data or noise give a random mean of that size; a pilot there, a
+            // fixed rate, adds nothing at most of them — unlike its rms).
+            let leak = |d: i64| -> Option<(f64, f64)> {
                 let v = self.channel(b + d);
-                if v.is_empty() {
+                if v.len() < 4 {
                     return None;
                 }
-                Some(
+                let n = v.len() as f64;
+                let at = |w: f64| {
                     (v.iter()
                         .enumerate()
-                        .map(|(i, x)| x * C64::from_polar(1.0, -omega * i as f64))
+                        .map(|(i, x)| x * C64::from_polar(1.0, -w * i as f64))
                         .sum::<C64>()
-                        / v.len() as f64)
-                        .norm(),
-                )
+                        / n)
+                        .norm()
+                };
+                let mut floor: Vec<f64> = (4..=20)
+                    .flat_map(|m| [m as f64, -(m as f64)])
+                    .map(|m| at(omega + TAU * m / n))
+                    .collect();
+                floor.sort_by(f64::total_cmp);
+                Some((at(omega), floor[floor.len() / 2]))
             };
+            let hi_c = cands.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let lo_c = cands.iter().copied().fold(f64::INFINITY, f64::min);
             // A neighbour outside the stored bins cannot tell: the alias nearest the centre.
             residual = match (leak(-1), leak(1)) {
-                (Some(lo), Some(hi)) if hi > lo => {
-                    cands.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                // The two leakages differ by less than about 2σ (twice the floors' quadrature
+                // sum): the side is not settled — the plain residual (|r| ≤ Br/2), with a note
+                // naming the other alias.
+                (Some((lo, s_lo)), Some((hi, s_hi)))
+                    if (hi - lo).abs() < 2.0 * (s_lo * s_lo + s_hi * s_hi).sqrt() =>
+                {
+                    let other = if (residual - hi_c).abs() < 1e-9 {
+                        lo_c
+                    } else {
+                        hi_c
+                    };
+                    warning = Some(format!(
+                        "the tone's side of bin {b} is uncertain (its leakage into bins {} and \
+                         {} is about equal within the noise): took a residual of {residual:+.2} Hz, it \
+                         may be {other:+.2} Hz",
+                        b - 1,
+                        b + 1
+                    ));
+                    residual
                 }
-                (Some(_), Some(_)) => cands.iter().copied().fold(f64::INFINITY, f64::min),
+                (Some((lo, _)), Some((hi, _))) if hi > lo => hi_c,
+                (Some(_), Some(_)) => lo_c,
                 _ => residual,
             };
         }
@@ -3328,7 +3360,7 @@ impl ChannelAnalysis {
                 self.params.rotation + phase - omega * self.first_symbol as f64,
                 TAU,
             ),
-            warning: None,
+            warning,
         })
     }
 

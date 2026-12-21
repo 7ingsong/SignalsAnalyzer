@@ -220,6 +220,22 @@ fn off_grid_tone_beyond_half_br() {
 /// The HF signal with a weak tone `d` Hz from bin 82 (true offset included), analysed at the
 /// reference; Sync to the tone in bin 82 must give the tone's offset within 0.05 Hz.
 fn tone_sync(d: f64) -> (ChannelAnalysis, sa_analysis::ofdm::channels::PilotSync) {
+    let (a, s) = tone_sync_amp(d, 0.0015).expect("coherent tone");
+    assert!(
+        (s.offset_hz - (TRUE_OFFSET + d)).abs() < 0.05,
+        "tone {d:+} Hz: sync {:+.4}",
+        s.offset_hz
+    );
+    assert_eq!(s.warning, None, "tone {d:+} Hz: the side is clear");
+    (a, s)
+}
+
+/// As [`tone_sync`] with tone amplitude `amp`: the analysis and the Sync (`None`: the tone is
+/// not coherent enough for a Sync).
+fn tone_sync_amp(
+    d: f64,
+    amp: f64,
+) -> Option<(ChannelAnalysis, sa_analysis::ofdm::channels::PilotSync)> {
     let mut p = OfdmParams::hf_modem_like(9600.0).with_duration(16.0);
     p.burst = None;
     p.offset_hz = TRUE_OFFSET;
@@ -230,7 +246,7 @@ fn tone_sync(d: f64) -> (ChannelAnalysis, sa_analysis::ofdm::channels::PilotSync
     if let sa_core::Samples::Real(v) = &mut x {
         let v = std::sync::Arc::make_mut(v);
         for (n, y) in v.iter_mut().enumerate() {
-            *y += (0.0015 * (std::f64::consts::TAU * f * n as f64 / 9600.0).cos()) as f32;
+            *y += (amp * (std::f64::consts::TAU * f * n as f64 / 9600.0).cos()) as f32;
         }
     } else {
         panic!("real output expected");
@@ -258,11 +274,21 @@ fn tone_sync(d: f64) -> (ChannelAnalysis, sa_analysis::ofdm::channels::PilotSync
     );
     assert!(!a.is_pilot_like(82));
     assert_eq!(a.sync_source(82), SyncSource::Tone(82));
-    let s = a.sync_to_tone(82).expect("coherent tone");
+    let s = a.sync_to_tone(82)?;
+    Some((a, s))
+}
+
+/// A tone too weak for its leakage into the neighbours (the pilot in bin 81, the unused bin
+/// 83) to tell its side (+12 Hz: the aliases +12 and −18 Hz both lie within ±spacing/2): the
+/// plain residual (the one within ±Br/2), with a note naming the other alias.
+#[test]
+fn weak_tone_side_uncertain() {
+    let (_, s) = tone_sync_amp(12.0, 0.0006).expect("coherent tone");
     assert!(
-        (s.offset_hz - (TRUE_OFFSET + d)).abs() < 0.05,
-        "tone {d:+} Hz: sync {:+.4}",
+        (s.offset_hz - (TRUE_OFFSET + 12.0)).abs() < 0.1,
+        "{:+.4}",
         s.offset_hz
     );
-    (a, s)
+    let w = s.warning.expect("the side is uncertain");
+    assert!(w.contains("uncertain") && w.contains("may be -18."), "{w}");
 }

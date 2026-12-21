@@ -1348,6 +1348,11 @@ impl SaApp {
         // The OFDM windows' own jobs (O-44): their ends first (the tracker still knows them;
         // as for the main jobs, a cancellation leaves a notice only after the panel's Stop),
         // then the running ones with the main jobs.
+        // Collected here, not only by their UI (a collapsed window draws nothing) or by the
+        // settle check after this (it stops at the first unsettled window).
+        for w in &mut self.ofdms {
+            w.poll_jobs();
+        }
         let ended: Vec<(u64, crate::busy::Finish)> = self
             .ofdms
             .iter_mut()

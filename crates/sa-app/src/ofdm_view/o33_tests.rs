@@ -578,3 +578,74 @@ fn constellation_context_menu_sets_the_point_style() {
         h.frames(1);
     }
 }
+
+/// O-44: the points and the connecting line of a constellation box are clipped to the box,
+/// also for values far outside its range (a relative value of a near-zero symbol).
+#[test]
+fn constellation_points_stay_inside_the_box() {
+    let ctx = egui::Context::default();
+    let rect = Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::splat(200.0));
+    let pts = [
+        Complex32::new(0.0, 0.0),
+        Complex32::new(50.0, -40.0),
+        Complex32::new(-30.0, 60.0),
+        Complex32::new(0.5, 0.5),
+    ];
+    let style = ConstStyle {
+        style: PointStyle::Cross,
+        size: 5,
+        connect: true,
+    };
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        draw_points(ui.painter(), rect, 1.8, &pts, style);
+    });
+    out.textures_delta.clear();
+    let mine: Vec<_> = out
+        .shapes
+        .iter()
+        .filter(|c| {
+            matches!(
+                c.shape,
+                egui::Shape::Path(_) | egui::Shape::LineSegment { .. }
+            )
+        })
+        .collect();
+    assert!(mine.len() > pts.len(), "line and crosses drawn");
+    for c in mine {
+        assert!(
+            rect.contains_rect(c.clip_rect),
+            "{:?} clipped to {:?}",
+            c.shape,
+            c.clip_rect
+        );
+    }
+}
+
+/// O-33 review: a restored typed reference survives only the restore's own preparation:
+/// after it (or for a restore that prepares nothing) the next stale-ADP drop (a new fragment)
+/// drops it as for a typed one.
+#[test]
+fn restored_typed_reference_survives_only_its_own_preparation() {
+    let mut h = window();
+    let mut st = h.w.session_state();
+    st.typed_ref = Some(0.8);
+    st.sel = Selection::default().with_time(0, 9600 * 10);
+    // Only the preparation (an ADP result would replace the reference anyway).
+    h.w.set_auto(Auto::None);
+    h.w.restore_session(&st);
+    assert!(h.w.typed_restored);
+    h.wait("restore");
+    h.frames(2);
+    assert!(h.w.prep.is_some());
+    assert_eq!(
+        h.w.typed_ref,
+        Some(0.8),
+        "kept through the restore's preparation"
+    );
+    assert!(!h.w.typed_restored, "only that preparation");
+    // The same selection: nothing to prepare, nothing to survive.
+    h.w.restore_session(&st);
+    assert!(h.w.prep_job.is_none());
+    assert_eq!(h.w.typed_ref, Some(0.8));
+    assert!(!h.w.typed_restored);
+}

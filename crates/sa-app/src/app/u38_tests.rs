@@ -507,3 +507,66 @@ fn ofdm_job_stopped_after_a_long_run_leaves_a_notice() {
         std::thread::sleep(Duration::from_millis(2));
     }
 }
+
+/// O-44 review: a long OFDM job that ends while its window draws nothing (collapsed, or the
+/// frame's busy check runs before the window's UI) still leaves its "Done" notice: the
+/// indicator collects the window's jobs itself before it updates.
+#[test]
+fn long_ofdm_job_ending_unseen_leaves_a_done_notice() {
+    use sa_core::{OpRecord, Selection, Signal, SignalParams};
+    let mut a = app();
+    let x: Vec<f32> = (0..9600)
+        .map(|n| ((n * 7919) % 101) as f32 / 101.0 - 0.5)
+        .collect();
+    let s = Signal::new(sa_core::Samples::Real(x.into()), 9600.0, "ofdm-unseen");
+    let op = OpRecord::new("open_file", serde_json::json!({}));
+    let doc = a.graph.insert(
+        None,
+        op,
+        s.clone(),
+        SignalParams::default(),
+        "ofdm-unseen.wav",
+    );
+    a.open_ofdm(doc, None);
+    settle_ofdm(&mut a);
+    let (tx, rx) = mpsc::channel::<()>();
+    let handle = sa_jobs::spawn("OFDM: analytic signal", move |ctx| {
+        loop {
+            ctx.check()?;
+            ctx.set_progress(0.5);
+            if rx.recv_timeout(Duration::from_millis(2)).is_ok() {
+                break;
+            }
+        }
+        let p = sa_analysis::ofdm::prepare(&s, &Selection::default(), &sa_dsp::no_progress)
+            .map(std::sync::Arc::new)
+            .map_err(|e| e.to_string());
+        Ok(p)
+    });
+    let id = handle.id();
+    a.ofdms[0].set_prep_job(handle);
+    frame(&mut a, 0.0, vec![]);
+    frame(&mut a, 25.0, vec![]);
+    assert!(a.busy.visible(25.0).iter().any(|j| j.id == id));
+    // The job ends between frames; only the indicator's own step runs next.
+    tx.send(()).unwrap();
+    let t0 = std::time::Instant::now();
+    while !a.ofdms[0].prep_job_finished() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(20),
+            "the job did not end"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    a.busy_clock = Clock::Fixed(26.0);
+    let ctx = a.ctx.clone();
+    a.busy_frame(&ctx);
+    let n = a.busy.notices();
+    assert_eq!(n.len(), 1, "{n:?}");
+    assert_eq!(n[0].finish, crate::busy::Finish::Done);
+    assert!(
+        n[0].label.starts_with("OFDM: analytic signal — "),
+        "{}",
+        n[0].label
+    );
+}
