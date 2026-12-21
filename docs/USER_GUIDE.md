@@ -1768,12 +1768,44 @@ the rows by one bit (◀ ▶, the ← / → keys, or type the number of bits ski
 PageDown, Home / End and the wheel scroll the rows. **Bits** shows the raster, **Hex** each
 row as code groups in hex, **Text** one character per group (5 bits: ITA-2 letters, with
 Reverse order on; 7 / 8 bits: ASCII, `·` for the rest). The views
-are no decoder: start / stop bits and letter / figure shifts are not handled.
+are no decoder: start / stop bits and letter / figure shifts are not handled (use the
+Decoder panel).
 
 **Read-out.** The line under the raster shows the bit under the pointer (index, row, column,
 value) and the next 4 bytes from it in hex (with Reverse order applied), the selection (drag
 over the raster; a click clears it) with its size, the first row shown and the slip. **Width
 = selection** makes the selected length the width.
+
+**Decoder…** (D-33) opens the asynchronous character decoder on the viewer's stream (after
+its Invert / Differential):
+
+* **Code**: ITA-2 (Baudot: 5 data bits, LTRS / FIGS shifts), ASCII 7 or ASCII 8; **Stop** 1,
+  1.5 or 2; **Parity** (ASCII only): None, Even, Odd, Mark, Space; **Invert polarity** (start
+  bit 1, stop bits 0); **MSB first** (default LSB first). For ITA-2 the figures table
+  (ITA-2 international or US-TTY) and **Unshift on space** (a space in FIGS returns to
+  letters; off by default).
+* Each character starts at a 1 → 0 edge (the start bit) after the stop bits of the previous
+  one, so idle mark between characters is skipped and 1.5 stop bits — 7- and 8-bit
+  characters in turn when the stream holds one bit per symbol — decode without drift.
+* A character whose stop bit is not mark (framing error) or whose parity is wrong is shown as
+  `�` (orange) and counted; the decoding goes on with the next start bit. The line above the
+  text gives characters, errors and their %, orange above 10 %; the tooltip splits framing
+  and parity errors and gives the stop length measured between back-to-back characters.
+  CR / LF become line breaks (CR LF and CR CR LF one break), BELL and WRU show as `<BEL>` /
+  `<WRU>`, codes without a printable form as `·`.
+* **Auto** tries every code, parity and polarity, takes the stop length from the spacing of
+  back-to-back characters and keeps the setup with the fewest errors (a background job;
+  the result is noted next to the counts). MSB first and the ITA-2 options are kept.
+* The text is selectable; **Copy** copies all of it, **Save…** writes it as a .txt file (the
+  panel shows the first 100 000 characters). A click on a character selects its bits (start,
+  data, parity, stop) in the raster and scrolls the raster to them; the character under the
+  raster pointer is highlighted in the text.
+
+*Example (async FSK Baudot):* open the bits of the FSK dem with **D**, press **Decoder…**
+and **Auto**: ITA-2 5N1.5 with an error rate of a few % or less means the demodulation and
+the inversion are right; a high error rate with every setup means the bits are not one per
+symbol (check the Br and the sampling phase). `sa bits decode` does the same from the
+command line.
 
 ## OFDM analysis
 

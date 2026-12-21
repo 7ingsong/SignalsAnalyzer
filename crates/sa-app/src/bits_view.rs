@@ -11,6 +11,9 @@
 //! read-out line under the raster (bit, row, column, the next bytes in hex, selection) and
 //! the Hex / Text views.
 //!
+//! The Decoder panel (D-33, [`decoder`]): asynchronous ITA-2 / ASCII decoding of the stream
+//! with the text linked to the raster.
+//!
 //! Nothing heavy runs on the UI thread: the transformed stream (invert / differential), the
 //! period search (FFT autocorrelation) and the sync word search with its highlight mask are
 //! computed in cancellable background jobs and cached; the raster texture is rebuilt only for
@@ -19,10 +22,13 @@
 use std::sync::Arc;
 
 use eframe::egui::{self, Color32, ColorImage, RichText, Sense, TextureHandle};
+use sa_analysis::fsk::async_decode::{AsyncCode, AsyncDecode, AsyncParams, StopBits};
 use sa_analysis::fsk::bitview::{
     self, BitFileFormat, Match, PeriodCandidate, PeriodParams, PeriodSearch,
 };
 use sa_jobs::{JobHandle, JobOutcome};
+
+mod decoder;
 
 /// Raster texture key: width, columns, rows, first row, offset, order (code group or 0),
 /// palette, stream generation, search generation (the selection is an overlay).
@@ -188,6 +194,24 @@ pub struct BitWin {
     error: Option<String>,
     tex: Option<TextureHandle>,
     tex_key: Option<TexKey>,
+    /// Decoder panel (D-33): shown, settings, the decoding shown and its key, the running
+    /// job and its key, Auto.
+    show_decode: bool,
+    dec_params: AsyncParams,
+    decoded: Option<Arc<decoder::Decoded>>,
+    dec_key: Option<decoder::DecodeKey>,
+    decode_job: Option<JobHandle<AsyncDecode>>,
+    dec_job_key: Option<decoder::DecodeKey>,
+    auto_job: Option<decoder::AutoJob>,
+    auto_note: Option<String>,
+    /// Frame highlighted in the text, the text cursor of the last frame.
+    dec_hl: Option<usize>,
+    dec_cursor: Option<usize>,
+    /// Stream bit under the raster pointer and the visible raster rows (last frame).
+    hover_bit: Option<usize>,
+    raster_rows: usize,
+    /// Decoded text the user asked to save ([`BitWin::take_save_request`]).
+    save_request: Option<String>,
 }
 
 impl std::fmt::Debug for BitWin {
@@ -253,6 +277,12 @@ pub struct BitsState {
     pub level: f64,
     #[serde(default)]
     pub show_find: bool,
+    /// Decoder panel shown (D-33).
+    #[serde(default)]
+    pub show_decode: bool,
+    /// Decoder settings (D-33).
+    #[serde(default)]
+    pub decoder: AsyncParams,
 }
 
 impl BitWin {
@@ -300,6 +330,19 @@ impl BitWin {
             error: None,
             tex: None,
             tex_key: None,
+            show_decode: false,
+            dec_params: AsyncParams::default(),
+            decoded: None,
+            dec_key: None,
+            decode_job: None,
+            dec_job_key: None,
+            auto_job: None,
+            auto_note: None,
+            dec_hl: None,
+            dec_cursor: None,
+            hover_bit: None,
+            raster_rows: 1,
+            save_request: None,
         };
         w.restart_stream();
         w
@@ -339,6 +382,8 @@ impl BitWin {
             max_period: self.max_period,
             level: self.level,
             show_find: self.show_find,
+            show_decode: self.show_decode,
+            decoder: self.dec_params,
         }
     }
 
@@ -370,6 +415,8 @@ impl BitWin {
         self.max_period = st.max_period;
         self.level = st.level.clamp(0.0, 100.0);
         self.show_find = st.show_find;
+        self.show_decode = st.show_decode;
+        self.dec_params = st.decoder;
         if restream {
             self.restart_stream();
         } else {
@@ -388,10 +435,14 @@ impl BitWin {
             && self.period_job.is_none()
             && self.search_job.is_none()
             && !self.search_pending
+            && self.decode_job.is_none()
+            && self.auto_job.is_none()
+            && !self.decode_wanted()
     }
 
     /// Screenshot mode settings (`width`, `pattern`, `errors`, `cell`, `cell_h`, `grid`,
-    /// `reverse`, `code`, `view`, `offset`, `palette`, `find`).
+    /// `reverse`, `code`, `view`, `offset`, `palette`, `find`, `decode`, `decode_code`
+    /// (ita2 / ascii7 / ascii8), `decode_stop` (1 / 1.5 / 2)).
     pub fn apply_kv(&mut self, k: &str, v: &str) {
         let on = matches!(v, "1" | "on" | "true" | "yes");
         match k {
@@ -434,6 +485,22 @@ impl BitWin {
                 }
             }
             "find" => self.show_find = on,
+            "decode" => {
+                self.show_decode = on;
+                self.poll();
+            }
+            "decode_code" => {
+                if let Some(c) = AsyncCode::parse(v) {
+                    self.dec_params.code = c;
+                    self.poll();
+                }
+            }
+            "decode_stop" => {
+                if let Some(st) = StopBits::parse(v) {
+                    self.dec_params.stop = st;
+                    self.poll();
+                }
+            }
             _ => eprintln!("unknown bit viewer key '{k}'"),
         }
     }
@@ -450,10 +517,29 @@ impl BitWin {
     }
 
     /// Keys of [`BitWin::apply_kv`].
-    pub const KV_KEYS: [&'static str; 12] = [
-        "width", "pattern", "errors", "cell", "cell_h", "grid", "reverse", "code", "view",
-        "offset", "palette", "find",
+    pub const KV_KEYS: [&'static str; 15] = [
+        "width",
+        "pattern",
+        "errors",
+        "cell",
+        "cell_h",
+        "grid",
+        "reverse",
+        "code",
+        "view",
+        "offset",
+        "palette",
+        "find",
+        "decode",
+        "decode_code",
+        "decode_stop",
     ];
+
+    /// The Decoder panel needs a decoding it has neither got nor started.
+    fn decode_wanted(&self) -> bool {
+        let key = Some((self.stream_gen, self.dec_params));
+        self.show_decode && self.stream.is_some() && self.dec_key != key && self.dec_job_key != key
+    }
 
     /// Transform in the background (after Invert / Differential / a new format); the period
     /// search follows.
@@ -589,6 +675,7 @@ impl BitWin {
             }
             self.found_gen += 1;
         }
+        self.poll_decode();
     }
 
     /// Stream position of the cell at display row `row` (absolute), column `col`
@@ -627,6 +714,10 @@ impl BitWin {
         self.sync_row(ui);
         if self.show_find {
             self.find_panel(ui);
+        }
+        if self.show_decode {
+            self.poll_decode();
+            self.decode_panel(ui);
         }
         let Some(st) = &self.stream else {
             ui.label(RichText::new("preparing the stream…").weak());
@@ -690,6 +781,9 @@ impl BitWin {
             ui.separator();
             ui.toggle_value(&mut self.show_find, "Find period…")
                 .on_hover_text("Period search: candidates, score plot, Min / Max / Level");
+            ui.toggle_value(&mut self.show_decode, "Decoder…").on_hover_text(
+                "Asynchronous character decoder: ITA-2 (Baudot) or ASCII with start / stop bits",
+            );
             if self.stream_job.is_some() || self.period_job.is_some() {
                 ui.spinner();
             }
@@ -1152,6 +1246,7 @@ impl BitWin {
         );
         let (cw, ch) = (self.cell.max(1) as f32, self.cell_h.max(1) as f32);
         let rows = ((rect.height() / ch) as usize).max(1);
+        self.raster_rows = rows;
         let cols = ((rect.width() / cw) as usize).min(w).max(1);
         self.first_row = self.first_row.min(total_rows.saturating_sub(1));
         if resp.hovered() {
@@ -1176,6 +1271,7 @@ impl BitWin {
             self.bit_at(len, self.first_row + r, c)
                 .map(|k| (k, self.first_row + r, c))
         });
+        self.hover_bit = hover_bit.map(|h| h.0);
         // Selection: drag from one bit to another; a click clears it.
         // The anchor is the bit under the press, not where egui recognises the drag (a few
         // px later; far off on a fast move).

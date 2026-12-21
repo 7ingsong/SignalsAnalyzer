@@ -499,6 +499,29 @@ sa bits view bits.txt --width 15 --show hex --offset 1
 `bits search` finds a sync word with an error tolerance. The input format (`--format
 text|hex|bytes`) is guessed if not given.
 
+```sh
+sa bits decode bits.txt                               # ITA-2, 1.5 stop bits (default)
+sa bits decode bits.txt --auto                        # rank the setups, decode with the best
+sa bits decode bits.txt --code ascii7 --parity even --stop 1 --invert
+sa bits decode bits.txt --auto --json                 # text, statistics, characters
+```
+
+`bits decode` (D-33) is the asynchronous character decoder of the viewer's Decoder panel:
+start bit, `--code ita2|ascii7|ascii8` (5 / 7 / 8 data bits, LSB first; `--msb-first`),
+`--parity none|even|odd|mark|space` (ASCII), `--stop 1|1.5|2`, `--invert` (start bit 1).
+ITA-2 keeps the LTRS / FIGS shift state (`--figures ita2|us`: international or US-TTY
+figures; `--unshift-on-space`); CR / LF become line breaks, BELL / WRU print as `<BEL>` /
+`<WRU>`, codes without a printable form as `·`. The framer resynchronises on every start-bit
+edge. A frame whose stop bit is not mark (framing error) or whose parity is wrong prints as
+`�`; the summary line gives characters, errors, % (framing / parity) and the stop length
+measured between back-to-back characters. `--auto` tries code × parity × polarity (stop from
+the measured spacing; order and figures as given), prints the five best setups with their
+errors and decodes with the best (an error if none frames a character). `--positions` lists
+each character's start-bit index, data bits and text instead of the text. JSON: `setup`,
+`params`, `characters`, `errors`, `framing_errors`, `parity_errors`, `error_rate` (%),
+`mean_stop`, `text`, `chars[]` (`start`, `bits`, `value`, `error`, `text_start`, `text_len`
+in characters) and with `--auto` `auto.candidates[]`.
+
 ## OFDM
 
 ```sh

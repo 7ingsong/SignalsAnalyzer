@@ -177,7 +177,8 @@ struct Args {
     /// open); bits width, pattern,
     /// errors, cell (Zoom X px), cell_h (Zoom Y px), grid=0|1, reverse=1, code=5|7|8,
     /// view=bits|hex|text, offset (bit slip), palette=grey|amber|ocean|paper, find=1 (the
-    /// Find period panel); ofdm tab=findct|adp|calck|channels, auto=findct|adp|channels, min_br, max_br,
+    /// Find period panel), decode=1 (the Decoder panel), decode_code=ita2|ascii7|ascii8,
+    /// decode_stop=1|1.5|2; ofdm tab=findct|adp|calck|channels, auto=findct|adp|channels, min_br, max_br,
     /// symbols, klist=1, autocorrect=1 (Auto; blind without pilots), bin, relative (ignored:
     /// both boxes are shown), equalised=1 (the Equalised absolute constellation), each,
     /// start_plus, symbol, matrix=amp|phase|rel, survey=0|1, ct_start (Find CT start, samples

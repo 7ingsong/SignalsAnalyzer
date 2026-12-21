@@ -1043,6 +1043,174 @@ pub enum BitsCmd {
     View(BitsArgs),
     /// Search a sync word (0/1 or 0x… HEX) with up to --errors differences.
     Search(BitsArgs),
+    /// Asynchronous character decoder: ITA-2 (Baudot) or ASCII with start / stop bits
+    /// (D-33).
+    Decode(DecodeArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct DecodeArgs {
+    /// Bit file: 0/1 text, HEX with x, or binary bytes (one bit per symbol).
+    file: PathBuf,
+    /// Code: ita2 (Baudot, 5 bits), ascii7, ascii8.
+    #[arg(long, default_value = "ita2")]
+    code: String,
+    /// Stop bits: 1, 1.5 or 2.
+    #[arg(long, default_value = "1.5")]
+    stop: String,
+    /// Parity (ASCII): none, even, odd, mark, space.
+    #[arg(long, default_value = "none")]
+    parity: String,
+    /// Inverted polarity (start bit 1).
+    #[arg(long)]
+    invert: bool,
+    /// Data bits MSB first (default LSB first).
+    #[arg(long)]
+    msb_first: bool,
+    /// ITA-2 figures table: ita2 (international) or us (US-TTY).
+    #[arg(long, default_value = "ita2")]
+    figures: String,
+    /// ITA-2: a space in FIGS returns to LTRS.
+    #[arg(long)]
+    unshift_on_space: bool,
+    /// Detect code, stop bits, parity and polarity (ranked by framing errors); --msb-first,
+    /// --figures and --unshift-on-space are kept.
+    #[arg(long)]
+    auto: bool,
+    /// Input format: text (0/1), hex (x-separated), bytes (binary); default: guessed.
+    #[arg(long)]
+    format: Option<String>,
+    /// Print the start bit index of every character (text mode).
+    #[arg(long)]
+    positions: bool,
+    /// Print the result as JSON (text, statistics, characters, auto-detect ranking).
+    #[arg(long)]
+    json: bool,
+}
+
+/// Bits of a bit file (`--format` or guessed).
+fn read_bit_file(
+    file: &PathBuf,
+    format: Option<&str>,
+) -> Result<(Vec<u8>, bitview::BitFileFormat)> {
+    let data = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+    let fmt = match format {
+        None => bitview::guess_format(&data),
+        Some("text" | "bin" | "01") => bitview::BitFileFormat::Text,
+        Some("hex") => bitview::BitFileFormat::Hex,
+        Some("bytes" | "binary" | "raw") => bitview::BitFileFormat::Bytes,
+        Some(f) => bail!("bad --format '{f}' (text, hex, bytes)"),
+    };
+    Ok((bitview::parse_bits(&data, fmt), fmt))
+}
+
+/// `sa bits decode` (D-33).
+pub fn run_bits_decode(a: &DecodeArgs, out: &mut impl Write) -> Result<()> {
+    use sa_analysis::fsk::async_decode::{
+        self as ad, AsyncCode, AsyncParams, Figures, Parity, StopBits,
+    };
+    let (bits, fmt) = read_bit_file(&a.file, a.format.as_deref())?;
+    let mut p = AsyncParams {
+        code: AsyncCode::parse(&a.code)
+            .with_context(|| format!("bad --code '{}' (ita2, ascii7, ascii8)", a.code))?,
+        stop: StopBits::parse(&a.stop)
+            .with_context(|| format!("bad --stop '{}' (1, 1.5, 2)", a.stop))?,
+        parity: Parity::parse(&a.parity).with_context(|| {
+            format!("bad --parity '{}' (none, even, odd, mark, space)", a.parity)
+        })?,
+        invert: a.invert,
+        msb_first: a.msb_first,
+        figures: match a.figures.to_ascii_lowercase().as_str() {
+            "ita2" | "ita-2" => Figures::Ita2,
+            "us" | "ustty" | "us-tty" => Figures::UsTty,
+            f => bail!("bad --figures '{f}' (ita2, us)"),
+        },
+        unshift_on_space: a.unshift_on_space,
+    };
+    let none = &sa_dsp::progress::no_progress;
+    let auto = if a.auto {
+        let r = ad::auto_detect(&bits, &p, none).unwrap_or_else(|| unreachable!("not cancelled"));
+        let best = r.best().with_context(|| {
+            format!(
+                "auto: no asynchronous character found in {} bits",
+                bits.len()
+            )
+        })?;
+        p = best.params;
+        Some(r)
+    } else {
+        None
+    };
+    let d = ad::decode(&bits, &p);
+    if a.json {
+        let v = serde_json::json!({
+            "bits": bits.len(),
+            "format": format!("{fmt:?}"),
+            "setup": p.label(),
+            "params": p,
+            "characters": d.chars.len(),
+            "errors": d.errors(),
+            "framing_errors": d.framing_errors,
+            "parity_errors": d.parity_errors,
+            "error_rate": d.error_rate(),
+            "mean_stop": d.mean_stop,
+            "text": d.text,
+            "chars": d.chars.iter().map(|c| serde_json::json!({
+                "start": c.start, "bits": c.bits, "value": c.value, "error": c.error,
+                "text_start": c.text_start, "text_len": c.text_len,
+            })).collect::<Vec<_>>(),
+            "auto": auto.as_ref().map(|r| serde_json::json!({
+                "bits_used": r.bits_used,
+                "candidates": r.candidates.iter().take(10).map(|c| serde_json::json!({
+                    "setup": c.params.label(), "params": c.params, "frames": c.frames,
+                    "errors": c.errors, "error_rate": c.error_rate,
+                })).collect::<Vec<_>>(),
+            })),
+        });
+        writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+        return Ok(());
+    }
+    writeln!(out, "{} bits ({fmt:?})", bits.len())?;
+    if let Some(r) = &auto {
+        writeln!(out, "Auto (first {} bits):", r.bits_used)?;
+        writeln!(out, "  setup                      chars  errors       %")?;
+        for c in r.candidates.iter().take(5) {
+            writeln!(
+                out,
+                "  {:<24} {:>7} {:>7} {:>7.1}",
+                c.params.label(),
+                c.frames,
+                c.errors,
+                c.error_rate
+            )?;
+        }
+    }
+    writeln!(out, "{}", d.summary())?;
+    writeln!(out, "---")?;
+    if a.positions {
+        let text: Vec<char> = d.text.chars().collect();
+        for c in &d.chars {
+            let t: String = text[c.text_start..c.text_start + c.text_len]
+                .iter()
+                .collect();
+            writeln!(
+                out,
+                "{:>8}  {:0w$b}  {}{}",
+                c.start,
+                c.value,
+                t.escape_debug(),
+                match c.error {
+                    Some(ad::CharError::Framing) => "  framing error",
+                    Some(ad::CharError::Parity) => "  parity error",
+                    None => "",
+                },
+                w = p.code.data_bits()
+            )?;
+        }
+    } else {
+        writeln!(out, "{}", d.text)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Args)]
@@ -1107,16 +1275,10 @@ pub fn run_bits(c: &BitsCmd, out: &mut impl Write) -> Result<()> {
     let (a, search) = match c {
         BitsCmd::View(a) => (a, false),
         BitsCmd::Search(a) => (a, true),
+        BitsCmd::Decode(a) => return run_bits_decode(a, out),
     };
-    let data = std::fs::read(&a.file).with_context(|| format!("reading {}", a.file.display()))?;
-    let fmt = match a.format.as_deref() {
-        None => bitview::guess_format(&data),
-        Some("text" | "bin" | "01") => bitview::BitFileFormat::Text,
-        Some("hex") => bitview::BitFileFormat::Hex,
-        Some("bytes" | "binary" | "raw") => bitview::BitFileFormat::Bytes,
-        Some(f) => bail!("bad --format '{f}' (text, hex, bytes)"),
-    };
-    let bits = bitview::transform(&bitview::parse_bits(&data, fmt), a.invert, a.differential);
+    let (raw, fmt) = read_bit_file(&a.file, a.format.as_deref())?;
+    let bits = bitview::transform(&raw, a.invert, a.differential);
     let params = bitview::PeriodParams {
         min: a.min_period.max(2),
         max: a

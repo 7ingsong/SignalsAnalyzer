@@ -3409,6 +3409,7 @@ impl SaApp {
                 }
             }
         }
+        let mut text_saves = Vec::new();
         for (k, w) in self.bitwins.iter_mut().enumerate() {
             let mut open = w.open;
             let resp = self.mdi.show(
@@ -3432,8 +3433,12 @@ impl SaApp {
                 );
             }
             w.open = open;
+            text_saves.extend(w.take_save_request());
         }
         self.bitwins.retain(|w| w.open);
+        for t in text_saves {
+            self.save_text(t);
+        }
         // Screenshot mode: the bit viewer of the newest demodulator once it has bits.
         if self.startup_bits
             && let Some(w) = self.fsks.last_mut()
@@ -3466,6 +3471,19 @@ impl SaApp {
             return;
         };
         self.write_export(&path, &data);
+    }
+
+    /// Save the decoded text of a bit viewer (D-33) to a file chosen by the user; never over
+    /// a source file.
+    fn save_text(&mut self, text: String) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Save decoded text")
+            .set_file_name("decoded.txt")
+            .save_file()
+        else {
+            return;
+        };
+        self.write_export(&path, text.as_bytes());
     }
 
     /// `path` is one of the source files of the open documents (G-2: never written).

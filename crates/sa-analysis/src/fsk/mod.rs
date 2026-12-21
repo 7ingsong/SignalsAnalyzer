@@ -13,8 +13,10 @@
 //! * [`shape`]: h / B·T of GMSK, MSK, GFSK (D-31).
 //! * [`vmw`]: VMW raster and period alignment (V-1…V-5).
 //! * [`bitview`]: bit stream viewer analysis — period and sync word search (D-30).
+//! * [`async_decode`]: asynchronous character decoder, ITA-2 / ASCII (D-33).
 
 pub mod aof;
+pub mod async_decode;
 pub mod bitview;
 pub mod demod;
 pub mod histogram;
