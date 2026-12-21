@@ -157,6 +157,9 @@ mod u38_tests;
 mod u38t_tester_tests;
 #[cfg(all(test, unix))]
 mod u39_tests;
+/// Tester's U-39 tests: numeric controls in real windows (drag option, wheel, keys).
+#[cfg(test)]
+mod u39t_tester_tests;
 #[cfg(all(test, unix))]
 mod u7_tests;
 #[cfg(test)]

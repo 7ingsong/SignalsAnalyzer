@@ -5854,6 +5854,9 @@ mod o8_tests;
 /// Tester's U-11 tests (keys, zoom, bin numbers on `sa gen` OFDM signals).
 #[cfg(test)]
 mod u11_tester_tests;
+/// Tester's U-39 tests: Virtual shift / Symbol NumDrags, keys vs. the tab's shortcuts.
+#[cfg(test)]
+mod u39t_tester_tests;
 
 /// Sync to pilot on a data channel, Auto from an alias, Reset to ADP shift, the shift warning
 /// and a long status line (O-33 / O-36 / O-31).
