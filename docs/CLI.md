@@ -554,15 +554,18 @@ sa ofdm calc --shift 200 --br 120 --n 12
   pilots (or the service symbols), starting from that offset, and prints the correction. The
   rotation is known only modulo Br/N (and the two pilot models differ by Br·frac(K·b)), so
   the alias and pilot model nearest the reference are taken — ADP's offset whenever ADP ran
-  (no `--timing`, `--offset` or `--ls`), else the given `--offset` — and a result farther than
-  3× ADP's uncertainty (k = 2; at least 5 % of the spacing; without ADP 5 % of the spacing)
+  (unless `--timing`, `--offset` and `--ls` are all given), else the given `--offset`;
+  `--reference offset` makes the given `--offset` the reference also when ADP ran (for an ADP
+  offset on a wrong branch: give the right shift) — and a result farther than 3× ADP's
+  uncertainty (k = 2; at least 5 % of the spacing; for the given offset 5 % of the spacing)
   from it is refused as an alias and the offset kept (JSON `auto`, with `reference_hz`); from
-  a given `--offset` beyond that bound whose own correction is refused, the channels are
-  analysed again at ADP's offset first (`restarted_from_hz`). `--blind-auto` uses the same
-  reference. `--sync BIN` is the Channels tab's Sync to pilot: a pilot or coherent bin syncs
-  to itself, a data channel to the nearest fixed pilot (blind without pilots), with the same
-  reference and bound; a bin that is not coherent changes nothing (JSON `sync`: `bin`,
-  `synced_bin`, `blind`, `applied`, `offset_suggested_hz`, `reference_hz`, `bound_hz`). `--symbol K` prints the FFT spectrum of symbol K as the Channels tab shows
+  a given `--offset` beyond that bound the channels are analysed again at ADP's offset first
+  (`restarted_from_hz`). `--blind-auto` uses the same reference and restart. `--sync BIN` is
+  the Channels tab's Sync to pilot: a pilot syncs to itself, a data channel to the nearest
+  fixed pilot (blind without pilots), with the same reference and bound; a coherent tone
+  outside the channels syncs to itself wherever it lies, not guarded (`off_grid`); a bin
+  that is not coherent changes nothing (JSON `sync`: `bin`, `synced_bin`, `off_grid`,
+  `blind`, `applied`, `offset_suggested_hz`, `reference_hz`, `bound_hz`). `--symbol K` prints the FFT spectrum of symbol K as the Channels tab shows
   it (dB re its strongest bin over the analysed bins; JSON `symbol_spectrum`): a symbol whose
   tones lie at least 0.2 bin off the channel grid (an end section of a modem on another
   frequency grid) is shown on its own grid and timing, the virtual shift and the window

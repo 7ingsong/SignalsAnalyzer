@@ -59,7 +59,7 @@ fn sync_on_a_data_bin_uses_the_pilot() {
     let a = at(&pr, REFERENCE);
     assert_eq!(a.channel_bins.len(), 73, "{:?}", a.channel_bins);
     assert_eq!(a.pilots.iter().map(|p| p.bin).collect::<Vec<_>>(), [81]);
-    assert_eq!(a.sync_source(81), SyncSource::Bin(81));
+    assert_eq!(a.sync_source(81), SyncSource::Pilot(81));
     for b in [33, 35, 40, 50] {
         assert_eq!(
             a.sync_source(b),
@@ -71,13 +71,14 @@ fn sync_on_a_data_bin_uses_the_pilot() {
     assert!(a.sync_to_pilot_near(40, Some(REFERENCE)).is_none());
     assert!(a.bin_coherence(40).unwrap() < pilot_sync_threshold(a.nsym));
     // The scattered carrier is coherent at Br/3: the reason a data bin must not sync itself.
-    if let Some(s) = a.sync_to_pilot(33) {
-        assert!(
-            (s.offset_hz - TRUE_OFFSET).abs() > 1.0,
-            "bin 33 would sync to {}",
-            s.offset_hz
-        );
-    }
+    let s = a
+        .sync_to_pilot(33)
+        .expect("bin 33 is coherent every third symbol");
+    assert!(
+        (s.offset_hz - TRUE_OFFSET).abs() > 1.0,
+        "bin 33 would sync to {}",
+        s.offset_hz
+    );
     let s = a.sync_to_pilot_near(81, Some(REFERENCE)).unwrap();
     assert!(
         (s.offset_hz - TRUE_OFFSET).abs() < 0.05,
@@ -158,10 +159,13 @@ fn model_b_alias_is_resolved_by_the_reference() {
         plain.offset_hz, near.offset_hz
     );
     assert!((near.offset_hz - TRUE_OFFSET).abs() < 0.05);
-    // The plain correction stays on a branch the guard refuses.
-    if (plain.offset_hz - TRUE_OFFSET).abs() > 0.05 {
-        assert!((plain.offset_hz - REFERENCE).abs() > alias_bound(0.0, a.shift));
-    }
+    // The plain correction stays on the model-B branch, which the guard refuses.
+    assert!(
+        (plain.offset_hz - o).abs() < 0.05,
+        "plain {:+.4}",
+        plain.offset_hz
+    );
+    assert!((plain.offset_hz - REFERENCE).abs() > alias_bound(0.0, a.shift));
 }
 
 /// ADP's own offset as the reference: Sync / Auto at ADP's shift land within the bound.
@@ -192,4 +196,57 @@ fn adp_reference_on_the_generated_signal() {
         "{:+.4}",
         s.offset_hz
     );
+}
+
+/// A weak coherent tone beside the channels (bin 83 of the channel grid, 5 Hz beyond it: a
+/// neighbour transmission) is a bin of its own for Sync to pilot: it syncs to its own rotation, which lies
+/// 5 Hz from the reference (beyond the bound: not an alias of the pilot, the caller applies it
+/// with a note).
+#[test]
+fn off_grid_tone_syncs_to_itself() {
+    let mut p = OfdmParams::hf_modem_like(9600.0).with_duration(16.0);
+    p.burst = None;
+    p.offset_hz = TRUE_OFFSET;
+    p.amp = 0.2;
+    p.seed = 5;
+    let mut x = sa_gen::ofdm(&p);
+    let f = 83.0 * 37.5 + TRUE_OFFSET + 5.0;
+    if let sa_core::Samples::Real(v) = &mut x {
+        let v = std::sync::Arc::make_mut(v);
+        for (n, y) in v.iter_mut().enumerate() {
+            *y += (0.0015 * (std::f64::consts::TAU * f * n as f64 / 9600.0).cos()) as f32;
+        }
+    } else {
+        panic!("real output expected");
+    }
+    let x = add_awgn(&x, 25.0, 17);
+    let pr = ofdm::prepare(
+        &Signal::new(x, 9600.0, "hf"),
+        &Selection::default(),
+        &no_progress,
+    )
+    .unwrap();
+    let a = at(&pr, REFERENCE);
+    eprintln!(
+        "stored {}…{}, channels {:?}…{:?}",
+        a.bin_lo,
+        a.bin_lo + a.nbins as i64 - 1,
+        a.channel_bins.first(),
+        a.channel_bins.last()
+    );
+    // Weak (about 27 dB below a channel, near the noise of a bin): not a channel, not a pilot — a tone of its own.
+    assert!(
+        a.channel_bins.binary_search(&83).is_err(),
+        "{:?}",
+        a.channel_bins
+    );
+    assert!(!a.is_pilot_like(83));
+    assert_eq!(a.sync_source(83), SyncSource::Tone(83));
+    let s = a.sync_to_tone(83).expect("coherent tone");
+    assert!(
+        (s.offset_hz - (TRUE_OFFSET + 5.0)).abs() < 0.05,
+        "tone sync {:+.4}",
+        s.offset_hz
+    );
+    assert!((s.offset_hz - REFERENCE).abs() > alias_bound(0.0, a.shift));
 }

@@ -1893,19 +1893,27 @@ tabs:
     to the nearest fixed pilot instead and says so, e.g. `Synced to pilot bin 81 (bin 33 is a
     data channel): -0.1973 Hz, LS 320.0010`: the rotation of random data (or of a scattered
     pilot carrier, coherent only every third symbol) says nothing about the offset. Without
-    pilots a data channel syncs blind (below). A bin that is not coherent changes nothing
-    (`bin N is not coherent …`). A pilot's rotation gives the offset only modulo Br, and the
+    pilots a data channel syncs blind (below). A coherent tone outside the channels (a weak
+    preamble tone, a neighbour transmission) syncs to itself wherever it lies, with a note
+    when it is off the channels' grid. A bin that is not coherent changes nothing (`bin N is
+    not coherent …`). A pilot's rotation gives the offset only modulo Br, and the
     two pilot models differ by a few hertz (7.5 Hz for a K = 1/4 modem's pilot on bin 81), so
     Sync and Auto take the alias nearest ADP's offset and refuse a result farther than
     max(3 × ADP's uncertainty, 5 % of the spacing) from it (`… refused — … off ADP's …; kept
-    …`). From a shift that far off, Auto first analyses the channels again at ADP's shift and
-    then corrects. While the virtual shift is that far off ADP's an amber line warns that
-    the channels, pilots and constellations may be wrong (with the channel and pilot counts
-    when they differ from those at ADP's shift). **Reset to ADP shift** puts ADP's shift and
-    LS back and analyses again. Without an ADP result for the LU / LG in use there is no
-    reference: no guard, and Reset is disabled. The status line at the top is cut to the
+    …`). From a shift that far off, Auto always first analyses the channels again at the
+    reference's shift and then corrects. If ADP's offset itself is wrong (biased, or on
+    another branch of the grid — its uncertainty covers only the fine estimate), **type** the
+    right shift into Virtual shift: a typed shift becomes the reference (± 5 % of the
+    spacing) until the next ADP run, a new selection or Reset to ADP shift. While the virtual
+    shift is that far off the reference an amber line warns that the channels, pilots and
+    constellations may be wrong, naming the reference (`reference: ADP` or `reference:
+    typed`; with the channel and pilot counts when they differ from those at its shift).
+    **Reset to ADP shift** puts ADP's shift and LS back, makes ADP the reference again and
+    analyses again. Without an ADP result for the LU / LG in use and no typed shift there is
+    no reference: no guard, and Reset is disabled. The status line at the top is cut to the
     window's width; hover over it for the whole text. CLI: `sa ofdm channels --sync BIN`
-    (and `--auto`, which also comes back from a given `--offset` far off ADP's).
+    (and `--auto`, which also comes back from a given `--offset` far off ADP's;
+    `--reference offset` makes the given `--offset` the reference instead of ADP's).
   * **Bar colours**: as in SA, the bars alternate violet (odd bins) and cyan (even bins), so
     a comb of tones on every other bin (an end section, pilots) is all one colour; the
     selected bin is red and pilots are yellow.

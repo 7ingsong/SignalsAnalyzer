@@ -163,9 +163,10 @@ fn adp_weak_and_no_triangle() {
 /// O-36 `channels --auto` on a DRM-like signal (pilots; Shift 41.667 Hz, true offset +3 Hz):
 /// from ADP's offset the correction is tiny; from a given --offset (ADP ran: no --timing / --ls)
 /// the alias nearest ADP's offset is taken — +3 Hz from 3.4 and from −1.5 Hz (O-33: a shift
-/// left on an alias comes back); without ADP (--timing and --ls given) the reference is the
-/// given offset ± 5 % of the spacing (2.083 Hz), and a correction to +3 Hz from +8 Hz is refused
-/// and the given offset kept.
+/// left on an alias comes back; from −1.5 Hz, beyond the bound, after a new analysis at ADP's
+/// offset); `--reference offset` makes the given offset the reference; without ADP (--timing
+/// and --ls given) the reference is the given offset ± 5 % of the spacing (2.083 Hz), and a
+/// correction to +3 Hz from +8 Hz is refused and the given offset kept.
 #[test]
 fn channels_auto_bound_golden() {
     let d = dir("auto");
@@ -202,15 +203,30 @@ fn channels_auto_bound_golden() {
             "{a}"
         );
         assert_eq!(a["reference_hz"].as_f64().unwrap(), adp_offset, "{a}");
-        assert!(
-            (a["offset_before_hz"].as_f64().unwrap() - given.parse::<f64>().unwrap()).abs() < 1e-9,
-            "{a}"
-        );
+        // 3.4 is within the bound of ADP's offset: the correction starts from it; −1.5 is
+        // beyond it: the channels are analysed again at ADP's offset first.
+        let g = given.parse::<f64>().unwrap();
+        if given == "3.4" {
+            assert!(
+                (a["offset_before_hz"].as_f64().unwrap() - g).abs() < 1e-9,
+                "{a}"
+            );
+            assert!(a["restarted_from_hz"].is_null(), "{a}");
+        } else {
+            assert_eq!(a["offset_before_hz"].as_f64().unwrap(), adp_offset, "{a}");
+            assert_eq!(a["restarted_from_hz"].as_f64().unwrap(), g, "{a}");
+        }
         assert!(
             (a["offset_suggested_hz"].as_f64().unwrap() - 3.0).abs() < 0.02,
             "{given}: {a}"
         );
     }
+    // --reference offset: the given offset is the reference also when ADP ran.
+    let v = run(&["--offset=-1.5", "--reference", "offset"]);
+    let a = &v["auto"];
+    assert_eq!(a["applied"], false, "{a}");
+    assert_eq!(a["reference_hz"].as_f64().unwrap(), -1.5, "{a}");
+    assert!(a["restarted_from_hz"].is_null(), "{a}");
     // No ADP: the given offset is the reference.
     let fixed = ["--timing", timing.as_str(), "--ls", ls.as_str()];
     let v = run(&[&fixed[..], &["--offset=3.4"]].concat());

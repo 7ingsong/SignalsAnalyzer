@@ -427,6 +427,9 @@ pub struct OfdmWin {
     /// (channels, pilots) of the last channel result at a virtual shift within the alias bound
     /// of ADP's (O-33: the warning of a shift off the grid names a changed layout).
     ref_layout: Option<(usize, usize)>,
+    /// A virtual shift the user typed: the reference of Sync / Auto instead of ADP's (O-33),
+    /// until the next ADP result, a new selection or Reset to ADP shift.
+    typed_ref: Option<f64>,
     /// Start the channel analysis from the triangle (LU marker) once the map of the current
     /// key is ready (screenshot mode, as a double-click on the candidate).
     ch_from_tri: bool,
@@ -545,11 +548,26 @@ fn auto_is_blind(a: &ChannelAnalysis) -> bool {
 
 /// Reference of the virtual shift for Sync to pilot / Auto (O-33 / O-36 / O-42): ADP's offset
 /// for the analysed LU / LG and the alias bound around it ([`alias_bound`]: 3× ADP's k = 2
-/// uncertainty, at least 5 % of the spacing).
+/// uncertainty, at least 5 % of the spacing); or a shift the user typed (ADP biased or on a
+/// wrong lattice branch: its uncertainty covers only the fine estimate) ± 5 % of the spacing,
+/// until the next ADP run or Reset to ADP shift.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ShiftRef {
     offset_hz: f64,
     bound_hz: f64,
+    /// The reference is a typed shift (else ADP's).
+    typed: bool,
+}
+
+impl ShiftRef {
+    /// Name of the reference in the status line / warning.
+    fn name(&self) -> &'static str {
+        if self.typed {
+            "the typed shift"
+        } else {
+            "ADP's"
+        }
+    }
 }
 
 impl ShiftRef {
@@ -579,9 +597,14 @@ fn guard_fix(s: PilotSync, what: String, rf: Option<ShiftRef>, a: &ChannelAnalys
     {
         return Fix::Refused(format!(
             "{what}: correction {:+.4} Hz refused — the shift {:+.4} Hz would lie {d:+.2} Hz off \
-             ADP's {:+.4} Hz (beyond ±{:.3} Hz; the rotation is known only modulo Br, so this \
+             {} {:+.4} Hz (beyond ±{:.3} Hz; the rotation is known only modulo Br, so this \
              is an alias); kept {:+.4} Hz",
-            s.residual_hz, s.offset_hz, r.offset_hz, r.bound_hz, a.params.offset_hz
+            s.residual_hz,
+            s.offset_hz,
+            r.name(),
+            r.offset_hz,
+            r.bound_hz,
+            a.params.offset_hz
         ));
     }
     Fix::Apply(s, what)
@@ -643,18 +666,40 @@ fn sync_fix(a: &ChannelAnalysis, b: i64, rf: Option<ShiftRef>) -> Fix {
                 "Sync to pilot: the pilot in bin {pilot} has too few symbols; offset unchanged"
             )),
         },
-        SyncSource::Bin(b) => match a.sync_to_pilot_near(b, reference) {
-            Some(s) => guard_fix(s, "Synced".to_string(), rf, a),
-            None => {
-                let c = a.bin_coherence(b).unwrap_or(0.0);
-                let t = pilot_sync_threshold(a.nsym);
-                Fix::Refused(format!(
-                    "Sync to pilot: bin {b} is not coherent (peak coherence {c:.2} < {t:.2}): \
-                     not a pilot or a tone; offset unchanged"
-                ))
+        // A coherent tone off the channels (a preamble tone, a neighbour transmission) may
+        // lie anywhere: its own rotation (the smallest residual), not guarded, with a note.
+        SyncSource::Tone(b) => match a.sync_to_tone(b) {
+            Some(s) => {
+                let what = match rf.and_then(|r| r.off_by(s.offset_hz).map(|d| (r, d))) {
+                    Some((r, d)) => format!(
+                        "Synced (bin {b}, {d:+.2} Hz off {} {:+.4} Hz: this tone is not on \
+                             the channels' grid)",
+                        r.name(),
+                        r.offset_hz
+                    ),
+                    None => "Synced".to_string(),
+                };
+                Fix::Apply(s, what)
             }
+            None => incoherent(a, b),
+        },
+        SyncSource::Pilot(b) => match a.sync_to_pilot_near(b, reference) {
+            Some(s) => guard_fix(s, "Synced".to_string(), rf, a),
+            None => incoherent(a, b),
         },
     }
+}
+
+/// Status of a Sync to pilot on a bin that is not coherent (the threshold for its number of
+/// values, as [`ChannelAnalysis::sync_to_pilot_near`] tests it).
+fn incoherent(a: &ChannelAnalysis, b: i64) -> Fix {
+    let n = a.channel(b).len();
+    let c = a.bin_coherence(b).unwrap_or(0.0);
+    let t = pilot_sync_threshold(n);
+    Fix::Refused(format!(
+        "Sync to pilot: bin {b} is not coherent (peak coherence {c:.2} < {t:.2}): not a pilot \
+         or a tone; offset unchanged"
+    ))
 }
 
 /// [`ofdm::analyze_channels`] on the symbols from sample `from` on (O-8): the analysis runs on
@@ -801,6 +846,7 @@ impl OfdmWin {
             k_auto: false,
             auto_correct_once: false,
             ref_layout: None,
+            typed_ref: None,
             ch_from_tri: false,
             calc_shift: 0.0,
             calc_br: 0.0,
@@ -949,6 +995,8 @@ impl OfdmWin {
         self.calc_n = st.calc_n.max(1);
         self.chp = st.chp;
         self.chp_from_adp = None;
+        self.typed_ref = None;
+        self.ref_layout = None;
         self.cur_symbol = st.cur_symbol;
         self.sel_bin = st.sel_bin;
         self.relative = st.relative;
@@ -1193,18 +1241,34 @@ impl OfdmWin {
     }
 
     /// Reference of the virtual shift for Sync to pilot / Auto of analysis `a` (O-33 / O-36):
-    /// the current ADP result's offset, when it is for the analysed LU / LG.
+    /// a typed shift ± 5 % of the spacing, else the current ADP result's offset when it is for
+    /// the analysed LU / LG.
     fn shift_ref(&self, a: &ChannelAnalysis) -> Option<ShiftRef> {
+        if let Some(t) = self.typed_ref.filter(|t| t.is_finite()) {
+            return Some(ShiftRef {
+                offset_hz: t,
+                bound_hz: alias_bound(0.0, a.shift),
+                typed: true,
+            });
+        }
         let r = self.adp_current()?;
         (r.lu == a.params.lu && r.lg == a.params.lg && r.offset_hz.is_finite()).then(|| ShiftRef {
             offset_hz: r.offset_hz,
             bound_hz: alias_bound(r.offset_unc_hz, a.shift),
+            typed: false,
         })
     }
 
+    /// The user typed virtual shift `hz` (O-33): it becomes the reference of Sync / Auto.
+    fn note_typed_shift(&mut self, hz: f64) {
+        self.typed_ref = Some(hz);
+        self.ref_layout = None;
+    }
+
     /// Reset to ADP shift (O-33): the virtual shift, LS, fractional LU and known symbol
-    /// rotation back to the current ADP result's, the rotation to 0, and analyse again (then
-    /// Auto once with `then_auto`). The other parameters (timing, backoff, symbols) stay.
+    /// rotation back to the current ADP result's, the rotation to 0, ADP the reference again
+    /// (a typed reference dropped), and analyse again (then Auto once with `then_auto`). The
+    /// other parameters (timing, backoff, symbols) stay.
     fn reset_to_adp_shift(&mut self, a: &ChannelAnalysis, then_auto: bool) -> bool {
         let Some(r) = self.adp_current().cloned() else {
             return false;
@@ -1214,6 +1278,29 @@ impl OfdmWin {
         q.ls = r.ls;
         q.lu_frac = Some(r.lu_frac);
         q.symbol_rotation = r.symbol_rotation;
+        q.rotation = 0.0;
+        if self.typed_ref.take().is_some() {
+            self.ref_layout = None;
+        }
+        self.chp = Some(q);
+        self.auto_correct_once = then_auto;
+        self.start_channels();
+        true
+    }
+
+    /// Analyse again at the reference's shift `r` (ADP's: as Reset to ADP shift; a typed one:
+    /// that shift with ADP's LS when there is an ADP result, the rotation 0), then Auto once
+    /// with `then_auto`.
+    fn restart_at_reference(&mut self, a: &ChannelAnalysis, r: ShiftRef, then_auto: bool) -> bool {
+        if !r.typed {
+            return self.reset_to_adp_shift(a, then_auto);
+        }
+        let mut q = a.params;
+        q.offset_hz = r.offset_hz;
+        if let Some(x) = self.adp_current().filter(|x| x.lu == q.lu && x.lg == q.lg) {
+            q.ls = x.ls;
+            q.lu_frac = Some(x.lu_frac);
+        }
         q.rotation = 0.0;
         self.chp = Some(q);
         self.auto_correct_once = then_auto;
@@ -1257,6 +1344,8 @@ impl OfdmWin {
         {
             self.adp = None;
             self.adp_key = None;
+            self.ref_layout = None;
+            self.typed_ref = None;
             // Channel parameters still as that ADP set them (the phase origin is set by every
             // channel run) are stale too: rebuilt from the candidate when needed. Edited ones
             // are the user's and stay.
@@ -1409,6 +1498,8 @@ impl OfdmWin {
         let p = ChannelParams::from_adp(&r, self.prep.as_ref().and_then(|pr| pr.band));
         self.chp = Some(p);
         self.chp_from_adp = Some(p);
+        self.ref_layout = None;
+        self.typed_ref = None;
         if self.cand.is_some_and(|c| c.lu == r.lu) {
             // LU marker on the rising side of the exact triangle.
             let m = r.timing - self.tri_start as f64 - (r.lg as f64 / 4.0).round();
@@ -1547,6 +1638,8 @@ impl OfdmWin {
                 self.review_start = 0;
                 self.prep = Some(p);
                 self.prep_gen += 1;
+                self.ref_layout = None;
+                self.typed_ref = None;
                 self.drop_stale_adp();
                 self.tri_cache = None;
                 self.apply_prefill();
@@ -3032,7 +3125,7 @@ impl OfdmWin {
             )
             .on_hover_text("FFT window start before the useful part (inside the CP)");
             ui.label("Virtual shift");
-            precise_value(
+            if precise_value(
                 ui,
                 egui::DragValue::new(&mut p.offset_hz)
                     .speed(0.01)
@@ -3041,8 +3134,14 @@ impl OfdmWin {
             )
             .on_hover_text(
                 "The signal is multiplied by e^(−j2π·f·t) before the FFT; not moved \
-                     physically (O-33). Adjust until the constellation stops rotating",
-            );
+                     physically (O-33). Adjust until the constellation stops rotating. A typed \
+                     shift becomes the reference of Sync to pilot / Auto instead of ADP's (when \
+                     ADP's offset is on a wrong branch) until Reset to ADP shift or a new ADP",
+            )
+            .changed()
+            {
+                self.note_typed_shift(p.offset_hz);
+            }
             if ui
                 .checkbox(&mut self.ch_from_sel, "From the start of the selection")
                 .on_hover_text(
@@ -3148,8 +3247,9 @@ impl OfdmWin {
                 } else {
                     "Stop the rotation of the selected pilot channel (a data channel syncs to the \
                      nearest pilot): its rotation becomes a virtual frequency correction, the \
-                     alias nearest ADP's shift; a bin that is not coherent changes nothing \
-                     (O-33)"
+                     alias nearest the reference (ADP's shift or a typed one); a coherent tone \
+                     off the channels syncs to itself wherever it lies; a bin that is not \
+                     coherent changes nothing (O-33)"
                 })
                 .on_disabled_hover_text(
                     "The selected bin is not analysed (a margin bin of the spectrum): select a \
@@ -3183,47 +3283,54 @@ impl OfdmWin {
                 } else {
                     "Frequency and LS from all pilots, or from the service symbols of every \
                      channel: stops the absolute constellations; the alias and pilot model \
-                     nearest ADP's shift (O-36). From a shift off ADP's, the channels are \
-                     analysed again at ADP's shift first"
+                     nearest the reference — ADP's shift, or a shift you typed (O-36). From a \
+                     shift off the reference, the channels are analysed again at its shift \
+                     first"
                 })
                 .clicked()
             {
-                match auto_fix(&a, rf) {
-                    Fix::Apply(s, what) => {
-                        let mut q = a.params;
-                        q.offset_hz = s.offset_hz;
-                        q.ls = s.ls;
-                        q.rotation = s.rotation;
-                        self.chp = Some(q);
-                        self.status = Some(sync_status(&what, &s));
-                        self.start_channels();
-                    }
-                    // From a shift off ADP's the channels, pilots and pilot model of this
-                    // analysis may be wrong: analyse again at ADP's shift, then Auto.
-                    other => match rf.and_then(|r| r.off_by(a.params.offset_hz).map(|d| (r, d))) {
-                        Some((r, d)) if self.reset_to_adp_shift(&a, true) => {
-                            self.status = Some(format!(
-                                "Auto: the virtual shift {:+.4} Hz is {d:+.2} Hz off ADP's \
-                                 {:+.4} Hz: analysing again from ADP's shift, then Auto",
-                                a.params.offset_hz, r.offset_hz
-                            ));
+                // From a shift beyond the reference's bound the channels, pilots and pilot
+                // model of this analysis may be wrong (and a fit on them may leave an LS
+                // error): analyse again at the reference's shift first, then Auto.
+                let off = rf.and_then(|r| r.off_by(a.params.offset_hz).map(|d| (r, d)));
+                if let Some((r, d)) = off
+                    && self.restart_at_reference(&a, r, true)
+                {
+                    self.status = Some(format!(
+                        "Auto: the virtual shift {:+.4} Hz is {d:+.2} Hz off {} {:+.4} Hz: \
+                         analysing again from that shift, then Auto",
+                        a.params.offset_hz,
+                        r.name(),
+                        r.offset_hz
+                    ));
+                } else {
+                    match auto_fix(&a, rf) {
+                        Fix::Apply(s, what) => {
+                            let mut q = a.params;
+                            q.offset_hz = s.offset_hz;
+                            q.ls = s.ls;
+                            q.rotation = s.rotation;
+                            self.chp = Some(q);
+                            self.status = Some(sync_status(&what, &s));
+                            self.start_channels();
                         }
-                        _ => match other {
-                            Fix::Refused(m) => self.status = Some(m),
-                            _ => {
-                                self.status = Some(if blind {
-                                    blind_refusal("Auto (blind)", "the data channels'")
-                                } else {
-                                    "Auto: no usable pilots".into()
-                                });
-                            }
-                        },
-                    },
+                        Fix::Refused(m) => self.status = Some(m),
+                        Fix::Nothing => {
+                            self.status = Some(if blind {
+                                blind_refusal("Auto (blind)", "the data channels'")
+                            } else {
+                                "Auto: no usable pilots".into()
+                            });
+                        }
+                    }
                 }
             }
-            let can_reset = rf.is_some_and(|r| {
-                r.offset_hz != a.params.offset_hz
-                    || self.adp_current().is_some_and(|x| x.ls != a.params.ls)
+            let can_reset = self.adp_current().is_some_and(|x| {
+                x.lu == a.params.lu
+                    && x.lg == a.params.lg
+                    && (self.typed_ref.is_some()
+                        || x.offset_hz != a.params.offset_hz
+                        || x.ls != a.params.ls)
             });
             if ui
                 .add_enabled(can_reset, egui::Button::new("Reset to ADP shift"))
@@ -3239,7 +3346,7 @@ impl OfdmWin {
             {
                 self.status = Some(format!(
                     "Reset to ADP shift {:+.4} Hz",
-                    rf.map_or(0.0, |r| r.offset_hz)
+                    self.adp_current().map_or(0.0, |r| r.offset_hz)
                 ));
             }
             ui.separator();
@@ -4939,8 +5046,9 @@ fn bin_is_stored(a: &ChannelAnalysis, b: i64) -> bool {
     b >= a.bin_lo && b < a.bin_lo + a.nbins as i64
 }
 
-/// Warning of a virtual shift `d` Hz off ADP's (beyond the alias bound, O-33), with the
-/// channel layout at ADP's shift when it differs (`ref_layout`: channels, pilots).
+/// Warning of a virtual shift `d` Hz off the reference (ADP's or a typed one; beyond the alias
+/// bound, O-33), with the channel layout at the reference's shift when it differs
+/// (`ref_layout`: channels, pilots).
 fn off_grid_text(
     a: &ChannelAnalysis,
     r: ShiftRef,
@@ -4950,16 +5058,20 @@ fn off_grid_text(
     let here = (a.channel_bins.len(), a.pilots.len());
     let layout = match ref_layout {
         Some(l) if l != here => format!(
-            "; {} channels, {} pilots here, {} channels, {} pilots at ADP's shift",
+            "; {} channels, {} pilots here, {} channels, {} pilots at the reference's shift",
             here.0, here.1, l.0, l.1
         ),
         _ => String::new(),
     };
     format!(
-        "Virtual shift {:+.4} Hz is {d:+.2} Hz off ADP's {:+.4} Hz (beyond ±{:.3} Hz): off the \
-         channel grid, channels, pilots and constellations may be wrong{layout} — Reset to ADP \
-         shift",
-        a.params.offset_hz, r.offset_hz, r.bound_hz
+        "Virtual shift {:+.4} Hz is {d:+.2} Hz off {} {:+.4} Hz (reference: {}; beyond ±{:.3} \
+         Hz): off the channel grid, channels, pilots and constellations may be wrong{layout} — \
+         Reset to ADP shift",
+        a.params.offset_hz,
+        r.name(),
+        r.offset_hz,
+        if r.typed { "typed" } else { "ADP" },
+        r.bound_hz
     )
 }
 

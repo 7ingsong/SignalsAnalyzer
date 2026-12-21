@@ -342,9 +342,11 @@ pub struct ChannelsArgs {
     start_plus: usize,
     /// Correct the frequency from the pilots (or the service symbols) first (O-36), starting
     /// from the offset in use. The rotation gives the offset only modulo Br/N: the alias (and
-    /// pilot model) nearest ADP's offset is taken when ADP ran (without --timing, --offset or
-    /// --ls), else nearest the given --offset; a result beyond 3× ADP's uncertainty (k = 2; at
-    /// least 5 % of the spacing) from that reference is refused as an alias and reported.
+    /// pilot model) nearest ADP's offset is taken when ADP ran (unless --timing, --offset and
+    /// --ls are all given; see --reference), else nearest the given --offset; a result beyond
+    /// 3× ADP's uncertainty (k = 2; at least 5 % of the spacing) from that reference is refused
+    /// as an alias and reported. From a given --offset beyond that bound the channels are
+    /// analysed again at ADP's offset first.
     #[arg(long)]
     auto: bool,
     /// Correct the frequency and LS blind, from the data channels' M-th power (O-42: for
@@ -365,6 +367,11 @@ pub struct ChannelsArgs {
     /// nothing.
     #[arg(long, value_name = "BIN", allow_negative_numbers = true, conflicts_with_all = ["auto", "blind_auto"])]
     sync: Option<i64>,
+    /// Reference of --auto / --blind-auto / --sync: `adp` (default; ADP's offset when ADP ran,
+    /// else the given --offset) or `offset` (the given --offset ± 5 % of the spacing, also when
+    /// ADP ran: for an ADP offset on a wrong branch, give the right shift with --offset).
+    #[arg(long, value_parser = ["adp", "offset"], requires = "offset")]
+    reference: Option<String>,
     /// Equalised absolute constellation (O-42): --bin prints the values divided by a running
     /// per-channel gain (pilot / blind track, then decision-directed), the QAM grid
     /// axis-aligned; reports the EVM of the data channels, static and equalised.
@@ -915,19 +922,27 @@ fn calc(a: &CalcArgs, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-/// Reference of `ofdm channels --auto` / `--blind-auto` (O-33 / O-36 / O-42): ADP's offset
-/// and its bound (3× its k = 2 uncertainty, at least 5 % of the spacing) when ADP ran, else the
-/// given --offset ± 5 % of the spacing. The correction takes the alias nearest it and is
-/// refused when the result lies beyond the bound.
+/// Reference of `ofdm channels --auto` / `--blind-auto` / `--sync` (O-33 / O-36 / O-42):
+/// ADP's offset and its bound (3× its k = 2 uncertainty, at least 5 % of the spacing) when ADP
+/// ran, else — or with `--reference offset` — the given --offset ± 5 % of the spacing. The
+/// correction takes the alias nearest it and is refused when the result lies beyond the bound.
+/// Returns (reference, bound, ADP's).
 fn auto_reference(
     given: Option<f64>,
     adp: Option<&ofdm::OfdmAdpResult>,
     shift: f64,
-) -> (f64, f64, bool) {
-    match adp {
+    use_offset: bool,
+) -> Result<(f64, f64, bool)> {
+    if use_offset {
+        let Some(g) = given else {
+            bail!("--reference offset needs --offset");
+        };
+        return Ok((g, alias_bound(0.0, shift), false));
+    }
+    Ok(match adp {
         Some(r) => (r.offset_hz, alias_bound(r.offset_unc_hz, shift), true),
         None => (given.unwrap_or(0.0), alias_bound(0.0, shift), false),
-    }
+    })
 }
 
 fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
@@ -974,39 +989,43 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
     cp.max_symbols = a.symbols;
     let mut ch = ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &cp, &sa_dsp::no_progress)
         .map_err(|e| op_error("channels", e))?;
-    // O-36 --auto: the pilot / service-symbol correction starts from the offset in use (the
-    // given --offset, else ADP's). The rotation it measures is known only modulo Br/N: the
-    // alias nearest the reference is taken and a result beyond its bound refused
-    // (`auto_reference`). From a given --offset off ADP's (beyond the bound) whose own
-    // correction is not accepted (the pilots may be lost or misdetected there), the channels
-    // are analysed again at ADP's offset first, as the Channels tab's Auto does.
+    // O-36 --auto / O-42 --blind-auto / O-33 --sync: the correction starts from the offset in
+    // use (the given --offset, else ADP's). The rotation it measures is known only modulo
+    // Br/N: the alias nearest the reference is taken and a result beyond its bound refused
+    // (`auto_reference`). From a given --offset off ADP's (beyond the bound) the channels, pilots
+    // and pilot model may be wrong (and a fit on them may leave an LS error): --auto and
+    // --blind-auto analyse again at ADP's offset first, as the Channels tab's Auto does.
+    let (reference, bound, from_adp) = auto_reference(
+        a.offset,
+        adp.as_ref(),
+        ch.shift,
+        a.reference.as_deref() == Some("offset"),
+    )?;
+    let mut restarted_from = None;
+    if (a.auto || a.blind_auto)
+        && let Some(r) = adp.as_ref().filter(|_| from_adp)
+        && (cp.offset_hz - reference).abs() > bound
+    {
+        let given = cp.offset_hz;
+        if !a.input.json {
+            writeln!(
+                out,
+                "{}: the offset {given:+.4} Hz is {:+.2} Hz off ADP's {reference:+.4} Hz: analysed \
+                 again at ADP's offset",
+                if a.auto { "auto" } else { "blind auto" },
+                given - reference
+            )?;
+        }
+        cp.offset_hz = r.offset_hz;
+        cp.ls = r.ls;
+        cp.symbol_rotation = r.symbol_rotation;
+        cp.rotation = 0.0;
+        ch = ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &cp, &sa_dsp::no_progress)
+            .map_err(|e| op_error("channels", e))?;
+        restarted_from = Some(given);
+    }
     let mut auto_report = serde_json::Value::Null;
     if a.auto {
-        let (reference, bound, from_adp) = auto_reference(a.offset, adp.as_ref(), ch.shift);
-        let mut restarted_from = None;
-        if let Some(r) = adp.as_ref().filter(|_| from_adp)
-            && (cp.offset_hz - reference).abs() > bound
-            && !ch
-                .auto_correct_near(Some(reference))
-                .is_some_and(|s| (s.offset_hz - reference).abs() <= bound)
-        {
-            let given = cp.offset_hz;
-            if !a.input.json {
-                writeln!(
-                    out,
-                    "auto: the offset {given:+.4} Hz is {:+.2} Hz off ADP's {reference:+.4} Hz: \
-                     analysed again at ADP's offset",
-                    given - reference
-                )?;
-            }
-            cp.offset_hz = r.offset_hz;
-            cp.ls = r.ls;
-            cp.symbol_rotation = r.symbol_rotation;
-            cp.rotation = 0.0;
-            ch = ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &cp, &sa_dsp::no_progress)
-                .map_err(|e| op_error("channels", e))?;
-            restarted_from = Some(given);
-        }
         match ch.auto_correct_near(Some(reference)) {
             Some(s) => {
                 let before = cp.offset_hz;
@@ -1062,8 +1081,7 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
                         "auto: no pilots or service symbols to correct from; offset unchanged"
                     )?;
                 }
-                auto_report =
-                    serde_json::json!({"applied": false, "restarted_from_hz": restarted_from});
+                auto_report = serde_json::json!({"applied": false});
             }
         }
     }
@@ -1075,7 +1093,6 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
             Some(bs) => {
                 let s = &bs.sync;
                 let before = cp.offset_hz;
-                let (reference, bound, _) = auto_reference(a.offset, adp.as_ref(), ch.shift);
                 let moved = s.offset_hz - before;
                 let accept = (s.offset_hz - reference).abs() <= bound;
                 if accept {
@@ -1123,7 +1140,8 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
                     "applied": accept, "m": bs.m, "channels": bs.channels, "block": bs.block,
                     "coherence": bs.coherence, "offset_before_hz": before,
                     "offset_suggested_hz": s.offset_hz, "bound_hz": bound,
-                    "reference_hz": reference, "ls": s.ls,
+                    "reference_hz": reference, "restarted_from_hz": restarted_from,
+                    "ls": s.ls,
                     "rotation": s.rotation, "warning": s.warning,
                     "evm_before_db": evm_before.as_ref().map(|e| e.static_db),
                     "evm_after_db": evm_after.as_ref().map(|e| e.static_db),
@@ -1143,22 +1161,42 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
             }
         }
     }
+    // A refused / impossible correction after a restart still says where it started.
+    if let Some(g) = restarted_from {
+        for r in [&mut auto_report, &mut blind_report] {
+            if let Some(m) = r.as_object_mut() {
+                m.insert("restarted_from_hz".into(), serde_json::json!(g));
+            }
+        }
+    }
     // O-33 --sync BIN: Sync to pilot of one bin, guarded as --auto.
     let mut sync_report = serde_json::Value::Null;
     if let Some(b) = a.sync {
-        let (reference, bound, _) = auto_reference(a.offset, adp.as_ref(), ch.shift);
         let src = ch.sync_source(b);
+        // A coherent tone off the channels (a preamble tone, a neighbour transmission) may lie
+        // anywhere: its own rotation, not guarded.
+        let off_grid = matches!(src, SyncSource::Tone(_));
         let (used, blind, r) = match src {
             SyncSource::Blind => (b, true, ch.blind_sync_channel(b).map(|s| s.sync)),
             SyncSource::NearestPilot { pilot } => {
                 (pilot, false, ch.sync_to_pilot_near(pilot, Some(reference)))
             }
-            SyncSource::Bin(x) => (x, false, ch.sync_to_pilot_near(x, Some(reference))),
+            SyncSource::Tone(x) => (x, false, ch.sync_to_tone(x)),
+            SyncSource::Pilot(x) => (x, false, ch.sync_to_pilot_near(x, Some(reference))),
         };
         let before = cp.offset_hz;
         match r {
             Some(s) => {
-                let accept = (s.offset_hz - reference).abs() <= bound;
+                let beyond = (s.offset_hz - reference).abs() > bound;
+                let accept = off_grid || !beyond;
+                if off_grid && beyond && !a.input.json {
+                    writeln!(
+                        out,
+                        "sync: bin {used} is {:+.2} Hz off the reference {reference:+.4} Hz: this \
+                         tone is not on the channels' grid",
+                        s.offset_hz - reference
+                    )?;
+                }
                 let moved = s.offset_hz - before;
                 if !a.input.json {
                     if used != b {
@@ -1189,6 +1227,7 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
                 }
                 sync_report = serde_json::json!({
                     "bin": b, "synced_bin": used, "blind": blind, "applied": accept,
+                    "off_grid": off_grid,
                     "offset_before_hz": before, "offset_suggested_hz": s.offset_hz,
                     "bound_hz": bound, "reference_hz": reference, "warning": s.warning,
                 });
@@ -1213,7 +1252,7 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
                             out,
                             "sync: bin {used} is not coherent (peak coherence {c:.2} < {:.2}): not \
                              a pilot or a tone; offset unchanged",
-                            pilot_sync_threshold(ch.nsym)
+                            pilot_sync_threshold(ch.channel(used).len())
                         )?;
                     } else {
                         writeln!(

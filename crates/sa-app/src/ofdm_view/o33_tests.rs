@@ -137,12 +137,24 @@ impl H {
 /// The HF-modem-like OFDM (no preamble), 12 s at 9600 Hz, +0.8 Hz, 30 dB; the Auto chain up
 /// to the channels done, on the Channels tab.
 fn window() -> H {
+    window_with_tone(None)
+}
+
+/// As [`window`], with a tone `(Hz, amplitude)` added before the noise.
+fn window_with_tone(tone: Option<(f64, f64)>) -> H {
     let mut p = sa_gen::OfdmParams::hf_modem_like(9600.0).with_duration(12.0);
     p.burst = None;
     p.offset_hz = TRUE_OFFSET;
     p.amp = 0.2;
     p.seed = 3;
-    let x = sa_gen::add_awgn(&sa_gen::ofdm(&p), 30.0, 9);
+    let mut x = sa_gen::ofdm(&p);
+    if let (Some((f, amp)), sa_core::Samples::Real(v)) = (tone, &mut x) {
+        let v = Arc::make_mut(v);
+        for (n, y) in v.iter_mut().enumerate() {
+            *y += (amp * (std::f64::consts::TAU * f * n as f64 / 9600.0).cos()) as f32;
+        }
+    }
+    let x = sa_gen::add_awgn(&x, 30.0, 9);
     let mut w = OfdmWin::new(
         1,
         DocId(1),
@@ -314,4 +326,100 @@ fn long_status_does_not_widen_the_window() {
             .is_some_and(|l| l.starts_with("Auto: a very long"))),
         "status label missing"
     );
+}
+
+/// A weak coherent tone beside the channels, 5 Hz off their grid (bin 83 + 5 Hz: a neighbour
+/// transmission), syncs to itself: applied, not refused as an alias, with a note.
+#[test]
+fn sync_on_an_off_grid_tone_is_applied() {
+    let f = 83.0 * 37.5 + TRUE_OFFSET + 5.0;
+    let mut h = window_with_tone(Some((f, 0.0015)));
+    let a = h.w.ch.clone().unwrap();
+    assert_eq!(
+        a.sync_source(83),
+        SyncSource::Tone(83),
+        "{:?}",
+        a.channel_bins
+    );
+    h.w.sel_bin = Some(83);
+    h.press("Sync to pilot");
+    let st = h.status();
+    assert!(
+        st.starts_with("Synced (bin 83, ") && st.contains("not on the channels' grid"),
+        "{st}"
+    );
+    assert!(
+        (h.offset() - (TRUE_OFFSET + 5.0)).abs() < 0.05,
+        "{} ({st})",
+        h.offset()
+    );
+}
+
+/// ADP's offset on a wrong branch (7.5 Hz off, made so here): the warning names ADP as the
+/// reference at the true shift; a typed true shift becomes the reference, Auto keeps it and
+/// does not go back to ADP's; Reset to ADP shift makes ADP the reference again.
+#[test]
+fn typed_shift_is_the_reference_when_adp_is_off() {
+    let mut h = window();
+    let biased = h.adp_offset() + 7.5;
+    h.w.adp.as_mut().unwrap().offset_hz = biased;
+    h.analyse_at(TRUE_OFFSET);
+    let warn = h
+        .nodes
+        .iter()
+        .find_map(|n| n.1.clone().filter(|l| l.contains("off ADP's")))
+        .expect("warning against the biased ADP");
+    assert!(warn.contains("reference: ADP"), "{warn}");
+    h.w.note_typed_shift(TRUE_OFFSET);
+    h.frames(2);
+    assert!(
+        !h.nodes.iter().any(|n| n
+            .1
+            .as_deref()
+            .is_some_and(|l| l.contains("Virtual shift +"))),
+        "warning at the typed shift"
+    );
+    h.press("Auto");
+    h.press("Auto");
+    assert!(
+        (h.offset() - TRUE_OFFSET).abs() < 0.05,
+        "{} ({})",
+        h.offset(),
+        h.status()
+    );
+    // 2 Hz off the typed shift: beyond its bound (1.875 Hz), named in the warning.
+    h.analyse_at(TRUE_OFFSET + 2.5);
+    let warn = h
+        .nodes
+        .iter()
+        .find_map(|n| n.1.clone().filter(|l| l.contains("off the typed shift")))
+        .expect("warning against the typed shift");
+    assert!(warn.contains("reference: typed"), "{warn}");
+    h.press("Reset to ADP shift");
+    assert!(h.w.typed_ref.is_none());
+    assert_eq!(h.offset(), biased);
+}
+
+/// From a shift beyond the bound Auto analyses again at ADP's shift before correcting, so a
+/// fit on the misdetected layout (15 Hz off: the pilot leaks into a second bin) leaves no LS
+/// error.
+#[test]
+fn auto_beyond_the_bound_restarts_first() {
+    let mut h = window();
+    let adp_ls = h.w.adp.as_ref().unwrap().ls;
+    h.analyse_at(TRUE_OFFSET - 15.0);
+    h.frames(1);
+    let p = h.node(egui::Role::Button, "Auto").expect("Auto");
+    h.click(p);
+    assert!(
+        h.status().contains("analysing again from that shift"),
+        "{}",
+        h.status()
+    );
+    assert_eq!(h.w.chp.unwrap().offset_hz, h.adp_offset());
+    h.wait("restart");
+    h.frames(2);
+    let q = h.w.ch.as_ref().unwrap().params;
+    assert!((q.offset_hz - TRUE_OFFSET).abs() < 0.05, "{}", q.offset_hz);
+    assert!((q.ls - adp_ls).abs() < 0.003, "LS {} vs ADP {adp_ls}", q.ls);
 }

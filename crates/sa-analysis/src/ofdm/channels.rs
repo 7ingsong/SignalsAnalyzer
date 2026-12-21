@@ -1416,9 +1416,14 @@ impl PilotModel {
 /// [`ChannelAnalysis::sync_source`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncSource {
-    /// The bin itself: an identified pilot, carrier or DC carrier, or a bin outside the data
-    /// channels (a preamble tone; synced only when it is coherent).
-    Bin(i64),
+    /// The bin itself, a channel identified as a pilot or a carrier, or the DC carrier: on the
+    /// channels' grid, so the alias nearest the reference is taken and a result beyond the
+    /// bound is an alias.
+    Pilot(i64),
+    /// The bin itself, a bin outside the channels that is not identified as a pilot (a weak
+    /// preamble tone, a neighbour transmission): it may lie anywhere, so its own rotation (the
+    /// smallest residual) is taken, not guarded; synced only when it is coherent.
+    Tone(i64),
     /// The selected bin is a data channel and there are fixed pilots: the nearest pilot (the
     /// rotation of random data says nothing about the offset).
     NearestPilot {
@@ -3210,7 +3215,11 @@ impl ChannelAnalysis {
     pub fn sync_source(&self, b: i64) -> SyncSource {
         let data = self.channel_bins.binary_search(&b).is_ok() && !self.is_pilot_like(b);
         if !data {
-            return SyncSource::Bin(b);
+            return if self.channel_bins.binary_search(&b).is_ok() || self.is_pilot_like(b) {
+                SyncSource::Pilot(b)
+            } else {
+                SyncSource::Tone(b)
+            };
         }
         // A data channel: its rotation is the data's, not the offset's (a scattered pilot
         // carrier is coherent only every p-th symbol: its peak lies Br/p off).
@@ -3245,6 +3254,46 @@ impl ChannelAnalysis {
         let mut s = self.pilot_correction(&[(b, omega, c)], phase, reference);
         s.ls = self.params.ls;
         Some(s)
+    }
+
+    /// O-33 Sync to a tone that is not part of the channels ([`SyncSource::Tone`]: a preamble
+    /// tone, a neighbour transmission): the residual frequency that stops its rotation, the
+    /// smallest one (within ±SR/(2·LS)) — no reference, no pilot model. A continuous tone in
+    /// bin b turns by 2π·K·b per symbol relative to the FFT frame of symbol-long hops
+    /// (`LS = LU·(1 + K)`), which is removed (the known grid rotation of the channels is not
+    /// the tone's). `None` when the bin is not coherent ([`pilot_sync_threshold`]) or has
+    /// fewer than 4 values. LS unchanged.
+    pub fn sync_to_tone(&self, b: i64) -> Option<PilotSync> {
+        let w: Vec<C64> = self
+            .channel(b)
+            .into_iter()
+            .map(|v| unit_pow(v, 1))
+            .collect();
+        if w.len() < 4 {
+            return None;
+        }
+        let (c, omega, phase) = coherence(&w);
+        if c.is_nan() || c < pilot_sync_threshold(w.len()) {
+            return None;
+        }
+        let k = self.k_now();
+        let turn = if k.is_finite() {
+            TAU * k * b as f64
+        } else {
+            0.0
+        };
+        let alpha = super::wrap(omega - turn, TAU);
+        let residual = alpha * self.sr / (TAU * self.params.ls);
+        Some(PilotSync {
+            offset_hz: self.params.offset_hz + residual,
+            residual_hz: residual,
+            ls: self.params.ls,
+            rotation: super::wrap(
+                self.params.rotation + phase - omega * self.first_symbol as f64,
+                TAU,
+            ),
+            warning: None,
+        })
     }
 
     /// Peak coherence (0…1) of bin `b`'s unit values over all frequencies (`None` for a bin
