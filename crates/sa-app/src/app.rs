@@ -28,10 +28,10 @@ use crate::spectrum_view::{SpectrumAction, SpectrumWin};
 use crate::wave_view::{CcfOverlay, WaveMode, WaveView};
 
 #[cfg(test)]
+mod d33_tests;
+#[cfg(test)]
 mod e6_tester_tests;
 // The F-12 tests share the U-7 app harness, which is Unix-only.
-#[cfg(test)]
-mod d33_tests;
 #[cfg(all(test, unix))]
 mod f12_tester_tests;
 #[cfg(all(test, unix))]

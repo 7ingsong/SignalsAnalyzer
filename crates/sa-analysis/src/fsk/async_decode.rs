@@ -480,6 +480,9 @@ fn frames(
             extra,
         });
         // After a bad stop sample, resynchronise on the next edge from that sample on.
+        // (Starting at the end of the frame when that bit is a space, as for a stop bit hit
+        // by noise, was tried: no better on noisy streams, 1.5 stop bits a little better,
+        // 2 a little worse.)
         from = bad_stop.unwrap_or(end);
     }
     Some(())
@@ -816,6 +819,8 @@ fn preference(p: &AsyncParams) -> usize {
 /// Framing statistics of one setup.
 struct Pass {
     starts: Vec<usize>,
+    /// Stop bits of each frame good.
+    ok: Vec<bool>,
     framing_errors: usize,
     /// `(ones, extra)` of the frames with good stop bits.
     good: Vec<(u32, u8)>,
@@ -830,11 +835,13 @@ impl Pass {
     ) -> Option<Pass> {
         let mut out = Pass {
             starts: Vec::new(),
+            ok: Vec::new(),
             framing_errors: 0,
             good: Vec::new(),
         };
         frames(bits, p, progress, span, |f| {
             out.starts.push(f.start);
+            out.ok.push(f.error != Some(CharError::Framing));
             if f.error == Some(CharError::Framing) {
                 out.framing_errors += 1;
             } else {
@@ -856,41 +863,64 @@ fn comparable(a: f64, b: f64) -> bool {
     a <= b * 1.1 + 0.002
 }
 
-/// 1 or 1.5 stop bits from the gaps between back-to-back characters framed with one stop
-/// sample (`gap` = next start − start − head): with 1.5 stop bits at one bit per symbol the
-/// gaps of 1 and 2 bits alternate (each at least 40 % of them, ≥ 80 % of the consecutive
-/// short pairs differ); 1 stop bit gives mostly gaps of 1 (or idle). A 1-stop stream with
-/// exactly one idle bit after every other character is the same bit stream as a 1.5-stop
-/// one and reads as 1.5.
-fn stop_from_gaps(starts: &[usize], head: usize) -> StopBits {
-    let gaps: Vec<usize> = starts.windows(2).map(|w| w[1] - w[0] - head).collect();
-    let n1 = gaps.iter().filter(|&&g| g == 1).count();
-    let n2 = gaps.iter().filter(|&&g| g == 2).count();
-    let short = |g: usize| g == 1 || g == 2;
+/// Stop bits from the gaps between back-to-back characters framed with one stop sample
+/// (`gap` = next start − start − head, between two frames with good stop bits; only gaps of
+/// 1 or 2 bits count, longer ones are idle):
+/// * gaps of 1 rare (< 10 %): 2 stop bits;
+/// * gaps of 1 and 2 alternating (each at least 40 %, ≥ 80 % of the consecutive pairs
+///   differ): 1.5 stop bits, as they look at one bit per symbol;
+/// * otherwise 1 stop bit.
+///
+/// A 1-stop stream with exactly one idle bit after every other character is the same bit
+/// stream as a 1.5-stop one and reads as 1.5; one with at least one idle bit after every
+/// character reads as 2. `None` without back-to-back characters.
+fn stop_from_gaps(starts: &[usize], ok: &[bool], head: usize) -> Option<StopBits> {
+    let gaps: Vec<Option<usize>> = (1..starts.len())
+        .map(|i| {
+            let g = starts[i] - starts[i - 1] - head;
+            (ok[i - 1] && ok[i] && (1..=2).contains(&g)).then_some(g)
+        })
+        .collect();
+    let n1 = gaps.iter().filter(|&&g| g == Some(1)).count();
+    let n2 = gaps.iter().filter(|&&g| g == Some(2)).count();
+    if n1 + n2 == 0 {
+        return None;
+    }
+    if 10 * n1 < n1 + n2 {
+        return Some(StopBits::Two);
+    }
     let (mut pairs, mut alt) = (0usize, 0usize);
     for w in gaps.windows(2) {
-        if short(w[0]) && short(w[1]) {
+        if let (Some(a), Some(b)) = (w[0], w[1]) {
             pairs += 1;
-            alt += usize::from(w[0] != w[1]);
+            alt += usize::from(a != b);
         }
     }
-    if n1 + n2 > 0 && 10 * n1.min(n2) >= 4 * (n1 + n2) && pairs > 0 && 10 * alt >= 8 * pairs {
-        StopBits::OneHalf
-    } else {
-        StopBits::One
-    }
+    Some(
+        if 10 * n1.min(n2) >= 4 * (n1 + n2) && pairs > 0 && 10 * alt >= 8 * pairs {
+            StopBits::OneHalf
+        } else {
+            StopBits::One
+        },
+    )
 }
 
 /// Auto-detect (D-33). Each framing (ITA-2 5, ASCII 7, 7 + 1, 8 + 1 bits) × polarity is
-/// framed with one and with two stop samples; two are taken when their framing error rate is
-/// comparable (within 10 % + 0.2 points), else one, labelled 1 or 1.5 stop bits from the
-/// gaps between back-to-back characters ([`stop_from_gaps`]). The setups are ranked by the
-/// framing error rate alone (stop bits; Laplace-smoothed), comparable ones by
+/// framed with one and with two stop samples. The stop bits come from the gaps between
+/// back-to-back characters of the one-sample framing ([`stop_from_gaps`]: 1, 1.5 or 2); the
+/// error rates only guard (2 stop samples more than 3× worse than one: not 2; without
+/// back-to-back characters, 2 when comparable). The setups are ranked by the framing error
+/// rate alone (stop bits; Laplace-smoothed), comparable ones (within 10 % + 0.2 points) by
 /// [`preference`]. The bit after the data then decides the parity: the one of even / odd /
-/// mark / space with the lowest error rate on the frames with good stop bits, if below 25 %;
-/// otherwise 7 + 1 is 8 data bits without parity (8 + 1 keeps the lowest-rate parity). So a
-/// noisy 7E1 stream stays 7E1 (its parity errors count in `errors` but not in the ranking),
-/// and 7-bit text with the 8th bit always 0 reads as 7S1 (the same text as 8N1). Order (MSB
+/// mark / space with the lowest error rate on the frames with good stop bits, if below 25 %
+/// (mark followed by one stop bit is 2 stop bits: 8M1 → 8N2, 7M1 → 7N2); otherwise 7 + 1 is
+/// 8 data bits without parity (8 + 1 keeps the lowest-rate parity). So a noisy 7E1 stream
+/// stays 7E1 (its parity errors count in `errors` but not in the ranking), a noisy 2-stop
+/// stream stays 2-stop (the extra errors of its second stop sample do not decide), and
+/// 7-bit text with the 8th bit always 0 reads as 7S1 (the same text as 8N1). Known limit:
+/// 7-bit text sent as 8N1 also frames cleanly inverted (the stop bit and the 8th bit,
+/// inverted, make a start bit and a stop bit 9 bits later); without noise normal polarity is
+/// preferred, but with noise the inverted framing can have the fewer errors. Order (MSB
 /// first), the figures table and unshift on space are taken from `base`. Uses the first
 /// [`AUTO_MAX_BITS`] bits; `None` when cancelled; an empty list when no setup finds a frame.
 pub fn auto_detect(
@@ -927,14 +957,19 @@ pub fn auto_detect(
             progress,
             (t0 + 0.5 / total, t0 + 1.0 / total),
         )?;
-        let pass = if !two.starts.is_empty() && comparable(two.smoothed(), one.smoothed()) {
-            p.stop = StopBits::Two;
-            two
-        } else {
-            p.stop = stop_from_gaps(&one.starts, p.head_bits());
-            one
+        // The gaps decide; the error rates only guard (2 stop samples much worse than one:
+        // not 2 stop bits; without back-to-back characters, 2 when as good as one).
+        let two_ok = !two.starts.is_empty() && two.smoothed() <= 3.0 * one.smoothed() + 0.05;
+        let stop = match stop_from_gaps(&one.starts, &one.ok, p.head_bits()) {
+            Some(StopBits::Two) if !two_ok => StopBits::One,
+            Some(st) => st,
+            None if two_ok && comparable(two.smoothed(), one.smoothed()) => StopBits::Two,
+            None => StopBits::One,
         };
+        p.stop = stop;
+        let pass = if stop == StopBits::Two { two } else { one };
         let mut parity_errors = 0;
+        let mut mark_errors = 0;
         if extra {
             let good = pass.good.len().max(1) as f64;
             let (best, errs) = [Parity::Even, Parity::Odd, Parity::Mark, Parity::Space]
@@ -945,7 +980,16 @@ pub fn auto_detect(
                 })
                 .min_by_key(|&(_, e)| e)
                 .unwrap_or((Parity::Even, 0));
-            if (errs as f64) / good < PARITY_MAX_RATE || code == AsyncCode::Ascii8 {
+            if best == Parity::Mark
+                && p.stop == StopBits::One
+                && (errs as f64) / good < PARITY_MAX_RATE
+            {
+                // An extra bit that is always mark, then one stop bit: two stop bits
+                // (8M1 = 8N2, 7M1 = 7N2); its zeros count as framing errors.
+                p.parity = Parity::None;
+                p.stop = StopBits::Two;
+                mark_errors = errs;
+            } else if (errs as f64) / good < PARITY_MAX_RATE || code == AsyncCode::Ascii8 {
                 p.parity = best;
                 parity_errors = errs;
             } else {
@@ -954,16 +998,17 @@ pub fn auto_detect(
             }
         }
         let n = pass.starts.len();
-        let errors = pass.framing_errors + parity_errors;
+        let fe = pass.framing_errors + mark_errors;
+        let errors = fe + parity_errors;
         out.push((
             AutoCandidate {
                 params: p,
                 frames: n,
-                framing_errors: pass.framing_errors,
+                framing_errors: fe,
                 errors,
                 error_rate: 100.0 * errors as f64 / n as f64,
             },
-            pass.smoothed(),
+            (fe as f64 + 1.0) / (n as f64 + 2.0),
         ));
     }
     let best = out.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
@@ -980,6 +1025,9 @@ pub fn auto_detect(
             .then(sa.total_cmp(sb))
             .then(preference(&a.params).cmp(&preference(&b.params)))
     });
+    // The same setup from two framings (8M1 → 8N2): the better one.
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|c| seen.insert(c.0.params));
     let _ = progress(1.0);
     Some(AutoDetect {
         candidates: out.into_iter().map(|c| c.0).collect(),
@@ -1327,6 +1375,33 @@ mod tests {
         let best = a.best().unwrap().params;
         assert_eq!((best.code, best.parity), (AsyncCode::Ascii7, Parity::Space));
         assert_eq!(decode(&bits, &best).text, decode(&bits, &p8).text);
+        // Noisy 2 stop bits (ITA-2 5N2, ASCII 8N2 at 0.5 / 1 % bit errors): each flipped
+        // second stop bit is an extra framing error of the 2-sample framing, but the gaps
+        // still say 2 (not 5N1 / 8M1).
+        let mut r = sa_gen::Rng::new(11);
+        let ita800: Vec<u32> = (0..800)
+            .map(|_| [1u32, 3, 5, 6, 7, 9, 10, 12, 16, 18, 24][(r.next_u64() % 11) as usize])
+            .collect();
+        let bytes800: Vec<u32> = (0..800).map(|_| (r.next_u64() & 0xFF) as u32).collect();
+        for (p, vals) in [
+            (ita2(StopBits::Two), &ita800),
+            (
+                ascii(AsyncCode::Ascii8, Parity::None, StopBits::Two),
+                &bytes800,
+            ),
+        ] {
+            let clean = encode(vals, &p, &[]);
+            for (ber, seed) in [(0.005, 5u64), (0.01, 6), (0.01, 7)] {
+                let mut r = sa_gen::Rng::new(seed);
+                let bits: Vec<u8> = clean
+                    .iter()
+                    .map(|&b| b ^ u8::from(r.uniform() < ber))
+                    .collect();
+                let a = auto_detect(&bits, &AsyncParams::default(), &no_progress).unwrap();
+                let best = a.best().unwrap();
+                assert_eq!(best.params, p, "BER {ber} → {:?}", &a.candidates[..3]);
+            }
+        }
         // Random bits: no setup frames cleanly.
         let mut r = sa_gen::Rng::new(1);
         let noise: Vec<u8> = (0..6000).map(|_| (r.next_u64() & 1) as u8).collect();

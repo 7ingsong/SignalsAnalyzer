@@ -1794,16 +1794,22 @@ its Invert / Differential):
   CR / LF become line breaks (CR LF, LF CR and CR CR LF one break; LF LF two), BELL and WRU show as `<BEL>` /
   `<WRU>`, codes without a printable form as `·`.
 * **Auto** (a background job; the result is noted next to the counts) tries each framing —
-  ITA-2 (5 bits), ASCII 7, 7 + 1 and 8 + 1 bits — with both polarities and with one and two
-  stop bits, and ranks them by their **framing** error rate (stop bits not mark); framings
+  ITA-2 (5 bits), ASCII 7, 7 + 1 and 8 + 1 bits — with both polarities, and ranks them by
+  their **framing** error rate (stop bits not mark); framings
   about as good (within 10 %) are ordered shortest first, normal polarity first. The bit
   after the data then decides the parity: even / odd / mark / space if one of them fits at
   least 75 % of the characters, else it is a data bit (7 + 1 = 8 data bits, no parity). So a
   noisy 7E1 stream stays 7E1 (its parity errors are counted but do not decide), and 7-bit
-  text sent with 8 data bits reads as 7 bits with space parity (the same text). 1 or 1.5
-  stop bits: 1.5 when the gaps between back-to-back characters alternate 1 and 2 bits, else
-  1 (at one bit per symbol a 1-stop stream with one idle bit after every other character is
-  the same bit stream as a 1.5-stop one). MSB first and the ITA-2 options are kept.
+  text sent with 8 data bits reads as 7 bits with space parity (the same text). The stop
+  bits come from the gaps between back-to-back characters: 2 when gaps of 1 bit are rare,
+  1.5 when gaps of 1 and 2 bits alternate, else 1 (so noise, which hits the second stop bit
+  of a 2-stop stream, does not turn it into 1 stop bit). At one bit per symbol some streams
+  are the same bits either way: 1 stop bit with one idle bit after every other character
+  reads as 1.5, with an idle bit after every character as 2. An extra bit that is always
+  mark followed by one stop bit reads as 2 stop bits (8N2, not 8M1). Known limit: 7-bit
+  text sent as 8N1 also frames cleanly with inverted polarity; on a noisy stream Auto may
+  pick the inverted one (garbage text): choose ASCII 8 / Stop 1 / normal polarity by hand.
+  MSB first and the ITA-2 options are kept.
 * The text is selectable; **Copy** copies all of it, **Save…** writes it as a .txt file (the
   panel shows the first 100 000 characters). A click on a character selects its bits (start,
   data, parity, stop) in the raster and scrolls the raster to them; the character under the

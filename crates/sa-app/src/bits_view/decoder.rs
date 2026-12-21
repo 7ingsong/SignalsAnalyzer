@@ -47,8 +47,9 @@ impl Decoded {
 
 /// Key of a decoding: stream generation and settings.
 pub(super) type DecodeKey = (u64, AsyncParams);
-/// Key of the laid-out text: decoding (its address), wrap width, font size, text colour.
-pub(super) type GalleyKey = (usize, u32, u32, Color32);
+/// Key of the laid-out text: decoding (its address), wrap width, font size, text colour,
+/// pixels per point (a DPI / zoom change lays out again).
+pub(super) type GalleyKey = (usize, u32, u32, Color32, u32);
 
 impl BitWin {
     /// Start the decoding the panel needs (shown, stream ready, settings or stream changed);
@@ -340,7 +341,13 @@ impl BitWin {
         let cache = &mut self.dec_galley;
         let dec_ptr = Arc::as_ptr(&dec) as usize;
         let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
-            let key = (dec_ptr, wrap.to_bits(), font.size.to_bits(), normal);
+            let key = (
+                dec_ptr,
+                wrap.to_bits(),
+                font.size.to_bits(),
+                normal,
+                ui.ctx().pixels_per_point().to_bits(),
+            );
             if let Some((k, g)) = cache.as_ref()
                 && *k == key
             {
@@ -657,14 +664,32 @@ mod tests {
         w.dec_stopped = None;
         wait(&mut w);
         assert_eq!(w.decoded.as_ref().unwrap().d.text, TEXT);
-        // A cancelled job records its key.
+        // A cancelled job records its key and is not restarted. The job runs until it is
+        // cancelled, so the check never depends on timing.
         w.dec_params.stop = StopBits::Two;
+        let key = (w.stream_gen, w.dec_params);
+        w.dec_job_key = Some(key);
+        w.decode_job = Some(sa_jobs::spawn("test: decode until stopped", |ctx| {
+            loop {
+                ctx.check()?;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }));
         w.poll();
+        assert!(w.decode_job.is_some());
         w.decode_job.as_ref().unwrap().cancel();
         wait(&mut w);
-        if w.dec_key != Some((w.stream_gen, w.dec_params)) {
-            assert_eq!(w.dec_stopped, Some((w.stream_gen, w.dec_params)));
-        }
+        assert_eq!(w.dec_stopped, Some(key));
+        assert!(w.decode_job.is_none());
+        assert_ne!(
+            w.dec_key,
+            Some(key),
+            "not decoded with the stopped settings"
+        );
+        // Decode runs it.
+        w.dec_stopped = None;
+        wait(&mut w);
+        assert_eq!(w.dec_key, Some(key));
     }
 
     /// E-5: the decoder settings round-trip through a session; old sessions get the

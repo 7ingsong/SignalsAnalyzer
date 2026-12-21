@@ -515,9 +515,10 @@ figures; `--unshift-on-space`); CR / LF become line breaks, BELL / WRU print as 
 edge. A frame whose stop bit is not mark (framing error) or whose parity is wrong prints as
 `�`; the summary line gives characters, errors, % (framing / parity) and the stop length
 measured between back-to-back characters. `--auto` frames the stream as ITA-2, ASCII 7, 7 + 1
-and 8 + 1 bits × polarity × 1 / 2 stop bits, ranks by the framing error rate alone, takes the
-parity from the bit after the data (below 25 % parity errors, else 8 data bits) and 1 vs 1.5
-stop bits from the gaps between back-to-back characters (order and figures as given), prints
+and 8 + 1 bits × polarity, ranks by the framing error rate alone, takes the parity from the
+bit after the data (below 25 % parity errors, else 8 data bits; mark then one stop bit = 2
+stop bits) and 1 / 1.5 / 2 stop bits from the gaps between back-to-back characters (2: gaps
+of 1 bit rare; 1.5: gaps of 1 and 2 alternate; order and figures as given), prints
 the five best setups with their framing and total errors and decodes with the best (an error
 if none frames a character). `--positions` lists
 each character's start-bit index, data bits and text instead of the text. JSON: `setup`,
