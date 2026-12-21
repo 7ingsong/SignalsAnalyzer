@@ -24,10 +24,11 @@
 //!   `c·hop − (K − 1)·N/4 + j·N/2`, the whole column spans `(K + 1)·N/2` samples. The powers
 //!   are averaged in linear power, then converted to dB with the same normalization, so a
 //!   steady tone keeps its level and the noise floor its mean (its speckle falls by about
-//!   √K). Only blocks lying wholly inside the signal count (fewer blocks at the record
-//!   edges); a column with none (a signal shorter than N, or the last partial column when
-//!   no full block reaches it) is the plain zero-padded column, as with K = 1. K = 1 is
-//!   the plain STFT above, bit for bit.
+//!   √K). Every block that overlaps the signal counts; its samples outside the signal are
+//!   zero, as in the plain column's zero padding (so every sample, also the first and last
+//!   N/4, is in some block; edge columns read a little lower, as a partial plain column
+//!   does). A column with no such block (not reachable for a column inside the signal) is
+//!   the plain column. K = 1 is the plain STFT above, bit for bit.
 //!
 //! FFT plans are shared; per-thread scratch buffers are allocated once per rayon work item
 //! (via `map_init`), never per column.
@@ -51,7 +52,7 @@ pub const MAX_FFT_SIZE: usize = 65536;
 pub const FLOOR_DB: f32 = -300.0;
 /// Correction applied to the DC and Nyquist bins of a real signal (`20·log10(2)`).
 const DC_NYQUIST_DB: f32 = 6.020_6;
-/// Columns between cancellation checks inside one pooled output column.
+/// Columns between cancellation checks inside one pooled output column (divided by Avg).
 const CANCEL_EVERY: usize = 64;
 /// Largest Avg (Welch blocks per column, S-10).
 pub const MAX_AVG: usize = 8;
@@ -344,15 +345,21 @@ impl Stft {
         let mut count = 0usize;
         for j in 0..self.params.avg {
             let s = self.params.block_start(c, j);
-            if s < 0 || s + n as i64 > len {
+            if s + n as i64 <= 0 || s >= len {
                 continue;
             }
-            let s = s as usize;
+            // The part of the block inside the signal: offsets [i0, i1) of samples s + i.
+            let i0 = (-s).max(0) as usize;
+            let i1 = (len - s).min(n as i64) as usize;
+            let s0 = (s + i0 as i64) as usize;
             count += 1;
             match (&self.plan, samples) {
                 (Plan::Real(plan), Samples::Real(x)) => {
-                    for (d, (&v, &wi)) in
-                        w.real_in.iter_mut().zip(x[s..s + n].iter().zip(&self.win))
+                    w.real_in.fill(0.0);
+                    for ((d, &v), &wi) in w.real_in[i0..i1]
+                        .iter_mut()
+                        .zip(&x[s0..s0 + (i1 - i0)])
+                        .zip(&self.win[i0..i1])
                     {
                         *d = v * wi;
                     }
@@ -363,7 +370,12 @@ impl Stft {
                     }
                 }
                 (Plan::Complex(plan), Samples::Complex(x)) => {
-                    for (d, (&v, &wi)) in w.spec.iter_mut().zip(x[s..s + n].iter().zip(&self.win)) {
+                    w.spec.fill(Complex::new(0.0, 0.0));
+                    for ((d, &v), &wi) in w.spec[i0..i1]
+                        .iter_mut()
+                        .zip(&x[s0..s0 + (i1 - i0)])
+                        .zip(&self.win[i0..i1])
+                    {
                         *d = Complex::new(v.re * wi, v.im * wi);
                     }
                     plan.process_with_scratch(&mut w.spec, &mut w.scratch);
@@ -376,7 +388,7 @@ impl Stft {
             }
         }
         if count == 0 {
-            // No whole block inside the signal: the plain (zero-padded) column.
+            // No block overlaps the signal: the plain (zero-padded) column.
             w.pow = pow;
             return self.plain_column_into(w, samples, c, out);
         }
@@ -537,6 +549,8 @@ impl Stft {
             return if cancel() { Err(Cancelled) } else { Ok(()) };
         }
         let src = bin_range.start * bin_pool..(bin_range.end * bin_pool).min(self.n_bins());
+        // Avg K costs K FFTs per column: check as often in FFTs as with K = 1.
+        let cancel_every = (CANCEL_EVERY / self.params.avg.max(1)).max(1);
         out.par_chunks_mut(nb)
             .zip(peaks.par_iter_mut())
             .enumerate()
@@ -557,7 +571,7 @@ impl Stft {
                     let mut acc = std::mem::take(&mut w.acc);
                     *p = self.column_into(w, samples, c0, &mut acc);
                     for c in c0 + 1..c1 {
-                        if (c - c0).is_multiple_of(CANCEL_EVERY) && cancel() {
+                        if (c - c0).is_multiple_of(cancel_every) && cancel() {
                             w.col = col;
                             w.acc = acc;
                             return Err(Cancelled);
@@ -1018,15 +1032,13 @@ mod tests {
             // Every column has some value (edges: fewer blocks or the plain column).
             assert!(s.peaks.iter().all(|&p| p > -10.0), "K {k}");
         }
-        // A signal shorter than N: the plain zero-padded column.
+        // A signal shorter than N: one column of zero-padded blocks, the tone in its bin.
         let short = sa_gen::tone(sr, 200, 1000.0, 1.0, 0.0);
-        let a = Stft::new(params(n, 64, WindowKind::Hann), SignalKind::Real)
-            .unwrap()
-            .compute_all(&short, 1);
         let b = Stft::new(avg_params(n, 64, WindowKind::Hann, 4), SignalKind::Real)
             .unwrap()
             .compute_all(&short, 1);
-        assert_eq!(a, b);
+        assert_eq!(b.cols, 1);
+        assert_eq!(argmax(b.column(0)), 32);
         // Complex signals: the tone at its fftshifted bin, the same level.
         let z = sa_gen::complex_tone(sr, n * 20, -1000.0, 1.0);
         let s = Stft::new(avg_params(n, n, WindowKind::Hann, 4), SignalKind::Complex)
@@ -1063,6 +1075,33 @@ mod tests {
             assert!(sk < 1.35 * s1 / (k as f64).sqrt(), "K {k}: {sk} vs {s1}");
             assert!(sk > 0.8 * s1 / (k as f64).sqrt(), "K {k}: {sk} vs {s1}");
             prev = sk;
+        }
+    }
+
+    /// Every sample is in some block: a burst in the first or last N/8 samples (outside every
+    /// whole block when Shear is a multiple of N/2) shows in the edge column at every Avg.
+    #[test]
+    fn welch_edge_bursts_are_visible() {
+        let sr = 8000.0;
+        let n = 256;
+        let len = n * 16;
+        let tone = sa_gen::tone(sr, n / 8, 2000.0, 1.0, 0.0);
+        for at_end in [false, true] {
+            let mut v = vec![0.0f32; len];
+            let o = if at_end { len - n / 8 } else { 0 };
+            v[o..o + n / 8].copy_from_slice(tone.as_real().unwrap());
+            let x: Samples = v.into();
+            for hop in [n / 2, n] {
+                for k in [2usize, 4, 8] {
+                    let s = Stft::new(avg_params(n, hop, WindowKind::Hann, k), SignalKind::Real)
+                        .unwrap()
+                        .compute_all(&x, 1);
+                    let c = if at_end { s.cols - 1 } else { 0 };
+                    let col = s.column(c);
+                    assert_eq!(argmax(col), 64, "end {at_end} hop {hop} K {k}");
+                    assert!(col[64] > -40.0, "end {at_end} hop {hop} K {k}: {}", col[64]);
+                }
+            }
         }
     }
 }

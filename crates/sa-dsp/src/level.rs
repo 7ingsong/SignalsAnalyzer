@@ -29,7 +29,8 @@
 //! for I/Q. It is the same STFT: `PSD_dB = L + c` with the per-parameter constant
 //! [`psd_offset_db`] `c = 10·log10(g·ref²/(fs·Σw²))` (`g` = 2 real, 1 complex), plus
 //! [`psd_edge_db`] (+3.01 dB) on the DC and Nyquist bins of a real signal, which carry the
-//! STFT's −6.02 dB mirror correction but are not doubled. White noise of variance σ² reads
+//! STFT's −6.02 dB mirror correction but are not doubled (the displays' pictures use the
+//! constant alone; the cursor readout adds this correction). White noise of variance σ² reads
 //! `10·log10(2σ²/fs)` (real) or `10·log10(σ²/fs)` (I/Q, `σ²` the complex variance) whatever
 //! SizeFFT and WinF (exact in expectation; the f32 STFT keeps it within 0.01 dB); a tone's
 //! level moves by `−10·log10(ENBW·fs/N)` with them, as a density should. With ALC the

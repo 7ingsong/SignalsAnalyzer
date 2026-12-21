@@ -309,7 +309,9 @@ and the noise floors of two records compare directly. A tone reads its power ove
 noise bandwidth in Hz, so it rises 3 dB per SizeFFT doubling, as a density should. Quiet
 recordings need no special rule on this scale (it is a true log scale): the automatic levels
 use the plain rule (Top = 99.5th percentile + 5 dB, at least median + 35 dB, the floor 6 dB
-above Bottom). The colour strip, Top and the readout are in dB/Hz. With ALC the levels are dB
+above Bottom). The colour strip, Top and the readout are in dB/Hz. (On a real record the
+picture's DC and Nyquist rows read 3 dB under their one-sided density, which is not doubled
+there; the cursor readout corrects them.) With ALC the levels are dB
 below each column's peak (without SA's "+1" compression near −69 dB). HRes works on both
 scales. Switching the scale with a fixed Top keeps its level.
 
@@ -318,7 +320,8 @@ in linear power, before the scale is applied (so it works with SA and PSD). A co
 (K+1)·SizeFFT/2 samples. The speckle of the noise floor falls by about √K (about 5.6 dB → 2.3 dB
 at Avg 4 and 1.6 dB at Avg 8), so weak steady carriers and slow signals stand out — use Avg 4 to
 search for them. Short bursts lose peak level and FSK keying smears, so keep Avg 1 for bursts and
-keying. At the start and end of the record only blocks wholly inside the record count. The file
+keying. At the start and end of the record the blocks reaching past it are zero-padded, as the
+plain column is, so a burst in the first or last samples still shows. The file
 preview always shows SA / 1. On the command line: `sa sonogram --scale psd --avg 4`.
 
 ### Waveform strip

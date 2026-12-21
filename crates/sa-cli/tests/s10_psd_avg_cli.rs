@@ -1,8 +1,9 @@
 //! S-10 (GitHub #45): `sa sonogram --scale psd` and `--avg K`.
 //!
 //! * PSD: the automatic Top of white noise, in dB/Hz, stays put when SizeFFT or WinF change
-//!   (SA's scale moves by 3 dB per SizeFFT doubling); away from DC / Nyquist the PSD picture is
-//!   the dBFS picture with Top shifted by the PSD constant, byte for byte.
+//!   (SA's scale moves by 3 dB per SizeFFT doubling); the PSD picture is the dBFS picture with
+//!   Top shifted by the PSD constant, byte for byte (the whole band, DC and Nyquist included:
+//!   as the app, the picture leaves out the one-row DC / Nyquist correction).
 //! * Avg: `--avg 1` is the default, byte for byte; `--avg 4` reports its time span; values
 //!   other than 1, 2, 4, 8 are refused.
 
@@ -123,11 +124,10 @@ fn psd_picture_is_dbfs_with_a_shifted_top() {
     let off = sa_dsp::level::psd_offset_db(&p, sa_core::SignalKind::Real, 8000.0) as f32;
     let (a, b) = (d.join("psd.png"), d.join("dbfs.png"));
     let top_psd = -40.0f32;
-    // A band without DC and Nyquist (their rows carry the PSD's +3 dB).
     let common = [
         "--fft", "1024", "--hop", "256", "--win", "hann", "--image", "60",
     ];
-    let mut args = vec!["sonogram", s(&wav), "--f", "100:3900"];
+    let mut args = vec!["sonogram", s(&wav)];
     args.extend(common);
     let t1 = top_psd.to_string();
     let mut psd = args.clone();

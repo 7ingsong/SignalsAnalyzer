@@ -2982,7 +2982,7 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
     // The column peaks (ALC) of the shown rows, then the rows (moved, not copied, when
     // neither cropped nor pooled).
     let kind = sig.samples.kind();
-    let (mut full, full_bins, mut col_peaks) = if (k0, k1) == (0, all_bins) {
+    let (full, full_bins, col_peaks) = if (k0, k1) == (0, all_bins) {
         (spec.data, spec.bins, spec.peaks)
     } else {
         let cropped: Vec<f32> = spec
@@ -2996,21 +2996,10 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
             .collect();
         (cropped, k1 - k0, peaks)
     };
-    // PSD (S-10): the dB/Hz value is the dBFS level plus a constant (applied through Top
-    // below); the DC and Nyquist bins of a real signal are not doubled: +3.01 dB there.
+    // PSD (S-10): the dB/Hz value is the dBFS level plus a constant, applied through Top
+    // below (as the app's picture; the DC / Nyquist rows of a real signal keep the dBFS
+    // mirror correction, 3 dB under their one-sided density, only the readout corrects it).
     let psd_off = sa_dsp::level::psd_offset_db(&params, kind, sr) as f32;
-    if psd {
-        for k in (k0..k1).filter(|&k| sa_dsp::level::psd_edge_db(&params, kind, k) != 0.0) {
-            let e = sa_dsp::level::psd_edge_db(&params, kind, k);
-            for (col, pk) in full.chunks_mut(full_bins.max(1)).zip(col_peaks.iter_mut()) {
-                let v = &mut col[k - k0];
-                if *v > sa_dsp::FLOOR_DB {
-                    *v += e;
-                    *pk = pk.max(*v);
-                }
-            }
-        }
-    }
     let (data, bins) = if factor > 1 {
         pool_bins(&full, full_bins, factor)
     } else {
