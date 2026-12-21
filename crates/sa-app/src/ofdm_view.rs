@@ -532,6 +532,9 @@ pub struct OfdmWin {
     /// Apply Auto (pilots / service symbols; blind without them, O-42) once to the next channel
     /// result (screenshot mode; Auto from a shift off ADP's, after the analysis at ADP's shift).
     auto_correct_once: bool,
+    /// Auto (blind)'s retry at the reference is running: the parameters to go back to when it
+    /// fails too (a failed blind Auto does not move the user's shift, O-42).
+    blind_retry_from: Option<ChannelParams>,
     /// (channels, pilots) of the last channel result at a virtual shift within the alias bound
     /// of ADP's (O-33: the warning of a shift off the grid names a changed layout).
     ref_layout: Option<(usize, usize)>,
@@ -974,6 +977,7 @@ impl OfdmWin {
             k_selected: None,
             k_auto: false,
             auto_correct_once: false,
+            blind_retry_from: None,
             ref_layout: None,
             typed_ref: None,
             typed_restored: false,
@@ -1519,9 +1523,15 @@ impl OfdmWin {
             return false;
         };
         let d = a.params.offset_hz - r.offset_hz;
-        if !auto_is_blind(a) || d.abs() < 1e-9 || !self.restart_at_reference(a, r, true) {
+        if !auto_is_blind(a) || d.abs() <= a.blind_pull_in_hz() {
             return false;
         }
+        let from = a.params;
+        if !self.restart_at_reference(a, r, true) {
+            return false;
+        }
+        // Back to this shift when the retry fails too.
+        self.blind_retry_from = Some(from);
         self.status = Some(format!(
             "Auto (blind): no lock from the virtual shift {:+.4} Hz ({:+.2} Hz off {} {:+.4} \
              Hz; the blind pull-in is narrower): analysing again from that shift, then Auto",
@@ -1805,26 +1815,42 @@ impl OfdmWin {
             self.ref_layout = None;
         }
         let mut applied = false;
+        let back = self.blind_retry_from.take();
         if self.auto_correct_once {
             self.auto_correct_once = false;
-            match auto_fix(&a, rf) {
-                Fix::Apply(s, what) => {
-                    let mut q = a.params;
-                    q.offset_hz = s.offset_hz;
-                    q.ls = s.ls;
-                    q.rotation = s.rotation;
-                    self.chp = Some(q);
-                    self.status = Some(sync_status(&what, &s));
-                    applied = true;
-                }
-                Fix::Refused(m) => {
-                    if !self.retry_blind_at_reference(&a, rf) {
-                        self.status = Some(m);
+            let fix = auto_fix(&a, rf);
+            // The retry at the reference failed too: back to the user's shift (analysed
+            // again there), nothing corrected.
+            if let (Some(p), Fix::Refused(_) | Fix::Nothing) = (back, &fix) {
+                self.status = Some(format!(
+                    "{}; also from {:+.4} Hz — back to the virtual shift {:+.4} Hz, offset \
+                     unchanged",
+                    blind_refusal("Auto (blind)", "the data channels'"),
+                    a.params.offset_hz,
+                    p.offset_hz
+                ));
+                self.chp = Some(p);
+                applied = true;
+            } else {
+                match fix {
+                    Fix::Apply(s, what) => {
+                        let mut q = a.params;
+                        q.offset_hz = s.offset_hz;
+                        q.ls = s.ls;
+                        q.rotation = s.rotation;
+                        self.chp = Some(q);
+                        self.status = Some(sync_status(&what, &s));
+                        applied = true;
                     }
-                }
-                Fix::Nothing => {
-                    if !self.retry_blind_at_reference(&a, rf) && auto_is_blind(&a) {
-                        self.status = Some(blind_refusal("Auto (blind)", "the data channels'"));
+                    Fix::Refused(m) => {
+                        if !self.retry_blind_at_reference(&a, rf) {
+                            self.status = Some(m);
+                        }
+                    }
+                    Fix::Nothing => {
+                        if !self.retry_blind_at_reference(&a, rf) && auto_is_blind(&a) {
+                            self.status = Some(blind_refusal("Auto (blind)", "the data channels'"));
+                        }
                     }
                 }
             }
@@ -1938,10 +1964,18 @@ impl OfdmWin {
                 self.clear_channels();
                 self.auto = Auto::None;
                 self.auto_correct_once = false;
+                if let Some(p) = self.blind_retry_from.take() {
+                    self.chp = Some(p);
+                }
             }
             Taken::Cancelled => {
                 self.auto = Auto::None;
                 self.auto_correct_once = false;
+                // A stopped blind retry: the parameters shown go back to the user's shift
+                // (the analysis there is still the current one).
+                if let Some(p) = self.blind_retry_from.take() {
+                    self.chp = Some(p);
+                }
             }
             Taken::Pending => {}
         }

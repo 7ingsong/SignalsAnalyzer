@@ -281,13 +281,16 @@ fn tone_sync_amp(
 /// A weak tone at +12 Hz in bin 82 (the aliases +12 and −18 Hz both lie within
 /// ±spacing/2; bin 81 is the pilot, so only bin 83 can tell the side): the right alias, or the
 /// plain residual (the one within ±Br/2) with a note naming the other — never a confident
-/// wrong side.
+/// wrong side. Amplitudes below the coherence threshold are skipped; at least one runs.
 #[test]
-fn weak_tone_side_uncertain() {
-    for amp in [0.0006, 0.0003, 0.0002] {
+fn weak_tone_beside_the_pilot_never_takes_a_wrong_side() {
+    let mut ran = 0;
+    for amp in [0.0006, 0.0004, 0.0003] {
         let Some((_, s)) = tone_sync_amp(12.0, amp) else {
+            eprintln!("amp {amp}: not coherent");
             continue;
         };
+        ran += 1;
         eprintln!("amp {amp}: {:+.4} {:?}", s.offset_hz, s.warning);
         assert!(
             (s.offset_hz - (TRUE_OFFSET + 12.0)).abs() < 0.1,
@@ -298,4 +301,5 @@ fn weak_tone_side_uncertain() {
             assert!(w.contains("uncertain") && w.contains("may be -18."), "{w}");
         }
     }
+    assert!(ran >= 1, "no amplitude was coherent");
 }

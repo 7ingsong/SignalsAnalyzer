@@ -599,3 +599,63 @@ fn status_line_never_wider_than_the_window() {
         assert!(w.rect.max.x <= limit, "{width} px with the warning: {w:?}");
     }
 }
+
+/// O-42 follow-up: a blind Auto that fails also after its retry at ADP's shift (0 dB: ADP
+/// works, the data's 4th power is not above noise) goes back to the user's shift (analysed
+/// again there) and says so; from within the blind pull-in of ADP's there is no retry.
+#[test]
+fn failed_blind_retry_goes_back_to_the_users_shift() {
+    let mut p = sa_gen::OfdmParams::hf_modem_like(9600.0).with_duration(12.0);
+    p.burst = None;
+    p.offset_hz = TRUE_OFFSET;
+    p.amp = 0.2;
+    p.seed = 5;
+    p.pilots.clear();
+    p.scattered.clear();
+    let x = sa_gen::add_awgn(&sa_gen::ofdm(&p), 0.0, 106);
+    let mut w = OfdmWin::new(
+        1,
+        DocId(1),
+        "hf0",
+        Signal::new(x, 9600.0, "hf0"),
+        Selection::default(),
+    );
+    w.set_auto(Auto::Channels);
+    let mut h = H {
+        ctx: egui::Context::default(),
+        w,
+        time: 0.0,
+        width: 1400.0,
+        nodes: Vec::new(),
+    };
+    h.wait("auto chain");
+    assert!(h.w.error.is_none(), "{:?}", h.w.error);
+    h.w.tab = Tab::Channels;
+    h.frames(3);
+    let adp = h.w.adp.as_ref().unwrap().offset_hz;
+    let own = adp + 1.2;
+    h.analyse_at(own);
+    assert_eq!(h.auto_label(), "Auto (blind)");
+    h.press("Auto (blind)");
+    assert!(h.w.blind_retry_from.is_none());
+    assert!(
+        (h.offset() - own).abs() < 1e-9,
+        "{:+.4} ({})",
+        h.offset(),
+        h.status()
+    );
+    assert!(
+        h.status().contains("back to the virtual shift"),
+        "{}",
+        h.status()
+    );
+    // Within the pull-in: refused at once, no re-analysis at ADP's shift.
+    let near = adp + 0.2;
+    h.analyse_at(near);
+    let ch_gen = h.w.ch_gen;
+    h.press("Auto (blind)");
+    assert_eq!(h.w.ch_gen, ch_gen, "no re-analysis");
+    assert!((h.offset() - near).abs() < 1e-9);
+    assert!(h.status().starts_with("Auto (blind)"), "{}", h.status());
+    assert!(!h.status().contains("analysing again"), "{}", h.status());
+}

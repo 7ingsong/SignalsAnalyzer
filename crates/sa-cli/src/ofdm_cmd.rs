@@ -1093,13 +1093,15 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
         let evm_before = ch.evm_report(None);
         let mut bc = ch.blind_correct();
         // The blind pull-in (about ±Br/(18·M)) is far narrower than the alias bound: no lock
-        // (or a result beyond the bound) from an offset that is not ADP's → analyse again at
-        // ADP's offset and try once more (as the Channels tab's Auto (blind)).
+        // (or a result beyond the bound) from an offset beyond the pull-in of ADP's → analyse
+        // again at ADP's offset and try once more (as the Channels tab's Auto (blind)); when
+        // that fails too, the given offset and its analysis stay (nothing applied).
+        let mut retried_at = None;
         if bc
             .as_ref()
             .is_none_or(|b| (b.sync.offset_hz - reference).abs() > bound)
             && let Some(r) = adp.as_ref().filter(|_| from_adp)
-            && (cp.offset_hz - reference).abs() > 1e-9
+            && (cp.offset_hz - reference).abs() > ch.blind_pull_in_hz()
         {
             let given = cp.offset_hz;
             if !a.input.json {
@@ -1111,14 +1113,29 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
                     given - reference
                 )?;
             }
-            cp.offset_hz = r.offset_hz;
-            cp.ls = r.ls;
-            cp.symbol_rotation = r.symbol_rotation;
-            cp.rotation = 0.0;
-            ch = ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &cp, &sa_dsp::no_progress)
+            let mut q = cp;
+            q.offset_hz = r.offset_hz;
+            q.ls = r.ls;
+            q.symbol_rotation = r.symbol_rotation;
+            q.rotation = 0.0;
+            let ch2 = ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &q, &sa_dsp::no_progress)
                 .map_err(|e| op_error("channels", e))?;
-            restarted_from = restarted_from.or(Some(given));
-            bc = ch.blind_correct();
+            let bc2 = ch2.blind_correct();
+            retried_at = Some(r.offset_hz);
+            if bc2
+                .as_ref()
+                .is_some_and(|b| (b.sync.offset_hz - reference).abs() <= bound)
+            {
+                cp = q;
+                ch = ch2;
+                bc = bc2;
+                restarted_from = restarted_from.or(Some(given));
+            } else if !a.input.json {
+                writeln!(
+                    out,
+                    "blind auto: no lock at ADP's offset either: kept {given:+.4} Hz"
+                )?;
+            }
         }
         match bc {
             Some(bs) => {
@@ -1177,6 +1194,9 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
                     "evm_before_db": evm_before.as_ref().map(|e| e.static_db),
                     "evm_after_db": evm_after.as_ref().map(|e| e.static_db),
                 });
+                if let Some(x) = retried_at.filter(|_| !accept) {
+                    blind_report["retried_at_hz"] = serde_json::json!(x);
+                }
             }
             None => {
                 if !a.input.json {
@@ -1191,6 +1211,9 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
                 blind_report = serde_json::json!({
                     "applied": false, "reference_hz": reference, "bound_hz": bound,
                 });
+                if let Some(x) = retried_at {
+                    blind_report["retried_at_hz"] = serde_json::json!(x);
+                }
             }
         }
     }

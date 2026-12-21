@@ -377,3 +377,49 @@ fn bad_arguments() {
     // A missing file.
     fails(&["ofdm", "channels", "/nonexistent/o33t.wav", "--sync", "40"]);
 }
+
+/// The record without pilots at `snr` dB.
+fn blind_at(snr: f64) -> String {
+    let mut p = OfdmParams::hf_modem_like(9600.0).with_duration(12.0);
+    p.burst = None;
+    p.offset_hz = TRUE_OFFSET;
+    p.amp = 0.2;
+    p.seed = 5;
+    p.pilots.clear();
+    p.scattered.clear();
+    let x = add_awgn(&sa_gen::ofdm(&p), snr, 106);
+    let f = dir().join(format!("blind-{snr}.wav"));
+    write_wav_file(&f, &x, 9600.0, WavSampleFormat::Float32).unwrap();
+    f.to_str().unwrap().to_string()
+}
+
+/// O-42: a blind Auto that fails also after its retry at ADP's offset (0 dB: ADP works, the
+/// data's 4th power is not above noise) keeps the given offset as the final one and says where
+/// it retried; from within the blind pull-in of ADP's (±Br/(18·M) ≈ 0.42 Hz) there is no retry.
+#[test]
+fn failed_blind_retry_keeps_the_offset() {
+    let f = blind_at(0.0);
+    let v = json(&f, &["--offset=2.0", "--blind-auto"]);
+    let b = &v["blind_auto"];
+    assert_eq!(b["applied"], false, "{b}");
+    assert_eq!(final_offset(&v), 2.0, "{v}");
+    let r = f64_of(&b["reference_hz"]);
+    assert_eq!(f64_of(&b["retried_at_hz"]), r, "{b}");
+    assert!(b["restarted_from_hz"].is_null(), "{b}");
+    let t = text(&f, &["--offset=2.0", "--blind-auto"]);
+    assert!(
+        t.contains("no lock at ADP's offset either: kept +2.0000 Hz"),
+        "{t}"
+    );
+    // Within the pull-in: no retry.
+    let near = format!("--offset={}", r + 0.3);
+    let v = json(&f, &[near.as_str(), "--blind-auto"]);
+    let b = &v["blind_auto"];
+    assert_eq!(b["applied"], false, "{b}");
+    assert!(b["retried_at_hz"].is_null(), "{b}");
+    assert!((final_offset(&v) - (r + 0.3)).abs() < 1e-9, "{v}");
+}
+
+fn f64_of(v: &Value) -> f64 {
+    v.as_f64().unwrap_or_else(|| panic!("not a number: {v}"))
+}

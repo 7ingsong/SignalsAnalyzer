@@ -2051,7 +2051,10 @@ tabs:
     the reference's (ADP's, or a typed one) and blind Auto finds no lock or a result beyond
     the alias bound, it analyses again at the reference's shift and tries once more (`Auto
     (blind): no lock from the virtual shift … analysing again from that shift, then Auto`;
-    `sa ofdm channels --blind-auto` likewise from ADP's offset). At an exact alias the result is
+    `sa ofdm channels --blind-auto` likewise from ADP's offset). Not from within the blind
+    pull-in of the reference (about ±Br/(18·M)): nothing to gain there. When the retry fails
+    too, the virtual shift goes back to yours (`… back to the virtual shift …, offset
+    unchanged`; the CLI keeps the given offset and reports `retried_at_hz`). At an exact alias the result is
     wrong without a refusal: at Δ = Br/M QPSK and 16-QAM are accepted with a residual of
     about 0 (a lock Br/M off), and at Δ = Br/8 a QPSK signal is classed π/4-DQPSK with
     M = 8. These ambiguities are fundamental; ADP's offset normally rules them out, so run
