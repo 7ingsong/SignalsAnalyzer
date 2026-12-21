@@ -11,14 +11,16 @@
 //!   length is reported ([`AsyncDecode::mean_stop`]).
 //! * Data bits LSB first (default) or MSB first.
 //! * ITA-2 with the LTRS / FIGS shift state ([`Figures::Ita2`] international figures or the
-//!   US-TTY variant), CR / LF to line breaks (CR LF and CR CR LF give one), BELL and WRU as
+//!   US-TTY variant), CR / LF to line breaks (CR LF, LF CR and CR CR LF give one), BELL and WRU as
 //!   `<BEL>` / `<WRU>`, an optional unshift on space.
 //! * Errors (stop bit not mark, parity error) do not stop the decoding: the character is
 //!   replaced by [`ERROR_CHAR`], counted, and the framer resynchronises on the next edge.
 //!   Every frame records the bit index of its start bit and its place in the text
 //!   ([`DecodedChar`]), so a UI links the text and the bits.
-//! * [`auto_detect`]: tries code × parity × polarity, estimates the stop length from the
-//!   spacing of back-to-back characters and ranks the setups by their error rate.
+//! * [`auto_detect`]: tries the framings (ITA-2, 7, 7 + 1, 8 + 1 bits) × polarity with 1 and
+//!   2 stop samples, ranks them by their framing error rate, then decides the parity from
+//!   the bit after the data and 1 vs 1.5 stop bits from the spacing of back-to-back
+//!   characters.
 //!
 //! Accuracy: on a clean stream (one sample per bit, no bit errors) every character is
 //! decoded and no error is counted, whatever the idle time between characters; a bit error
@@ -209,17 +211,6 @@ impl StopBits {
             "1.5" | "1,5" => Some(StopBits::OneHalf),
             "2" => Some(StopBits::Two),
             _ => None,
-        }
-    }
-
-    /// The nearest of 1 / 1.5 / 2 to a measured stop length (bits).
-    pub fn nearest(bits: f64) -> StopBits {
-        if bits < 1.25 {
-            StopBits::One
-        } else if bits < 1.75 {
-            StopBits::OneHalf
-        } else {
-            StopBits::Two
         }
     }
 }
@@ -421,6 +412,9 @@ struct Frame {
     bits: usize,
     value: u32,
     error: Option<CharError>,
+    /// Ones in the data bits and the bit after them (the parity bit; 0 without parity).
+    ones: u32,
+    extra: u8,
 }
 
 /// Bits between progress reports / cancellation checks.
@@ -465,7 +459,12 @@ fn frames(
             let sh = if p.msb_first { n - 1 - j } else { j };
             value |= u32::from(v) << sh;
         }
-        let parity_ok = parity == Parity::None || parity.ok(ones, b(s + 1 + n));
+        let extra = if parity == Parity::None {
+            0
+        } else {
+            b(s + 1 + n)
+        };
+        let parity_ok = parity == Parity::None || parity.ok(ones, extra);
         let bad_stop = (s + head..end).find(|&i| b(i) == 0);
         let error = match (bad_stop, parity_ok) {
             (Some(_), _) => Some(CharError::Framing),
@@ -477,6 +476,8 @@ fn frames(
             bits: end - s,
             value,
             error,
+            ones,
+            extra,
         });
         // After a bad stop sample, resynchronise on the next edge from that sample on.
         from = bad_stop.unwrap_or(end);
@@ -490,8 +491,18 @@ struct TextSink {
     text: String,
     nchars: usize,
     figs: bool,
-    /// The last code that produced or suppressed output was a CR.
-    last_cr: bool,
+    /// The last code (shifts and NUL aside) was an unpaired CR / LF.
+    nl: Newline,
+}
+
+/// Line break state of [`TextSink`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Newline {
+    None,
+    /// A CR gave a line break (a following LF or CR adds none).
+    Cr,
+    /// An LF gave a line break (a following CR adds none, an LF does).
+    Lf,
 }
 
 /// ITA-2 codes (first transmitted bit = LSB).
@@ -592,7 +603,7 @@ impl TextSink {
             text: String::new(),
             nchars: 0,
             figs: false,
-            last_cr: false,
+            nl: Newline::None,
         }
     }
 
@@ -606,20 +617,26 @@ impl TextSink {
         self.nchars += 1;
     }
 
-    /// CR: a line break, unless right after a CR (CR CR LF is one break).
+    /// CR: a line break, unless it completes a pair (LF CR) or repeats a CR (CR CR LF).
     fn cr(&mut self) {
-        if !self.last_cr {
-            self.push_char('\n');
+        match self.nl {
+            Newline::Cr => {}
+            Newline::Lf => self.nl = Newline::None,
+            Newline::None => {
+                self.push_char('\n');
+                self.nl = Newline::Cr;
+            }
         }
-        self.last_cr = true;
     }
 
-    /// LF: a line break, unless right after a CR.
+    /// LF: a line break, unless it completes a pair (CR LF); LF LF gives two.
     fn lf(&mut self) {
-        if !self.last_cr {
+        if self.nl == Newline::Cr {
+            self.nl = Newline::None;
+        } else {
             self.push_char('\n');
+            self.nl = Newline::Lf;
         }
-        self.last_cr = false;
     }
 
     /// Add a frame; returns `(text_start, text_len)`.
@@ -627,7 +644,7 @@ impl TextSink {
         let start = self.nchars;
         if f.error.is_some() {
             self.push_char(ERROR_CHAR);
-            self.last_cr = false;
+            self.nl = Newline::None;
             return (start, 1);
         }
         let v = f.value;
@@ -640,7 +657,7 @@ impl TextSink {
                 ITA2_LF => self.lf(),
                 ITA2_SPACE => {
                     self.push_char(' ');
-                    self.last_cr = false;
+                    self.nl = Newline::None;
                     if self.p.unshift_on_space {
                         self.figs = false;
                     }
@@ -651,7 +668,7 @@ impl TextSink {
                     } else {
                         self.push_char(ITA2_LTRS[v as usize & 31]);
                     }
-                    self.last_cr = false;
+                    self.nl = Newline::None;
                 }
             },
             AsyncCode::Ascii7 | AsyncCode::Ascii8 => match v {
@@ -667,7 +684,7 @@ impl TextSink {
                         }
                         _ => self.push_char(BLANK_CHAR),
                     }
-                    self.last_cr = false;
+                    self.nl = Newline::None;
                 }
             },
         }
@@ -736,9 +753,24 @@ pub fn decode_with(
 pub struct AutoCandidate {
     pub params: AsyncParams,
     pub frames: usize,
+    /// Stop-bit errors (the ranking).
+    #[serde(default)]
+    pub framing_errors: usize,
+    /// Framing and parity errors.
     pub errors: usize,
-    /// Errors in % of the frames.
+    /// `errors` in % of the frames.
     pub error_rate: f64,
+}
+
+impl AutoCandidate {
+    /// Framing errors in % of the frames.
+    pub fn framing_rate(&self) -> f64 {
+        if self.frames == 0 {
+            100.0
+        } else {
+            100.0 * self.framing_errors as f64 / self.frames as f64
+        }
+    }
 }
 
 /// Result of [`auto_detect`]: the setups, best first.
@@ -756,88 +788,187 @@ impl AutoDetect {
     }
 }
 
-/// Order of preference among setups with the same error rate: the simplest framing that
-/// explains the stream (7E1 data also frame as 8N1, 7N2 data as 8N1 and 7M1).
+/// Framings [`auto_detect`] tries: the code and whether a bit follows the data (7 + 1 is
+/// also 8 data bits without parity).
+const FRAMINGS: [(AsyncCode, bool); 4] = [
+    (AsyncCode::Ita2, false),
+    (AsyncCode::Ascii7, false),
+    (AsyncCode::Ascii7, true),
+    (AsyncCode::Ascii8, true),
+];
+
+/// A parity whose error rate on the bit after the data is below this is taken (random data
+/// give ≈ 50 %); otherwise that bit is data (7 + 1 → 8N) or the lowest-rate parity (8 + 1).
+const PARITY_MAX_RATE: f64 = 0.25;
+
+/// Order of preference among setups with comparable framing error rates: the shortest
+/// framing that explains the stream (7N2 data also frame as 7 + 1 bits), normal polarity.
 fn preference(p: &AsyncParams) -> usize {
-    let polarity = usize::from(p.invert);
     let rank = match (p.code, p.effective_parity()) {
         (AsyncCode::Ita2, _) => 0,
         (AsyncCode::Ascii7, Parity::None) => 1,
-        (AsyncCode::Ascii7, Parity::Even | Parity::Odd) => 2,
-        (AsyncCode::Ascii8, Parity::None) => 3,
-        (AsyncCode::Ascii7, _) => 4,
-        (AsyncCode::Ascii8, Parity::Even | Parity::Odd) => 5,
-        (AsyncCode::Ascii8, _) => 6,
+        (AsyncCode::Ascii7, _) | (AsyncCode::Ascii8, Parity::None) => 2,
+        (AsyncCode::Ascii8, _) => 3,
     };
-    2 * rank + polarity
+    2 * rank + usize::from(p.invert)
 }
 
-/// Auto-detect (D-33): every code × parity (ASCII) × polarity is framed with one stop sample;
-/// its stop length is the nearest of 1 / 1.5 / 2 to the measured gap between back-to-back
-/// characters ([`AsyncDecode::mean_stop`]), the errors are counted with that stop length,
-/// and the setups are ranked by their error rate (Laplace-smoothed, so a setup with a
-/// handful of frames does not win by luck); setups within 10 % (+0.2 points) of the best
-/// rate are ordered by [`preference`]. Order (MSB first), the figures table and unshift on
-/// space are taken from `base`. Uses the first [`AUTO_MAX_BITS`] bits; `None` when
-/// cancelled. An empty list when no setup finds a frame.
+/// Framing statistics of one setup.
+struct Pass {
+    starts: Vec<usize>,
+    framing_errors: usize,
+    /// `(ones, extra)` of the frames with good stop bits.
+    good: Vec<(u32, u8)>,
+}
+
+impl Pass {
+    fn run(
+        bits: &[u8],
+        p: &AsyncParams,
+        progress: sa_dsp::Progress<'_>,
+        span: (f32, f32),
+    ) -> Option<Pass> {
+        let mut out = Pass {
+            starts: Vec::new(),
+            framing_errors: 0,
+            good: Vec::new(),
+        };
+        frames(bits, p, progress, span, |f| {
+            out.starts.push(f.start);
+            if f.error == Some(CharError::Framing) {
+                out.framing_errors += 1;
+            } else {
+                out.good.push((f.ones, f.extra));
+            }
+        })?;
+        Some(out)
+    }
+
+    /// Laplace-smoothed framing error rate (a setup with a handful of frames does not win by
+    /// luck).
+    fn smoothed(&self) -> f64 {
+        (self.framing_errors as f64 + 1.0) / (self.starts.len() as f64 + 2.0)
+    }
+}
+
+/// `a` is no worse than `b`, within 10 % + 0.2 points (smoothed rates).
+fn comparable(a: f64, b: f64) -> bool {
+    a <= b * 1.1 + 0.002
+}
+
+/// 1 or 1.5 stop bits from the gaps between back-to-back characters framed with one stop
+/// sample (`gap` = next start − start − head): with 1.5 stop bits at one bit per symbol the
+/// gaps of 1 and 2 bits alternate (each at least 40 % of them, ≥ 80 % of the consecutive
+/// short pairs differ); 1 stop bit gives mostly gaps of 1 (or idle). A 1-stop stream with
+/// exactly one idle bit after every other character is the same bit stream as a 1.5-stop
+/// one and reads as 1.5.
+fn stop_from_gaps(starts: &[usize], head: usize) -> StopBits {
+    let gaps: Vec<usize> = starts.windows(2).map(|w| w[1] - w[0] - head).collect();
+    let n1 = gaps.iter().filter(|&&g| g == 1).count();
+    let n2 = gaps.iter().filter(|&&g| g == 2).count();
+    let short = |g: usize| g == 1 || g == 2;
+    let (mut pairs, mut alt) = (0usize, 0usize);
+    for w in gaps.windows(2) {
+        if short(w[0]) && short(w[1]) {
+            pairs += 1;
+            alt += usize::from(w[0] != w[1]);
+        }
+    }
+    if n1 + n2 > 0 && 10 * n1.min(n2) >= 4 * (n1 + n2) && pairs > 0 && 10 * alt >= 8 * pairs {
+        StopBits::OneHalf
+    } else {
+        StopBits::One
+    }
+}
+
+/// Auto-detect (D-33). Each framing (ITA-2 5, ASCII 7, 7 + 1, 8 + 1 bits) × polarity is
+/// framed with one and with two stop samples; two are taken when their framing error rate is
+/// comparable (within 10 % + 0.2 points), else one, labelled 1 or 1.5 stop bits from the
+/// gaps between back-to-back characters ([`stop_from_gaps`]). The setups are ranked by the
+/// framing error rate alone (stop bits; Laplace-smoothed), comparable ones by
+/// [`preference`]. The bit after the data then decides the parity: the one of even / odd /
+/// mark / space with the lowest error rate on the frames with good stop bits, if below 25 %;
+/// otherwise 7 + 1 is 8 data bits without parity (8 + 1 keeps the lowest-rate parity). So a
+/// noisy 7E1 stream stays 7E1 (its parity errors count in `errors` but not in the ranking),
+/// and 7-bit text with the 8th bit always 0 reads as 7S1 (the same text as 8N1). Order (MSB
+/// first), the figures table and unshift on space are taken from `base`. Uses the first
+/// [`AUTO_MAX_BITS`] bits; `None` when cancelled; an empty list when no setup finds a frame.
 pub fn auto_detect(
     bits: &[u8],
     base: &AsyncParams,
     progress: sa_dsp::Progress<'_>,
 ) -> Option<AutoDetect> {
     let bits = &bits[..bits.len().min(AUTO_MAX_BITS)];
-    let mut setups = Vec::new();
-    for code in AsyncCode::ALL {
-        let parities: &[Parity] = if code == AsyncCode::Ita2 {
-            &[Parity::None]
-        } else {
-            &Parity::ALL
+    let total = (2 * FRAMINGS.len()) as f32;
+    let mut out: Vec<(AutoCandidate, f64)> = Vec::new();
+    for (i, (code, extra, invert)) in FRAMINGS
+        .iter()
+        .flat_map(|&(c, e)| [(c, e, false), (c, e, true)])
+        .enumerate()
+    {
+        let mut p = AsyncParams {
+            code,
+            parity: if extra { Parity::Even } else { Parity::None },
+            invert,
+            stop: StopBits::One,
+            ..*base
         };
-        for &parity in parities {
-            for invert in [false, true] {
-                setups.push(AsyncParams {
-                    code,
-                    parity,
-                    invert,
-                    stop: StopBits::One,
-                    ..*base
-                });
-            }
-        }
-    }
-    let total = setups.len() as f32;
-    let mut out = Vec::new();
-    for (i, mut p) in setups.into_iter().enumerate() {
-        let span = (i as f32 / total, (i as f32 + 0.5) / total);
-        let mut starts = Vec::new();
-        frames(bits, &p, progress, span, |f| starts.push(f.start))?;
-        if starts.is_empty() {
+        let t0 = i as f32 / total;
+        let one = Pass::run(bits, &p, progress, (t0, t0 + 0.5 / total))?;
+        if one.starts.is_empty() {
             continue;
         }
-        p.stop = mean_stop(&starts, p.head_bits(), 1).map_or(StopBits::One, StopBits::nearest);
-        let (mut n, mut e) = (0usize, 0usize);
-        let span = ((i as f32 + 0.5) / total, (i as f32 + 1.0) / total);
-        frames(bits, &p, progress, span, |f| {
-            n += 1;
-            e += usize::from(f.error.is_some());
-        })?;
-        out.push(AutoCandidate {
-            params: p,
-            frames: n,
-            errors: e,
-            error_rate: if n == 0 {
-                100.0
-            } else {
-                100.0 * e as f64 / n as f64
+        let two = Pass::run(
+            bits,
+            &AsyncParams {
+                stop: StopBits::Two,
+                ..p
             },
-        });
+            progress,
+            (t0 + 0.5 / total, t0 + 1.0 / total),
+        )?;
+        let pass = if !two.starts.is_empty() && comparable(two.smoothed(), one.smoothed()) {
+            p.stop = StopBits::Two;
+            two
+        } else {
+            p.stop = stop_from_gaps(&one.starts, p.head_bits());
+            one
+        };
+        let mut parity_errors = 0;
+        if extra {
+            let good = pass.good.len().max(1) as f64;
+            let (best, errs) = [Parity::Even, Parity::Odd, Parity::Mark, Parity::Space]
+                .into_iter()
+                .map(|q| {
+                    let e = pass.good.iter().filter(|&&(o, x)| !q.ok(o, x)).count();
+                    (q, e)
+                })
+                .min_by_key(|&(_, e)| e)
+                .unwrap_or((Parity::Even, 0));
+            if (errs as f64) / good < PARITY_MAX_RATE || code == AsyncCode::Ascii8 {
+                p.parity = best;
+                parity_errors = errs;
+            } else {
+                p.code = AsyncCode::Ascii8;
+                p.parity = Parity::None;
+            }
+        }
+        let n = pass.starts.len();
+        let errors = pass.framing_errors + parity_errors;
+        out.push((
+            AutoCandidate {
+                params: p,
+                frames: n,
+                framing_errors: pass.framing_errors,
+                errors,
+                error_rate: 100.0 * errors as f64 / n as f64,
+            },
+            pass.smoothed(),
+        ));
     }
-    let smoothed = |c: &AutoCandidate| (c.errors as f64 + 1.0) / (c.frames as f64 + 2.0);
-    let best = out.iter().map(smoothed).fold(f64::INFINITY, f64::min);
-    let tie = best * 1.1 + 0.002;
-    out.sort_by(|a, b| {
-        let (sa, sb) = (smoothed(a), smoothed(b));
-        let (ta, tb) = (sa <= tie, sb <= tie);
+    let best = out.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+    out.sort_by(|(a, sa), (b, sb)| {
+        let (ta, tb) = (comparable(*sa, best), comparable(*sb, best));
         tb.cmp(&ta)
             .then_with(|| {
                 if ta && tb {
@@ -846,12 +977,12 @@ pub fn auto_detect(
                     std::cmp::Ordering::Equal
                 }
             })
-            .then(sa.total_cmp(&sb))
+            .then(sa.total_cmp(sb))
             .then(preference(&a.params).cmp(&preference(&b.params)))
     });
     let _ = progress(1.0);
     Some(AutoDetect {
-        candidates: out,
+        candidates: out.into_iter().map(|c| c.0).collect(),
         bits_used: bits.len(),
     })
 }
@@ -859,6 +990,7 @@ pub fn auto_detect(
 /// ITA-2 codes of a text (test signals, D-33): starts in LTRS, inserts LTRS / FIGS where the
 /// case changes; `\n` → CR LF, letters are upper-cased; characters without a code (in
 /// [`Figures::Ita2`]) are skipped.
+#[doc(hidden)]
 pub fn ita2_encode(text: &str) -> Vec<u32> {
     let mut out = vec![ITA2_LTRS_SHIFT];
     let mut figs = false;
@@ -902,6 +1034,7 @@ pub fn ita2_encode(text: &str) -> Vec<u32> {
 /// per bit: built at two samples per bit (so 1.5 stop bits are exact) and sampled at the
 /// second half of each bit. Mark idle of 4 bits before, 2 after, and `idle[i % len]` extra
 /// bits after character `i` (none when `idle` is empty). Inverted when `p.invert`.
+#[doc(hidden)]
 pub fn encode(values: &[u32], p: &AsyncParams, idle: &[usize]) -> Vec<u8> {
     let n = p.code.data_bits();
     let parity = p.effective_parity();
@@ -1007,6 +1140,15 @@ mod tests {
         };
         let d = decode(&encode(&codes, &us, &[]), &us);
         assert_eq!(d.text, "'$<BEL>!A\n\nA");
+        // LF CR is one break like CR LF; CR LF CR LF two; LF LF two.
+        for (codes, want) in [
+            (&[3u32, 2, 8, 3][..], "A\nA"),
+            (&[3, 8, 2, 8, 2, 3], "A\n\nA"),
+            (&[3, 2, 2, 3], "A\n\nA"),
+            (&[3, 8, 8, 2, 3], "A\nA"),
+        ] {
+            assert_eq!(decode(&encode(codes, &p, &[]), &p).text, want, "{codes:?}");
+        }
         // Unshift on space.
         let codes = [27, 1, 4, 1];
         assert_eq!(decode(&encode(&codes, &p, &[]), &p).text, "3 3");
@@ -1145,17 +1287,63 @@ mod tests {
             ),
         ];
         for (p, vals) in cases {
-            let bits = encode(&vals, &p, &[0, 0, 0, 5]);
+            // Bursts of 8 characters: within a burst 1.5 stop bits make gaps of 1 and 2 in
+            // turn (short bursts with 1 idle bit between them are also 1-stop streams).
+            let bits = encode(&vals, &p, &[0, 0, 0, 0, 0, 0, 0, 9]);
             let a = auto_detect(&bits, &AsyncParams::default(), &no_progress).unwrap();
             let best = a.best().unwrap();
             assert_eq!(best.params, p, "{} → {:?}", p.label(), &a.candidates[..3]);
             assert_eq!(best.errors, 0);
         }
+        // 1 stop bit with mostly one idle bit after the characters: 2 stop samples fail on
+        // the characters without idle, so 1 stop bit; the gaps do not alternate, so not 1.5.
+        for idle in [&[1, 1, 1, 0][..], &[1, 1, 0], &[1, 1, 1, 1, 1, 0, 2]] {
+            let p = ita2(StopBits::One);
+            let bits = encode(&ita, &p, idle);
+            let a = auto_detect(&bits, &AsyncParams::default(), &no_progress).unwrap();
+            let best = a.best().unwrap();
+            assert_eq!(best.params, p, "idle {idle:?} → {:?}", &a.candidates[..3]);
+            assert_eq!(best.errors, 0);
+        }
+        // Noisy 7E1 (bit error rate 0.2 … 1 %): still 7E1 (parity errors do not push it
+        // to 8N1), framing errors far below the other setups'.
+        let p = ascii(AsyncCode::Ascii7, Parity::Even, StopBits::One);
+        let clean = encode(&asc, &p, &[]);
+        for (ber, seed) in [(0.002, 1u64), (0.005, 2), (0.01, 3), (0.01, 4)] {
+            let mut r = sa_gen::Rng::new(seed);
+            let bits: Vec<u8> = clean
+                .iter()
+                .map(|&b| b ^ u8::from(r.uniform() < ber))
+                .collect();
+            let a = auto_detect(&bits, &AsyncParams::default(), &no_progress).unwrap();
+            let best = a.best().unwrap();
+            assert_eq!(best.params, p, "BER {ber} → {:?}", &a.candidates[..3]);
+            assert!(best.framing_rate() < 10.0, "{best:?}");
+        }
+        // 7-bit text with 8 data bits (8th bit 0): read as 7S1, the same text.
+        let p8 = ascii(AsyncCode::Ascii8, Parity::None, StopBits::One);
+        let bits = encode(&asc, &p8, &[]);
+        let a = auto_detect(&bits, &AsyncParams::default(), &no_progress).unwrap();
+        let best = a.best().unwrap().params;
+        assert_eq!((best.code, best.parity), (AsyncCode::Ascii7, Parity::Space));
+        assert_eq!(decode(&bits, &best).text, decode(&bits, &p8).text);
         // Random bits: no setup frames cleanly.
         let mut r = sa_gen::Rng::new(1);
         let noise: Vec<u8> = (0..6000).map(|_| (r.next_u64() & 1) as u8).collect();
         let a = auto_detect(&noise, &AsyncParams::default(), &no_progress).unwrap();
         assert!(a.best().unwrap().error_rate > 15.0, "{:?}", a.best());
+    }
+
+    /// 1 stop bit with one idle bit after every other character is the same bit stream as
+    /// 1.5 stop bits (one sample per bit): the label 1.5 is as right as 1.
+    #[test]
+    fn one_stop_with_alternate_idle_is_a_one_and_half_stop_stream() {
+        let codes = ita2_encode(&rng_text(7, 200));
+        let a = encode(&codes, &ita2(StopBits::OneHalf), &[]);
+        let b = encode(&codes, &ita2(StopBits::One), &[0, 1]);
+        let n = a.len().min(b.len()) - 4;
+        assert_eq!(a[..n], b[..n]);
+        assert_eq!(decode(&b, &ita2(StopBits::OneHalf)).errors(), 0);
     }
 
     #[test]

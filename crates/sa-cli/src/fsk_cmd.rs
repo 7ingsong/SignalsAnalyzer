@@ -1064,6 +1064,9 @@ pub struct DecodeArgs {
     /// Inverted polarity (start bit 1).
     #[arg(long)]
     invert: bool,
+    /// Differential decoding of the stream first (as `bits view --differential`).
+    #[arg(long)]
+    differential: bool,
     /// Data bits MSB first (default LSB first).
     #[arg(long)]
     msb_first: bool,
@@ -1109,7 +1112,8 @@ pub fn run_bits_decode(a: &DecodeArgs, out: &mut impl Write) -> Result<()> {
     use sa_analysis::fsk::async_decode::{
         self as ad, AsyncCode, AsyncParams, Figures, Parity, StopBits,
     };
-    let (bits, fmt) = read_bit_file(&a.file, a.format.as_deref())?;
+    let (raw, fmt) = read_bit_file(&a.file, a.format.as_deref())?;
+    let bits = bitview::transform(&raw, false, a.differential);
     let mut p = AsyncParams {
         code: AsyncCode::parse(&a.code)
             .with_context(|| format!("bad --code '{}' (ita2, ascii7, ascii8)", a.code))?,
@@ -1163,6 +1167,7 @@ pub fn run_bits_decode(a: &DecodeArgs, out: &mut impl Write) -> Result<()> {
                 "bits_used": r.bits_used,
                 "candidates": r.candidates.iter().take(10).map(|c| serde_json::json!({
                     "setup": c.params.label(), "params": c.params, "frames": c.frames,
+                    "framing_errors": c.framing_errors, "framing_rate": c.framing_rate(),
                     "errors": c.errors, "error_rate": c.error_rate,
                 })).collect::<Vec<_>>(),
             })),
@@ -1173,13 +1178,18 @@ pub fn run_bits_decode(a: &DecodeArgs, out: &mut impl Write) -> Result<()> {
     writeln!(out, "{} bits ({fmt:?})", bits.len())?;
     if let Some(r) = &auto {
         writeln!(out, "Auto (first {} bits):", r.bits_used)?;
-        writeln!(out, "  setup                      chars  errors       %")?;
+        writeln!(
+            out,
+            "  setup                      chars  framing       %  errors       %"
+        )?;
         for c in r.candidates.iter().take(5) {
             writeln!(
                 out,
-                "  {:<24} {:>7} {:>7} {:>7.1}",
+                "  {:<24} {:>7} {:>8} {:>7.1} {:>7} {:>7.1}",
                 c.params.label(),
                 c.frames,
+                c.framing_errors,
+                c.framing_rate(),
                 c.errors,
                 c.error_rate
             )?;

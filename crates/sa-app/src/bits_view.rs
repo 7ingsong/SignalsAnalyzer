@@ -212,6 +212,12 @@ pub struct BitWin {
     raster_rows: usize,
     /// Decoded text the user asked to save ([`BitWin::take_save_request`]).
     save_request: Option<String>,
+    /// Key of a decoding that was stopped or failed (not restarted by itself).
+    dec_stopped: Option<decoder::DecodeKey>,
+    /// Laid-out decoded text and its key (decoding, wrap width, font size, colour).
+    dec_galley: Option<(decoder::GalleyKey, Arc<egui::Galley>)>,
+    /// The bit file the viewer was opened from: never overwritten by a save (G-2).
+    pub source: Option<std::path::PathBuf>,
 }
 
 impl std::fmt::Debug for BitWin {
@@ -343,6 +349,9 @@ impl BitWin {
             hover_bit: None,
             raster_rows: 1,
             save_request: None,
+            dec_stopped: None,
+            dec_galley: None,
+            source: None,
         };
         w.restart_stream();
         w
@@ -538,7 +547,11 @@ impl BitWin {
     /// The Decoder panel needs a decoding it has neither got nor started.
     fn decode_wanted(&self) -> bool {
         let key = Some((self.stream_gen, self.dec_params));
-        self.show_decode && self.stream.is_some() && self.dec_key != key && self.dec_job_key != key
+        self.show_decode
+            && self.stream.is_some()
+            && self.dec_key != key
+            && self.dec_job_key != key
+            && self.dec_stopped != key
     }
 
     /// Transform in the background (after Invert / Differential / a new format); the period

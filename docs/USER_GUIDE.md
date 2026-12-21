@@ -1791,15 +1791,26 @@ its Invert / Differential):
   `�` (orange) and counted; the decoding goes on with the next start bit. The line above the
   text gives characters, errors and their %, orange above 10 %; the tooltip splits framing
   and parity errors and gives the stop length measured between back-to-back characters.
-  CR / LF become line breaks (CR LF and CR CR LF one break), BELL and WRU show as `<BEL>` /
+  CR / LF become line breaks (CR LF, LF CR and CR CR LF one break; LF LF two), BELL and WRU show as `<BEL>` /
   `<WRU>`, codes without a printable form as `·`.
-* **Auto** tries every code, parity and polarity, takes the stop length from the spacing of
-  back-to-back characters and keeps the setup with the fewest errors (a background job;
-  the result is noted next to the counts). MSB first and the ITA-2 options are kept.
+* **Auto** (a background job; the result is noted next to the counts) tries each framing —
+  ITA-2 (5 bits), ASCII 7, 7 + 1 and 8 + 1 bits — with both polarities and with one and two
+  stop bits, and ranks them by their **framing** error rate (stop bits not mark); framings
+  about as good (within 10 %) are ordered shortest first, normal polarity first. The bit
+  after the data then decides the parity: even / odd / mark / space if one of them fits at
+  least 75 % of the characters, else it is a data bit (7 + 1 = 8 data bits, no parity). So a
+  noisy 7E1 stream stays 7E1 (its parity errors are counted but do not decide), and 7-bit
+  text sent with 8 data bits reads as 7 bits with space parity (the same text). 1 or 1.5
+  stop bits: 1.5 when the gaps between back-to-back characters alternate 1 and 2 bits, else
+  1 (at one bit per symbol a 1-stop stream with one idle bit after every other character is
+  the same bit stream as a 1.5-stop one). MSB first and the ITA-2 options are kept.
 * The text is selectable; **Copy** copies all of it, **Save…** writes it as a .txt file (the
   panel shows the first 100 000 characters). A click on a character selects its bits (start,
   data, parity, stop) in the raster and scrolls the raster to them; the character under the
   raster pointer is highlighted in the text.
+* Decoding runs in the background with a progress bar and **Stop**; a stopped decoding is
+  not restarted by itself (**Decode** runs it, as does a change of a setting). Save… never
+  writes over the bit file the viewer was opened from.
 
 *Example (async FSK Baudot):* open the bits of the FSK dem with **D**, press **Decoder…**
 and **Auto**: ITA-2 5N1.5 with an error rate of a few % or less means the demodulation and

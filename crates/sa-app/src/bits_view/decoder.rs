@@ -47,6 +47,8 @@ impl Decoded {
 
 /// Key of a decoding: stream generation and settings.
 pub(super) type DecodeKey = (u64, AsyncParams);
+/// Key of the laid-out text: decoding (its address), wrap width, font size, text colour.
+pub(super) type GalleyKey = (usize, u32, u32, Color32);
 
 impl BitWin {
     /// Start the decoding the panel needs (shown, stream ready, settings or stream changed);
@@ -56,10 +58,18 @@ impl BitWin {
             && let Some(o) = h.take_result()
         {
             self.decode_job = None;
-            if let sa_jobs::JobOutcome::Done(d) = o {
-                self.decoded = Some(Arc::new(Decoded::new(d)));
-                self.dec_key = self.dec_job_key.take();
-                self.dec_hl = None;
+            let key = self.dec_job_key.take();
+            match o {
+                sa_jobs::JobOutcome::Done(d) => {
+                    self.decoded = Some(Arc::new(Decoded::new(d)));
+                    self.dec_galley = None;
+                    self.dec_key = key;
+                    self.dec_hl = None;
+                    self.dec_stopped = None;
+                }
+                // Stopped or failed: not restarted until Decode is pressed or the settings
+                // or the stream change.
+                _ => self.dec_stopped = key,
             }
         }
         if let Some(h) = &mut self.auto_job
@@ -80,7 +90,11 @@ impl BitWin {
             return;
         };
         let key = (self.stream_gen, self.dec_params);
-        if !self.show_decode || self.dec_key == Some(key) || self.dec_job_key == Some(key) {
+        if !self.show_decode
+            || self.dec_key == Some(key)
+            || self.dec_job_key == Some(key)
+            || self.dec_stopped == Some(key)
+        {
             return;
         }
         let (bits, p) = (st.bits.clone(), self.dec_params);
@@ -257,8 +271,25 @@ impl BitWin {
                 d.mean_stop
                     .map_or(String::new(), |s| format!("; stop measured {s:.2} bits"))
             ));
-            if self.dec_key.is_some_and(|k| k.1 != self.dec_params) {
-                ui.label(RichText::new("updating…").weak());
+            if self.dec_key != Some((self.stream_gen, self.dec_params)) {
+                ui.label(
+                    RichText::new(if self.decode_job.is_some() {
+                        "updating…"
+                    } else {
+                        "out of date"
+                    })
+                    .weak(),
+                );
+            }
+        }
+        if self.dec_stopped.is_some() && self.decode_job.is_none() {
+            ui.label(RichText::new("decoding stopped").weak());
+            if ui
+                .button("Decode")
+                .on_hover_text("Decode with the current settings")
+                .clicked()
+            {
+                self.dec_stopped = None;
             }
         }
         if let Some(n) = &self.auto_note {
@@ -284,7 +315,12 @@ impl BitWin {
 
     fn decode_text(&mut self, ui: &mut egui::Ui) {
         let Some(dec) = self.decoded.clone() else {
-            ui.label(RichText::new("decoding…").weak());
+            let msg = if self.dec_stopped.is_some() {
+                "not decoded"
+            } else {
+                "decoding…"
+            };
+            ui.label(RichText::new(msg).weak());
             return;
         };
         // The character under the raster pointer.
@@ -299,21 +335,40 @@ impl BitWin {
         let mut text: &str = &dec.d.text[..dec.shown_bytes];
         let font = egui::TextStyle::Monospace.resolve(ui.style());
         let normal = ui.visuals().text_color();
+        // The galley is laid out once per decoding / width / style (up to DISPLAY_MAX
+        // characters); the highlight is painted over it.
+        let cache = &mut self.dec_galley;
+        let dec_ptr = Arc::as_ptr(&dec) as usize;
         let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
-            let job = text_job(buf.as_str(), hl, &font, normal, wrap);
-            ui.fonts_mut(|f| f.layout_job(job))
+            let key = (dec_ptr, wrap.to_bits(), font.size.to_bits(), normal);
+            if let Some((k, g)) = cache.as_ref()
+                && *k == key
+            {
+                return g.clone();
+            }
+            let g = ui.fonts_mut(|f| f.layout_job(text_job(buf.as_str(), &font, normal, wrap)));
+            *cache = Some((key, g.clone()));
+            g
         };
         let out = egui::ScrollArea::vertical()
             .id_salt(("dec_text", self.id))
             .max_height(DECODE_H)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                egui::TextEdit::multiline(&mut text)
+                let out = egui::TextEdit::multiline(&mut text)
                     .id(egui::Id::unique(("dec_edit", self.id)))
                     .desired_width(f32::INFINITY)
                     .desired_rows(4)
                     .layouter(&mut layouter)
-                    .show(ui)
+                    .show(ui);
+                if let Some((a, z)) = hl {
+                    let tint = Color32::from_rgba_unmultiplied(60, 130, 255, 110);
+                    for r in char_rects(&out.galley, a, z) {
+                        ui.painter()
+                            .rect_filled(r.translate(out.galley_pos.to_vec2()), 0.0, tint);
+                    }
+                }
+                out
             })
             .inner;
         if dec.cut {
@@ -325,21 +380,13 @@ impl BitWin {
                 .small(),
             );
         }
-        // A click: the character under the pointer (the cursor lands on the nearest
-        // boundary, left or right of it); keyboard moves: the character after the cursor.
+        // A click: the character under the pointer; keyboard moves: the character after the
+        // cursor.
         let cursor: Option<usize> = out.cursor_range.map(|c| c.primary.index.into());
         let clicked = if out.response.clicked()
             && let Some(p) = out.response.interact_pointer_pos()
         {
-            let local = p - out.galley_pos;
-            let cc = out.galley.cursor_from_pos(local);
-            let x = out.galley.pos_from_cursor(cc).min.x;
-            let idx: usize = cc.index.into();
-            Some(if local.x < x {
-                idx.saturating_sub(1)
-            } else {
-                idx
-            })
+            Some(char_under(&out.galley, p - out.galley_pos))
         } else {
             None
         };
@@ -354,46 +401,75 @@ impl BitWin {
     }
 }
 
-/// Layout of the decoded text: the highlighted character range on a blue background, error
-/// characters in orange.
-fn text_job(
-    s: &str,
-    hl: Option<(usize, usize)>,
-    font: &egui::FontId,
-    normal: Color32,
-    wrap: f32,
-) -> egui::text::LayoutJob {
+/// Character of `galley` under the point `local` (relative to the galley's origin). The
+/// cursor of a point lands on the nearest character boundary: when the point is left of it
+/// (or the boundary is the start of the next wrapped row) the character is the one before.
+pub(super) fn char_under(galley: &egui::Galley, local: egui::Vec2) -> usize {
+    let cc = galley.cursor_from_pos(local);
+    let r = galley.pos_from_cursor(cc);
+    let idx: usize = cc.index.into();
+    if local.x < r.min.x || local.y < r.min.y {
+        idx.saturating_sub(1)
+    } else {
+        idx
+    }
+}
+
+/// Rectangles (galley coordinates) of characters `a..z` of `galley`.
+pub(super) fn char_rects(galley: &egui::Galley, a: usize, z: usize) -> Vec<egui::Rect> {
+    let n: usize = galley.text().chars().count();
+    let glyph_w = galley
+        .rows
+        .iter()
+        .flat_map(|r| r.row.glyphs.first())
+        .map(|g| g.advance_width)
+        .next()
+        .unwrap_or(8.0);
+    (a..z.min(n))
+        .map(|ci| {
+            // A character at a wrapped row break starts the next row.
+            let r0 = galley.pos_from_cursor(egui::text::CCursor {
+                index: ci.into(),
+                prefer_next_row: true,
+            });
+            let r1 = galley.pos_from_cursor(egui::text::CCursor::new(ci + 1));
+            // The next character on the same row gives the right edge; at a row end, a
+            // glyph's advance (monospace: all the same).
+            let x1 = if (r1.min.y - r0.min.y).abs() < 0.5 && r1.min.x > r0.min.x {
+                r1.min.x
+            } else {
+                r0.min.x + glyph_w
+            };
+            egui::Rect::from_min_max(r0.min, egui::pos2(x1, r0.max.y))
+        })
+        .collect()
+}
+
+/// Layout of the decoded text: error characters in orange.
+fn text_job(s: &str, font: &egui::FontId, normal: Color32, wrap: f32) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = wrap;
-    let fmt = |hi: bool, err: bool| egui::TextFormat {
+    let fmt = |err: bool| egui::TextFormat {
         font_id: font.clone(),
         color: if err {
             Color32::from_rgb(255, 140, 60)
         } else {
             normal
         },
-        background: if hi {
-            Color32::from_rgb(40, 90, 190)
-        } else {
-            Color32::TRANSPARENT
-        },
         ..Default::default()
     };
     let mut seg_start = 0;
-    let mut state = (false, false);
-    for (ci, (b, c)) in s.char_indices().enumerate() {
-        let st = (
-            hl.is_some_and(|(a, z)| (a..z).contains(&ci)),
-            c == ad::ERROR_CHAR,
-        );
-        if st != state && b > seg_start {
-            job.append(&s[seg_start..b], 0.0, fmt(state.0, state.1));
+    let mut state = false;
+    for (b, c) in s.char_indices() {
+        let err = c == ad::ERROR_CHAR;
+        if err != state && b > seg_start {
+            job.append(&s[seg_start..b], 0.0, fmt(state));
             seg_start = b;
         }
-        state = st;
+        state = err;
     }
     if seg_start < s.len() || s.is_empty() {
-        job.append(&s[seg_start..], 0.0, fmt(state.0, state.1));
+        job.append(&s[seg_start..], 0.0, fmt(state));
     }
     job
 }
@@ -496,15 +572,99 @@ mod tests {
         run(&mut w, &ctx, 0.0, vec![]);
         // The raster draws after the panel and clears the hover when the pointer is away.
         assert_eq!(w.dec_hl, Some(5));
-        // Highlight layout: three sections around the highlighted character.
+        // Layout: the error character in its own section.
         let font = egui::FontId::monospace(12.0);
-        let job = text_job("AB\u{FFFD}C", Some((1, 2)), &font, Color32::WHITE, 100.0);
-        assert_eq!(job.sections.len(), 4);
+        let job = text_job("AB\u{FFFD}C", &font, Color32::WHITE, 100.0);
+        assert_eq!(job.sections.len(), 3);
         assert_eq!(job.text, "AB\u{FFFD}C");
         // Save.
         w.save_request = w.decoded_text();
         assert_eq!(w.take_save_request().as_deref(), Some(TEXT));
         assert!(w.take_save_request().is_none());
+    }
+
+    /// D-33: a click maps to the glyph under the pointer (left and right halves, a
+    /// multi-character `<BEL>`, a wrapped row); the highlight rectangles cover the glyphs.
+    #[test]
+    fn d33_click_maps_to_the_character_under_the_pointer() {
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .drop_without_applying_deltas();
+        let font = egui::FontId::monospace(14.0);
+        let lay = |s: &str, wrap: f32| {
+            ctx.fonts_mut(|f| f.layout_job(text_job(s, &font, Color32::WHITE, wrap)))
+        };
+        let cur = |g: &egui::Galley, i: usize| g.pos_from_cursor(egui::text::CCursor::new(i));
+        let g = lay("AB<BEL>C", f32::INFINITY);
+        // Glyph advance (positions are snapped to pixels: measure over the row).
+        let w = cur(&g, 8).min.x / 8.0;
+        assert!(w > 1.0);
+        let y = cur(&g, 0).center().y;
+        let at = |x: f32, y: f32| egui::vec2(x, y);
+        let mid = |g: &egui::Galley, i: usize, f: f32| cur(g, i).min.x + f * w;
+        assert_eq!(char_under(&g, at(mid(&g, 0, 0.25), y)), 0);
+        assert_eq!(char_under(&g, at(mid(&g, 0, 0.75), y)), 0);
+        assert_eq!(char_under(&g, at(mid(&g, 1, 0.25), y)), 1);
+        assert_eq!(char_under(&g, at(mid(&g, 1, 0.9), y)), 1);
+        assert_eq!(char_under(&g, at(mid(&g, 4, 0.6), y)), 4);
+        assert_eq!(char_under(&g, at(mid(&g, 7, 0.5), y)), 7);
+        // Inside <BEL>: its frame.
+        let p = AsyncParams::default();
+        let bits = ad::encode(&[1, 3, 27, 11, 31, 25], &p, &[]);
+        let d = ad::decode(&bits, &p);
+        assert_eq!(d.text, "EA<BEL>B");
+        let i = d
+            .char_at_text(char_under(&g, at(mid(&g, 4, 0.6), y)))
+            .unwrap();
+        assert_eq!(d.chars[i].value, 11);
+        // Wrapped rows: `b` = the first character of the second row (its cursor without
+        // prefer-next-row sits at the end of the first row).
+        let g = lay("ABCDEFGHIJ", 4.5 * w);
+        let y0 = cur(&g, 1).center().y;
+        let b = (1..10)
+            .find(|&i| cur(&g, i + 1).center().y > y0 + 1.0)
+            .expect("not wrapped");
+        let y1 = cur(&g, b + 1).center().y;
+        assert_eq!(
+            char_under(&g, at(mid(&g, b - 1, 0.75), y0)),
+            b - 1,
+            "right half of the row's last"
+        );
+        assert_eq!(char_under(&g, at(0.1 * w, y1)), b);
+        assert_eq!(char_under(&g, at(1.5 * w, y1)), b + 1);
+        // Highlight rectangles: one per glyph, on its row.
+        let r = char_rects(&g, b - 1, b + 2);
+        assert_eq!(r.len(), 3);
+        assert!(
+            (r[0].min.x - cur(&g, b - 1).min.x).abs() < 0.5 && (r[0].width() - w).abs() < 1.0,
+            "{r:?}, w {w}"
+        );
+        assert!(r[1].min.x.abs() < 1.0 && r[1].min.y > r[0].min.y, "{r:?}");
+        assert!((r[2].min.x - w).abs() < 1.0, "{r:?}");
+    }
+
+    /// D-33: a stopped decoding is not restarted by itself; Decode (clearing the stop) or a
+    /// new setting runs it again.
+    #[test]
+    fn d33_stopped_decoding_stays_stopped() {
+        let mut w = BitWin::new(1, "t", ita2_stream());
+        wait(&mut w);
+        w.show_decode = true;
+        let key = (w.stream_gen, w.dec_params);
+        w.dec_stopped = Some(key);
+        wait(&mut w);
+        assert!(w.decoded.is_none() && w.decode_job.is_none());
+        w.dec_stopped = None;
+        wait(&mut w);
+        assert_eq!(w.decoded.as_ref().unwrap().d.text, TEXT);
+        // A cancelled job records its key.
+        w.dec_params.stop = StopBits::Two;
+        w.poll();
+        w.decode_job.as_ref().unwrap().cancel();
+        wait(&mut w);
+        if w.dec_key != Some((w.stream_gen, w.dec_params)) {
+            assert_eq!(w.dec_stopped, Some((w.stream_gen, w.dec_params)));
+        }
     }
 
     /// E-5: the decoder settings round-trip through a session; old sessions get the

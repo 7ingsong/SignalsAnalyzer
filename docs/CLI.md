@@ -508,19 +508,23 @@ sa bits decode bits.txt --auto --json                 # text, statistics, charac
 
 `bits decode` (D-33) is the asynchronous character decoder of the viewer's Decoder panel:
 start bit, `--code ita2|ascii7|ascii8` (5 / 7 / 8 data bits, LSB first; `--msb-first`),
-`--parity none|even|odd|mark|space` (ASCII), `--stop 1|1.5|2`, `--invert` (start bit 1).
+`--parity none|even|odd|mark|space` (ASCII), `--stop 1|1.5|2`, `--invert` (start bit 1), `--differential` (differential decoding of the stream first).
 ITA-2 keeps the LTRS / FIGS shift state (`--figures ita2|us`: international or US-TTY
 figures; `--unshift-on-space`); CR / LF become line breaks, BELL / WRU print as `<BEL>` /
 `<WRU>`, codes without a printable form as `·`. The framer resynchronises on every start-bit
 edge. A frame whose stop bit is not mark (framing error) or whose parity is wrong prints as
 `�`; the summary line gives characters, errors, % (framing / parity) and the stop length
-measured between back-to-back characters. `--auto` tries code × parity × polarity (stop from
-the measured spacing; order and figures as given), prints the five best setups with their
-errors and decodes with the best (an error if none frames a character). `--positions` lists
+measured between back-to-back characters. `--auto` frames the stream as ITA-2, ASCII 7, 7 + 1
+and 8 + 1 bits × polarity × 1 / 2 stop bits, ranks by the framing error rate alone, takes the
+parity from the bit after the data (below 25 % parity errors, else 8 data bits) and 1 vs 1.5
+stop bits from the gaps between back-to-back characters (order and figures as given), prints
+the five best setups with their framing and total errors and decodes with the best (an error
+if none frames a character). `--positions` lists
 each character's start-bit index, data bits and text instead of the text. JSON: `setup`,
 `params`, `characters`, `errors`, `framing_errors`, `parity_errors`, `error_rate` (%),
 `mean_stop`, `text`, `chars[]` (`start`, `bits`, `value`, `error`, `text_start`, `text_len`
-in characters) and with `--auto` `auto.candidates[]`.
+in characters) and with `--auto` `auto.candidates[]` (`setup`, `params`, `frames`, `framing_errors`,
+`framing_rate`, `errors`, `error_rate`).
 
 ## OFDM
 

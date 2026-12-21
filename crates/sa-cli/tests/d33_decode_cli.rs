@@ -62,6 +62,18 @@ fn d33_decode_ita2_text_and_json() {
     for c in chars {
         assert_eq!(bits[c["start"].as_u64().unwrap() as usize], 0);
     }
+    // A differentially encoded copy decodes with --differential.
+    let mut prev = 0u8;
+    let diff: Vec<u8> = bits
+        .iter()
+        .map(|&b| {
+            prev ^= b;
+            prev
+        })
+        .collect();
+    let fd = write_bits("ita2_diff.txt", &diff);
+    let out = ok(&["bits", "decode", fd.to_str().unwrap(), "--differential"]);
+    assert!(out.contains(TEXT) && out.contains("0 errors"), "{out}");
     // Positions listing.
     let out = ok(&["bits", "decode", path, "--positions", "--stop", "1"]);
     assert!(

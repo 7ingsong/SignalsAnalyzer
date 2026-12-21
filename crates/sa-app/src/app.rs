@@ -30,6 +30,8 @@ use crate::wave_view::{CcfOverlay, WaveMode, WaveView};
 #[cfg(test)]
 mod e6_tester_tests;
 // The F-12 tests share the U-7 app harness, which is Unix-only.
+#[cfg(test)]
+mod d33_tests;
 #[cfg(all(test, unix))]
 mod f12_tester_tests;
 #[cfg(all(test, unix))]
@@ -2929,6 +2931,7 @@ impl SaApp {
                 self.bitwins.push(b);
             }
             PpAction::SaveBits => {
+                let src = self.source_files();
                 let Some(w) = self.phaseplanes.iter_mut().find(|w| w.id == win) else {
                     return;
                 };
@@ -2944,12 +2947,6 @@ impl SaApp {
                     .set_file_name(format!("bits.{ext}"))
                     .save_file()
                 {
-                    let src: Vec<PathBuf> = self
-                        .graph
-                        .iter()
-                        .filter_map(|n| n.signal.info.source_path.as_deref())
-                        .flat_map(sa_io::sigmf::companion_paths)
-                        .collect();
                     if src.iter().any(|s| sa_io::same_file(&path, s)) {
                         self.errors
                             .push("Refusing to overwrite a source file".into());
@@ -3491,14 +3488,22 @@ impl SaApp {
         self.source_hit(&[path.to_path_buf()]).is_some()
     }
 
-    /// The source file of an open document (both files of a SigMF pair count) that one of
-    /// `targets` would overwrite (G-2).
+    /// The source file of an open document (both files of a SigMF pair count) or the bit
+    /// file of a bit viewer (D-33) that one of `targets` would overwrite (G-2).
     fn source_hit(&self, targets: &[PathBuf]) -> Option<PathBuf> {
+        self.source_files()
+            .into_iter()
+            .find(|s| targets.iter().any(|t| sa_io::same_file(t, s)))
+    }
+
+    /// Files never written (G-2): the documents' sources and the bit viewers' bit files.
+    fn source_files(&self) -> Vec<PathBuf> {
         self.graph
             .iter()
             .filter_map(|n| n.signal.info.source_path.as_deref())
             .flat_map(sa_io::sigmf::companion_paths)
-            .find(|s| targets.iter().any(|t| sa_io::same_file(t, s)))
+            .chain(self.bitwins.iter().filter_map(|w| w.source.clone()))
+            .collect()
     }
 
     /// Write an exported file (bit stream, CSV); never over a source file (G-2).
@@ -4607,11 +4612,9 @@ impl SaApp {
                 match std::fs::read(&p) {
                     Ok(d) => {
                         let w = self.win_id();
-                        self.bitwins.push(crate::bits_view::BitWin::from_file(
-                            w,
-                            &Self::file_name(&p),
-                            d,
-                        ));
+                        let mut b = crate::bits_view::BitWin::from_file(w, &Self::file_name(&p), d);
+                        b.source = Some(p.clone());
+                        self.bitwins.push(b);
                     }
                     Err(e) => self.errors.push(format!("{}: {e}", p.display())),
                 }
