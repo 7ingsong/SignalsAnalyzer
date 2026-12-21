@@ -4310,3 +4310,7 @@ mod tests {
 /// QA of GitHub issue #4: session compatibility of the level scale (tester's tests).
 #[cfg(test)]
 mod qa_issue4;
+
+/// S-10 (GitHub #45): Scale SA / PSD and Avg on the sonogram window (tester's tests).
+#[cfg(test)]
+mod s10t_tests;

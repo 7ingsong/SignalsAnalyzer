@@ -58,6 +58,8 @@ mod pp40_tests;
 mod pp46t_tester_tests;
 #[cfg(test)]
 mod pp49_tests;
+#[cfg(test)]
+mod s10t_tester_tests;
 mod session;
 #[cfg(test)]
 mod status_bar_tests;
