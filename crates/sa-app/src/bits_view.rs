@@ -1523,6 +1523,8 @@ impl BitWin {
 
 #[cfg(test)]
 mod d30t_tests;
+#[cfg(test)]
+mod d33t_tests;
 
 #[cfg(test)]
 mod tests {
