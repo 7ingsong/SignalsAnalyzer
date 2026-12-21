@@ -8,156 +8,19 @@
 //! - A permanent drop of 13 dB, then a carrier step: the lock on the lower level clears the
 //!   fade guard's gap state, so the re-check takes the step on its strength again.
 //! - A CW interferer that appears together with a carrier step is never taken.
-//! - A PSK with a residual carrier (8-PSK 1 / 5 %, QPSK 10 % of its power) still has its
-//!   step taken; 8-PSK with 10 % is `#[ignore]`d (the AFC takes no line on it at all).
+//! - A PSK with a residual carrier (8-PSK 1 / 5 / 7 / 10 %, QPSK 10 % of its power) still has
+//!   its step taken.
 //! - Offset QPSK and π/4-DQPSK bursts after a gap, 100 Hz apart.
 //! - NonStop (two passes) with and without AutoReset on a burst record.
 //!
 //! The limits are P-12's: 3 Hz (Slow / Medium), 6 Hz (Fast / Hard) after the acquisition.
 
 mod ht_common;
+mod p12t_common;
 
 use ht_common::{Mod, demod, limit, params};
-use sa_analysis::phaseplane::{DemodResult, OffsetMode, PllSpeed};
-use sa_core::{Complex32, Samples, Signal};
-use sa_gen::{Constellation, Pulse, ShapedExtra, ShapedParams};
-use std::f64::consts::TAU;
-
-const SR: f64 = 8000.0;
-const BR: f64 = 2400.0;
-const FC: f64 = 1800.0;
-
-/// A synthetic record (complex I/Q, 8 kHz, RRC 0.35 at 2400 Bd, carrier `FC`).
-struct Rec {
-    m: Mod,
-    /// Offset QPSK (Q delayed by half a symbol; `m` must be QPSK).
-    oqpsk: bool,
-    /// Es/N0 of the signal at 0 dB gain, dB (the noise is constant over the record).
-    esn0: f64,
-    secs: f64,
-    seed: u64,
-    /// Fraction of the signal's power in an unmodulated residual carrier (it moves with it).
-    resid: f64,
-    /// A steady tone `(from s, Hz from FC, dB over the noise in the symbol band)`.
-    tone: Option<(f64, f64, f64)>,
-}
-
-impl Rec {
-    fn new(m: Mod, esn0: f64, secs: f64, seed: u64) -> Rec {
-        Rec {
-            m,
-            oqpsk: false,
-            esn0,
-            secs,
-            seed,
-            resid: 0.0,
-            tone: None,
-        }
-    }
-
-    /// The record with the signal's gain `gain_db(t)` (None: no signal) and carrier offset
-    /// `df(t)` Hz (phase continuous), AWGN at `esn0` relative to the 0 dB signal.
-    fn build(&self, gain_db: impl Fn(f64) -> Option<f64>, df: impl Fn(f64) -> f64) -> Signal {
-        let len = (self.secs * SR) as usize;
-        let cons = match self.m {
-            Mod::Bpsk => Constellation::Bpsk,
-            Mod::Qpsk | Mod::Pi4 => Constellation::Qpsk,
-            Mod::Psk8 => Constellation::Psk8,
-            Mod::Qam16 => Constellation::Qam16,
-            Mod::Qam64 => Constellation::Qam64,
-        };
-        let p = ShapedParams {
-            constellation: cons,
-            pulse: Pulse::rrc(0.35),
-            sample_rate: SR,
-            carrier: FC,
-            baud: BR,
-            len,
-            amp: 1.0,
-            complex: true,
-            seed: self.seed,
-        };
-        let symbols = (self.m == Mod::Pi4)
-            .then(|| sa_gen::pi4_dqpsk_points(sa_gen::shaped_symbol_count(&p), self.seed).0);
-        let Samples::Complex(x) = sa_gen::shaped_with(
-            &p,
-            &ShapedExtra {
-                symbols,
-                q_offset: self.oqpsk,
-                ..ShapedExtra::default()
-            },
-        ) else {
-            unreachable!()
-        };
-        let ps = x.iter().map(|v| f64::from(v.norm_sqr())).sum::<f64>() / len as f64;
-        let (a_mod, a_car) = ((1.0 - self.resid).sqrt(), (self.resid * ps).sqrt());
-        let esn0 = 10f64.powf(self.esn0 / 10.0);
-        let mut ph = 0.0f64;
-        let mut y = Vec::with_capacity(len);
-        for (i, v) in x.iter().enumerate() {
-            let t = i as f64 / SR;
-            let mut s = Complex32::new(0.0, 0.0);
-            if let Some(g) = gain_db(t) {
-                let car = Complex32::from_polar(a_car as f32, (TAU * FC * t) as f32);
-                let g = 10f64.powf(g / 20.0) as f32;
-                s = (*v * a_mod as f32 + car) * g * Complex32::from_polar(1.0, ph as f32);
-            }
-            if let Some((from, off, db)) = self.tone
-                && t >= from
-            {
-                let a = (ps / esn0 * 10f64.powf(db / 10.0)).sqrt();
-                s += Complex32::from_polar(a as f32, (TAU * (FC + off) * t) as f32);
-            }
-            y.push(s);
-            ph = (ph + TAU * df(t) / SR) % TAU;
-        }
-        let n0 = ps / esn0 * SR / BR;
-        let Samples::Complex(n) = sa_gen::white_noise(len, n0.sqrt(), true, self.seed + 99) else {
-            unreachable!()
-        };
-        for (a, b) in y.iter_mut().zip(n.iter()) {
-            *a += *b;
-        }
-        Signal::new(Samples::Complex(y.into()), SR, "p12t")
-    }
-}
-
-/// Symbol index of `t` seconds (one pass).
-fn k(t: f64) -> usize {
-    (t * BR) as usize
-}
-
-/// Largest distance of the tracked carrier from `FC + truth(t)` over `t0…t1` s of the pass
-/// starting at symbol `base` (not past the start of the next pass).
-fn dev(r: &DemodResult, base: usize, t0: f64, t1: f64, truth: impl Fn(f64) -> f64) -> f64 {
-    let end = r
-        .pass_starts
-        .iter()
-        .copied()
-        .find(|&s| s > base)
-        .unwrap_or(usize::MAX)
-        .min(base + k(t1));
-    r.track
-        .iter()
-        .filter(|p| p.symbol >= base + k(t0) && p.symbol < end)
-        .map(|p| (p.carrier_hz - FC - truth((p.symbol - base) as f64 / BR)).abs())
-        .fold(0.0, f64::max)
-}
-
-/// Smallest distance of the tracked carrier from `f` Hz over `t0…t1` s.
-fn nearest(r: &DemodResult, t0: f64, t1: f64, f: f64) -> f64 {
-    r.track
-        .iter()
-        .filter(|p| p.symbol >= k(t0) && p.symbol < k(t1))
-        .map(|p| (p.carrier_hz - f).abs())
-        .fold(f64::INFINITY, f64::min)
-}
-
-fn run(s: &Signal, m: Mod, pll: PllSpeed, eq: bool) -> DemodResult {
-    let mut p = params(m, pll, FC, BR);
-    p.eq.enabled = eq;
-    demod(s, &p)
-}
+use p12t_common::{BR, FC, Rec, ResidualRun, dev, nearest, residual_sweep, run};
+use sa_analysis::phaseplane::{OffsetMode, PllSpeed};
 
 /// A shallow fade longer than `EQ_FADE_MAX` strobes while locked (the reviewer's open
 /// point): 8-PSK, Es/N0 32 dB, carrier drifting 1 Hz/s, the signal 12 / 15 / 18 dB down from
@@ -339,15 +202,66 @@ fn a_residual_carrier_does_not_block_a_step() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
-/// 8-PSK with a residual carrier of 7…10 % of its power: the step (+30 Hz at 4 s, Hard) is
-/// not followed (31.9 / 31.6 Hz off with 10 %, eq off / on; the base f83aac9 the same). Not
-/// the re-check's CW test: the AFC takes no line on any block, also the first (the carrier,
-/// a third of the signal's amplitude, bends the 8-PSK points, so the X^8 line collapses), and
-/// the decision-directed loop stays unlocked from the start.
+/// 8-PSK with a residual carrier of 7 / 10 % of its power: the step (+30 Hz at 4 s, Hard) is
+/// followed within the limit after 6 s, with and without the equalizer.
+///
+/// Fixed (was `#[ignore]`d, 31.9 / 31.6 Hz off with 10 %, eq off / on; the base f83aac9 the
+/// same): the carrier, a third of the signal's amplitude, bends the 8-PSK points by up to
+/// 20°, so the X^8 line collapsed and the AFC took no line on any block, and the decisions
+/// (22.5° from the boundaries) failed so the loop stayed unlocked. Now the AFC removes the
+/// strongest plain-spectrum line before X^M when it finds no line and takes the line found
+/// at that tone's carrier (`SymbolSync::measure_afc`), the re-check compares the lines
+/// without it, and the loop removes the running mean of the derotated symbols before the
+/// decisions (`ResidualMean`). Measured after 6 s (eq off / on): 10 % 0.64 / 1.39 Hz.
 #[test]
-#[ignore = "AFC limitation: no X^8 line on an 8-PSK with a 7…10 % residual carrier (also base)"]
 fn a_large_residual_carrier_on_8psk_is_followed() {
-    let fails = residual_runs(&[(Mod::Psk8, 14.0, 30.0, &[0.1], &[PllSpeed::Hard])]);
+    let fails = residual_runs(&[(Mod::Psk8, 14.0, 30.0, &[0.07, 0.1], &[PllSpeed::Hard])]);
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// The residual-carrier sweep's reduced set (the full one, BPSK / QPSK / 8-PSK with 3…15 %
+/// at every speed, two seeds, is `slow_p12t_residual_carrier.rs`): 25 Hz off from the start,
+/// 30 Hz more at 5 s; within the speed's limit after 1.5 s and after the step.
+#[test]
+fn residual_carriers_are_acquired_and_followed() {
+    let runs: Vec<ResidualRun> = [
+        (Mod::Psk8, 14.0, 0.1, PllSpeed::Fast),
+        (Mod::Psk8, 14.0, 0.15, PllSpeed::Medium),
+        (Mod::Qpsk, 12.0, 0.15, PllSpeed::Hard),
+        (Mod::Bpsk, 10.0, 0.07, PllSpeed::Slow),
+    ]
+    .into_iter()
+    .flat_map(|(m, esn0, resid, pll)| [false, true].map(|eq| (m, esn0, resid, pll, eq, 31)))
+    .collect();
+    let (fails, lines) = residual_sweep(&runs, limit);
+    for l in &lines {
+        println!("{l}");
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// The AFC's residual-carrier path takes no CW interferer: 8-PSK at Es/N0 14 dB on the
+/// entered carrier with a steady tone 60 Hz off at 10 % of the signal's power (4 dB over the
+/// in-band noise) from the start. A line found once the tone is removed is the PSK's, not at
+/// the tone, so it is not taken by that path; the carrier stays within the speed's limit
+/// after 1.5 s and the AFC never reports the tone (60 Hz).
+#[test]
+fn a_cw_interferer_is_not_taken_as_a_residual_carrier() {
+    let mut rec = Rec::new(Mod::Psk8, 14.0, 8.0, 33);
+    rec.tone = Some((0.0, 60.0, 4.0));
+    let s = rec.build(|_| Some(0.0), |_| 0.0);
+    let mut fails = Vec::new();
+    for pll in [PllSpeed::Medium, PllSpeed::Fast, PllSpeed::Hard] {
+        for eq in [false, true] {
+            let r = run(&s, Mod::Psk8, pll, eq);
+            let d = dev(&r, 0, 1.5, 8.0, |_| 0.0);
+            let afc = r.stats.afc_offset_hz;
+            println!("{} eq {eq}: dev {d:.2}, AFC {afc:?}", pll.name());
+            if d > limit(pll) || afc.is_some_and(|a| (a - 60.0).abs() < 10.0) {
+                fails.push(format!("{} eq {eq}: dev {d:.2}, AFC {afc:?}", pll.name()));
+            }
+        }
+    }
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 

@@ -112,6 +112,15 @@
 //! leak then pulls towards it, not towards the old carrier); a steady tone (a line that goes
 //! with the tone at its carrier, [`modulated_line_share`]) is never taken.
 //!
+//! **Residual carrier of an M-PSK** (P-12 follow-up): an unsuppressed carrier of 7 % or more
+//! of an 8-PSK's power bends the points so far that the X^8 line collapses and the decisions
+//! fail. The AFC then measures again with the strongest plain-spectrum line removed and takes
+//! the line only at that tone's carrier (`SymbolSync::measure_afc`); the re-check compares
+//! its lines without it; the loop removes the running mean of the derotated symbols (or of
+//! the equalizer's input) before the decisions while it holds [`RESIDUAL_ON_SHARE`]…
+//! [`RESIDUAL_MAX_SHARE`] of their power (`ResidualMean`). Without a residual carrier the
+//! demodulation is unchanged.
+//!
 //! **Integral gain on unreliable decisions** (task H, [`PllSpeed::carrier_ki_max`]): once the
 //! carrier has locked or the AFC has measured it, the carrier loop's integral gain of an
 //! M-PSK follows its running decision-free M2M4 S/N. From the level where the decisions are
@@ -677,6 +686,11 @@ pub const AFC_RECHECK_NEAR_BINS: f64 = 16.0;
 /// M-PSK's, whose line stays with the modulation also when it carries a residual carrier
 /// (`SymbolSync::recheck_afc`).
 pub const AFC_RECHECK_CW_RATIO: f64 = 0.5;
+/// Smallest share of the AFC block's power in a plain-spectrum line taken as an M-PSK's
+/// residual carrier and removed before the X^M measurement when the AFC found no line
+/// (`SymbolSync::measure_afc`; 8-PSK with 7 % or more of its power in the carrier has no
+/// X^8 line, with 5 % it still has).
+pub const AFC_RESIDUAL_MIN_SHARE: f64 = 0.02;
 /// Symbols after an equalizer (re)start or a new acquisition for which the acquisition keeps
 /// the full integral gain while the equalizer is blind (CMA), without an AFC line: the CMA's
 /// warm-up and its shortest stretch in a mode (`SymbolSync::carrier_ki`).
@@ -967,6 +981,18 @@ pub fn modulated_line_share(block: &[Complex32], sr: f64, m: u32, f: f64, res: f
         })
         .collect();
     (excess(&rest).0 / before).sqrt()
+}
+
+/// `block` with the tone `a·e^{j2πfi/sr}` subtracted.
+fn remove_tone(block: &[Complex32], sr: f64, f: f64, a: C64) -> Vec<Complex32> {
+    block
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| {
+            let t = a * sa_dsp::spectral::phasor(i, f, sr);
+            x - Complex32::new(t.re as f32, t.im as f32)
+        })
+        .collect()
 }
 
 /// `Σ w[i]·e^{−j2πfi/sr} / n`.
@@ -1616,6 +1642,65 @@ impl Ema {
     }
 }
 
+/// Symbols of the running mean of the derotated symbols that estimates an M-PSK's residual
+/// carrier ([`ResidualMean`]).
+pub const RESIDUAL_SYMBOLS: f64 = 512.0;
+/// The residual carrier is removed before the decisions from this share of the derotated
+/// symbols' power in their running mean (off again under half of it). The mean of 512
+/// symbols of a PSK without one holds ≈ 0.001 of their power (exceeding 0.03: e^−30).
+pub const RESIDUAL_ON_SHARE: f64 = 0.03;
+/// … and up to this share: above it the signal is carrier-dominated (a low-index PSK, see
+/// [`CARRIER_DOMINANT`]), whose loop locks on the carrier as before.
+pub const RESIDUAL_MAX_SHARE: f64 = 0.5;
+
+/// Running estimate of an M-PSK's residual (unsuppressed) carrier in the derotated symbols
+/// (P-12 follow-up): while the carrier loop tracks, the carrier is a constant point `μ`
+/// (`E[a] = 0` for the PSK's symbols), the mean over [`RESIDUAL_SYMBOLS`]; while the loop is
+/// off, the carrier turns and its mean decays. Removed from the symbols before the decisions
+/// and the phase error when it holds [`RESIDUAL_ON_SHARE`]…[`RESIDUAL_MAX_SHARE`] of their
+/// power: a carrier of 10 % of an 8-PSK's power (a third of its amplitude) bends the points
+/// by up to 20°, nearly the decision distance (22.5°). Off, the symbols are untouched.
+#[derive(Debug, Clone, Default)]
+struct ResidualMean {
+    mean: C64,
+    power: f64,
+    n: usize,
+    on: bool,
+}
+
+impl ResidualMean {
+    /// Add the derotated symbol `z` and return it with the residual carrier removed (when on).
+    fn clean(&mut self, z: Complex32) -> Complex32 {
+        // The plain mean until the window is full (no start-up bias), then the running one.
+        self.n += 1;
+        let k = 1.0 / (self.n as f64).min(RESIDUAL_SYMBOLS);
+        let v = C64::new(f64::from(z.re), f64::from(z.im));
+        self.mean += (v - self.mean) * k;
+        self.power += (v.norm_sqr() - self.power) * k;
+        let share = if self.power > 0.0 {
+            self.mean.norm_sqr() / self.power
+        } else {
+            0.0
+        };
+        let warm = self.n as f64 >= RESIDUAL_SYMBOLS;
+        self.on = warm
+            && share <= RESIDUAL_MAX_SHARE
+            && share
+                >= if self.on {
+                    0.5 * RESIDUAL_ON_SHARE
+                } else {
+                    RESIDUAL_ON_SHARE
+                };
+        self.offset().map_or(z, |m| z - m)
+    }
+
+    /// The residual carrier being removed, if any.
+    fn offset(&self) -> Option<Complex32> {
+        self.on
+            .then(|| Complex32::new(self.mean.re as f32, self.mean.im as f32))
+    }
+}
+
 /// Symbols of the lock-indicator window.
 pub const LOCK_WINDOW: usize = 256;
 
@@ -1745,6 +1830,8 @@ pub struct SymbolSync {
     /// error).
     ac_mean: (Ema, Ema),
     ac_s: Ema,
+    /// An M-PSK's residual carrier in the derotated symbols (removed before the decisions).
+    resid: ResidualMean,
     /// Output symbols.
     pub symbols: Vec<Symbol>,
     /// Trajectory points (TRAJ_PTS per symbol).
@@ -1882,6 +1969,7 @@ impl SymbolSync {
             err_w: Ema::new(256.0),
             ac_mean: (Ema::new(256.0), Ema::new(256.0)),
             ac_s: Ema::new(256.0),
+            resid: ResidualMean::default(),
             symbols: Vec::new(),
             trajectory: Vec::new(),
             halves: None,
@@ -1989,6 +2077,7 @@ impl SymbolSync {
         self.err_w = Ema::new(256.0);
         self.ac_mean = (Ema::new(256.0), Ema::new(256.0));
         self.ac_s = Ema::new(256.0);
+        self.resid = ResidualMean::default();
         if let Some(e) = &mut self.eq {
             e.reset();
         }
@@ -2409,7 +2498,62 @@ impl SymbolSync {
         self.eq_flush();
     }
 
+    /// The AFC's measurement ([`Self::measure_afc_line`]); when it takes no line on an M-PSK,
+    /// again with a residual carrier removed ([`Self::residual_carrier`]): a carrier of 7 %
+    /// or more of an 8-PSK's power (a third of its amplitude) bends the points by up to 20°,
+    /// so the X^8 line collapses (P-12 follow-up). The line measured without the tone is
+    /// taken only when it is the tone's carrier (within [`AFC_REFINE_BINS`] of its
+    /// resolution): a residual carrier moves with the signal, a CW interferer elsewhere in the
+    /// band does not, and a tone alone leaves no line. Nothing changes where the first
+    /// measurement takes a line or no strong tone is found.
     fn measure_afc(&mut self) {
+        self.measure_afc_line();
+        if self.afc_offset.is_some() || self.c.kind().is_qam() {
+            return;
+        }
+        let Some((f, a)) = self.residual_carrier() else {
+            return;
+        };
+        let saved = (self.omega, self.theta, self.afc_res);
+        let clean = remove_tone(&self.buf, self.out_rate, f, a);
+        let full = std::mem::replace(&mut self.buf, clean);
+        self.measure_afc_line();
+        self.buf = full;
+        let tol = AFC_REFINE_BINS * self.afc_res.max(self.out_rate / self.buf.len() as f64);
+        if self.afc_offset.is_some_and(|df| (df - f).abs() > tol) {
+            self.afc_offset = None;
+            (self.omega, self.theta, self.afc_res) = saved;
+        }
+    }
+
+    /// A residual carrier of an M-PSK on the AFC's block (its first
+    /// [`AFC_COARSE_SYMBOLS`] symbols): the strongest line of the plain spectrum within the
+    /// AFC's search (the strict CFAR test of [`band_peak`]), refined by Measurement of Freq
+    /// within ±2 bins, holding at least [`AFC_RESIDUAL_MIN_SHARE`] of the block's power.
+    /// Returns its frequency (Hz from the guess) and complex amplitude at sample 0.
+    fn residual_carrier(&self) -> Option<(f64, C64)> {
+        let n = self
+            .buf
+            .len()
+            .min((AFC_COARSE_SYMBOLS as f64 * self.sps) as usize);
+        if n < 64 {
+            return None;
+        }
+        let block = &self.buf[..n];
+        let mf = f64::from(self.c.order());
+        let search = AUTO_CARRIER_RANGE.min(AFC_RANGE.max(0.9 / mf));
+        let lim = (search * self.p.br).min(0.45 * self.out_rate);
+        let f0 = band_peak(block, self.out_rate, -lim, lim, AFC_LN_PFA_STRICT)?;
+        let bin = self.out_rate / n as f64;
+        let bs: Samples = block.to_vec().into();
+        let f = sa_dsp::measure::tone(&bs, self.out_rate, f0 - 2.0 * bin, f0 + 2.0 * bin)
+            .map_or(f0, |t| t.freq);
+        let a = dtft(block, self.out_rate, f);
+        let power = block.iter().map(|v| f64::from(v.norm_sqr())).sum::<f64>() / n as f64;
+        (a.norm_sqr() >= AFC_RESIDUAL_MIN_SHARE * power).then_some((f, a))
+    }
+
+    fn measure_afc_line(&mut self) {
         self.afc_pending = false;
         self.afc_res = 0.0;
         let br = self.p.br;
@@ -2896,9 +3040,23 @@ impl SymbolSync {
             return restore(self);
         }
         let block = &self.buf[..n];
-        let w = involution::power(block, m, Normalize::Magnitude);
-        let score = |df: f64| dtft(&w, self.out_rate, mf * df).norm();
         let res = self.out_rate / (n as f64 * mf);
+        // A residual carrier at the line's carrier ([`Self::residual_carrier`], within
+        // [`AFC_REFINE_BINS`]): the lines are compared without it (it bends the M-PSK's
+        // points, so its X^M lines shrink: 8-PSK with 5 % after a 30 Hz step, the new line
+        // 2.9 times the old one with it, 4…5 times without).
+        let resid = self
+            .residual_carrier()
+            .filter(|&(f, _)| (f - new).abs() <= AFC_REFINE_BINS * res);
+        let clean: Vec<Complex32>;
+        let lines = if let Some((f, a)) = resid {
+            clean = remove_tone(block, self.out_rate, f, a);
+            &clean[..]
+        } else {
+            block
+        };
+        let w = involution::power(lines, m, Normalize::Magnitude);
+        let score = |df: f64| dtft(&w, self.out_rate, mf * df).norm();
         // Near the tracked carrier (within the loop's reach) the loop is right: it is finer
         // than a line re-measured on a poor block (on a real STANAG 4285 record ±1 Hz, which
         // Slow then took seconds to pull back), so nothing changes.
@@ -2940,7 +3098,11 @@ impl SymbolSync {
             PllSpeed::Slow | PllSpeed::Medium => self.ki_snr_db_slow,
             PllSpeed::Fast | PllSpeed::Hard => self.ki_snr_db,
         };
-        let strong = self.symbol_snr_db() >= thr - KI_SNR_BLEND_DB;
+        // A line with a residual carrier at its carrier (two independent features agree)
+        // needs no S/N: the running M2M4 S/N reads a residual carrier that turns against the
+        // loop as noise (8-PSK with 10 % of its power in the carrier, 30 Hz off at Es/N0
+        // 14 dB: 7…8 dB, under the level 8.9 dB).
+        let strong = resid.is_some() || self.symbol_snr_db() >= thr - KI_SNR_BLEND_DB;
         if strong && line > AFC_RECHECK_MARGIN * best {
             self.recheck_took();
         } else {
@@ -3165,6 +3327,9 @@ impl SymbolSync {
             Complex32::new(0.0, 0.0)
         };
         let pll = self.pll_on();
+        if pll && !self.c.kind().is_qam() && !silent {
+            z = self.resid.clean(z);
+        }
         let idx = self.c.decide(z);
         let a = self.c.point(idx);
         let e_c = if pll {
@@ -3206,7 +3371,8 @@ impl SymbolSync {
             let tp = self.t_prev.unwrap_or(t - sps);
             for j in 0..TRAJ_PTS {
                 let tt = tp + (t - tp) * j as f64 / TRAJ_PTS as f64;
-                self.trajectory.push(self.at(tt) * rot * self.tune());
+                let mu = self.resid.offset().unwrap_or_default();
+                self.trajectory.push((self.at(tt) * rot - mu) * self.tune());
             }
         }
         if let Some(h) = &mut self.halves
@@ -3550,7 +3716,21 @@ impl SymbolSync {
         let (s, m, silent) = self.strobe(t);
         let g = self.gain;
         let c64 = |v: Complex32| C64::new(f64::from(v.re) * g, f64::from(v.im) * g);
-        let (x, xm) = (c64(s), c64(m));
+        let (mut x, mut xm) = (c64(s), c64(m));
+        // An M-PSK's residual carrier ([`ResidualMean`]) is removed from the equalizer's
+        // input, derotated by the loop's current phase (the delay line's constant lag adds a
+        // constant phase only): the CMA and the LMS then see the PSK alone, so their taps do
+        // not shape the carrier.
+        if self.pll_on() && !self.c.kind().is_qam() && !silent {
+            let r = C64::from_polar(1.0, -self.theta);
+            let v = x * r;
+            self.resid.clean(Complex32::new(v.re as f32, v.im as f32));
+            if let Some(mu) = self.resid.offset() {
+                let mu = C64::new(f64::from(mu.re), f64::from(mu.im));
+                x -= mu / r;
+                xm -= mu / C64::from_polar(1.0, -(self.theta - self.omega / 2.0));
+            }
+        }
         // Fade guard on the raw strobe power: the AGC watchdog is restarted at both edges of
         // a fade, so the strobes of the fade's edges do not set the gain. A fade or an
         // impulse freezes the AGC and holds the taps.
@@ -3759,15 +3939,29 @@ impl SymbolSync {
             };
             let tune = self.tune();
             let lim = held_limit;
-            for j in 0..TRAJ_PTS {
-                let tt = tp + (c.t - tp) * j as f64 / TRAJ_PTS as f64;
+            // The trajectory is filtered from the record, which holds the residual carrier
+            // the equalizer's input had removed ([`Self::step_eq`]): its part at this strobe
+            // (derotated, constant while the loop tracks) is taken off every point.
+            let through = |tt: f64| {
                 let mut v = C64::new(0.0, 0.0);
                 for &(i, wi) in &w {
                     let x = self.at(tt + (d as f64 - i as f64) * sps);
                     v += wi * C64::new(f64::from(x.re), f64::from(x.im));
                 }
-                self.trajectory.push(limit(to32(v * rot * g), lim) * tune);
-            }
+                v
+            };
+            let mu = if self.resid.offset().is_some() {
+                to32((through(c.t) * g - y) * rot)
+            } else {
+                Complex32::new(0.0, 0.0)
+            };
+            let pts: Vec<Complex32> = (0..TRAJ_PTS)
+                .map(|j| {
+                    let tt = tp + (c.t - tp) * j as f64 / TRAJ_PTS as f64;
+                    limit(to32(through(tt) * rot * g) - mu, lim) * tune
+                })
+                .collect();
+            self.trajectory.extend(pts);
         }
         if stored < self.p.max_symbols {
             self.symbols.push(Symbol {
@@ -4659,6 +4853,58 @@ pub fn histogram(angles: &[f32], bins: usize) -> AngleHistogram {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Derotated 8-PSK symbols at Es/N0 `esn0` dB with a residual carrier of `resid` of the
+    /// signal's power at the phase `ph` (`turn` rad per symbol: a loop off the carrier).
+    fn resid_symbols(n: usize, esn0: f64, resid: f64, ph: f64, turn: f64) -> Vec<Complex32> {
+        let mut rng = sa_gen::Rng::new(11);
+        let sn = (0.5 * 10f64.powf(-esn0 / 10.0)).sqrt();
+        (0..n)
+            .map(|k| {
+                let a = C64::from_polar(
+                    (1.0 - resid).sqrt(),
+                    TAU * (rng.next_u64() % 8) as f64 / 8.0,
+                );
+                let c = C64::from_polar(resid.sqrt(), ph + turn * k as f64);
+                let v = a + c + C64::new(sn * rng.gaussian(), sn * rng.gaussian());
+                Complex32::new(v.re as f32, v.im as f32)
+            })
+            .collect()
+    }
+
+    /// P-12 follow-up: the residual carrier of the derotated symbols ([`ResidualMean`]) is
+    /// never removed from an 8-PSK without one (Es/N0 6…20 dB, 200 000 symbols), nor while it
+    /// turns against the loop (10 Hz at 2400 Bd); from 7 % of the power on (3 % is the
+    /// threshold) it is, and the symbols then have no mean left; a carrier-dominated signal
+    /// (60 % in the carrier) keeps it.
+    #[test]
+    fn residual_mean_removes_only_a_residual_carrier() {
+        for esn0 in [6.0, 12.0, 20.0] {
+            let mut r = ResidualMean::default();
+            for z in resid_symbols(200_000, esn0, 0.0, 0.0, 0.0) {
+                assert_eq!(r.clean(z), z, "Es/N0 {esn0}: removed without a carrier");
+            }
+        }
+        let mut r = ResidualMean::default();
+        for z in resid_symbols(50_000, 14.0, 0.1, 0.0, TAU * 10.0 / 2400.0) {
+            assert_eq!(r.clean(z), z, "removed a turning carrier");
+        }
+        for resid in [0.07, 0.1, 0.15] {
+            let mut r = ResidualMean::default();
+            let out: Vec<Complex32> = resid_symbols(20_000, 14.0, resid, 1.0, 0.0)
+                .into_iter()
+                .map(|z| r.clean(z))
+                .collect();
+            assert!(r.offset().is_some(), "residual {resid}: not removed");
+            let tail = &out[out.len() / 2..];
+            let mean = tail.iter().sum::<Complex32>() / tail.len() as f32;
+            assert!(mean.norm_sqr() < 0.003, "residual {resid}: mean {mean}");
+        }
+        let mut r = ResidualMean::default();
+        for z in resid_symbols(20_000, 14.0, 0.6, 1.0, 0.0) {
+            assert_eq!(r.clean(z), z, "carrier-dominated: removed");
+        }
+    }
 
     /// P-12 follow-up: the re-check's tone test. An 8-PSK (RRC 0.35, 4 samples per symbol,
     /// Es/N0 14 dB) keeps its X^M line when its residual carrier (0, 1, 10, 25 % of its power)

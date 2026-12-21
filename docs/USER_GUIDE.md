@@ -1166,9 +1166,18 @@ and the line is not a whole Br/N from those carriers (a real step within about
 taken). A line close to the tracked carrier changes nothing, and a steady tone (a CW
 interferer, also one alone in a noise gap) is never taken; a tone about as strong as the
 signal (S/I −2…+1 dB) still pulls the loop towards it, so Medium can end a few Hz off
-(+7 Hz on a test record, +3 Hz before). A PSK with a small residual carrier still follows
-a step (8-PSK up to about 5 %, QPSK 10 % of its power); on an 8-PSK with a residual carrier
-of about 7…10 % the AFC finds no X^8 line at all, so such a step is not followed (as before).
+(+7 Hz on a test record, +3 Hz before). **A PSK with a residual (unsuppressed) carrier** is
+measured and followed: when the AFC finds no X^N line (a carrier of 7 % or more of an 8-PSK's
+power bends its points so far that the line collapses) it removes the strongest line of the
+plain spectrum and measures again, and takes the new line only when it sits at that line's
+carrier (a residual carrier moves with the signal; a CW interferer elsewhere in the band is
+not taken). While the loop tracks, the carrier is a fixed point in the derotated symbols: from
+3 % of their power (up to 50 %, above which the signal counts as carrier-dominated) its running
+mean over 512 symbols is taken off before the decisions (with the equalizer, off its input), so
+the constellation shows the PSK alone around the centre and the MER is that of the modulation.
+BPSK / QPSK / 8-PSK with 3…15 % in the carrier are acquired 25 Hz off and follow a further
+30 Hz step at every speed, with and without the equalizer. A signal without a residual carrier
+is demodulated bit for bit as before.
 With the AFC on, a burst 10 dB
 over a noise lead-in or a gap (also a gap only 10…20 dB under the burst, after about 8000
 symbols of it) starts a new acquisition at every speed and the AFC measures the burst; a
