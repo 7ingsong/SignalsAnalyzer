@@ -1412,6 +1412,42 @@ impl PilotModel {
     }
 }
 
+/// What Sync to pilot of a selected bin syncs to (O-33 / O-42, see
+/// [`ChannelAnalysis::sync_source`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncSource {
+    /// The bin itself: an identified pilot, carrier or DC carrier, or a bin outside the data
+    /// channels (a preamble tone; synced only when it is coherent).
+    Bin(i64),
+    /// The selected bin is a data channel and there are fixed pilots: the nearest pilot (the
+    /// rotation of random data says nothing about the offset).
+    NearestPilot {
+        /// Bin of the pilot synced to.
+        pilot: i64,
+    },
+    /// A data channel without pilots: blind, from its M-th power (O-42).
+    Blind,
+}
+
+/// Smallest peak coherence of a bin that is not an identified pilot for Sync to pilot
+/// ([`ChannelAnalysis::sync_to_pilot_near`]) over `n` symbols: `max(0.1, √(1.3·(ln n + 7)/n))`,
+/// the blind sync's chance bound (random data or noise: `P(c > t) ≈ n·exp(−t²·n/1.27)` over the
+/// n frequencies, about 10⁻³; 0.19 at 479 symbols, while a pilot is ≈ 1).
+pub fn pilot_sync_threshold(n: usize) -> f64 {
+    let n = n.max(1) as f64;
+    0.1f64.max((1.3 * (n.ln() + 7.0) / n).sqrt())
+}
+
+/// Alias bound of a frequency correction around a reference offset (O-33 / O-36 / O-42):
+/// three times the reference's uncertainty `unc_hz` (ADP's, k = 2; 0 when unknown), at least
+/// 5 % of the bin spacing (±1.875 Hz at 37.5 Hz). The pilots' rotation is known only modulo
+/// `SR/LS`, the two pilot models differ by `Br·frac(K·b)`, the M-th power modulo `Br/M`: a
+/// correction that would leave the shift farther than this from the reference is an alias.
+pub fn alias_bound(unc_hz: f64, spacing_hz: f64) -> f64 {
+    let u = if unc_hz.is_finite() { unc_hz } else { 0.0 };
+    (3.0 * u).max(0.05 * spacing_hz.abs())
+}
+
 /// Residual correction from a pilot (O-33) or all pilots (O-36).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PilotSync {
@@ -3021,7 +3057,21 @@ impl ChannelAnalysis {
     /// fitted and the one with the smaller residual taken, with a warning naming the other
     /// (WinDRM: the three pilots at −π/2 per symbol are 2π·K·b for K 1/4; MIL-39: the pilot's
     /// −0.880 rad is 2π·(17/64)·7). With ≥ 2 pilots the slope gives the LS error.
-    fn pilot_correction(&self, pilots: &[(i64, f64, f64)], phase: f64) -> PilotSync {
+    ///
+    /// The pilots' rotation gives the offset only modulo the symbol rate `SR/LS` (one turn per
+    /// symbol), and the two pilot models differ by `Br·frac(K·b)` (7.5 Hz for the HF modem at
+    /// K = 1/4, bin 81). With a `reference` offset (ADP's, O-33 / O-36), every hypothesis's
+    /// residual is moved by whole turns to the alias nearest the reference, and among the
+    /// fitting hypotheses the one nearest the reference wins: a shift left on an alias (a
+    /// model-B lock 7.5 Hz off, a Sync on a data channel 10 Hz off) comes back to the
+    /// reference's branch. Without a reference: the smallest residual (the current shift is
+    /// taken as right).
+    fn pilot_correction(
+        &self,
+        pilots: &[(i64, f64, f64)],
+        phase: f64,
+        reference: Option<f64>,
+    ) -> PilotSync {
         let k = self.k_now();
         let r0 = self.params.symbol_rotation.unwrap_or(0.0);
         let hyps: &[bool] = match self.formation {
@@ -3053,18 +3103,34 @@ impl ChannelAnalysis {
         let lu = self.params.lu as f64;
         let fits_ok =
             |f: &(bool, (f64, f64, f64))| f.1.2 >= 0.9 && (f.1.1 * lu / TAU).abs() <= MAX_LS_STEP;
+        let to_hz = |a: f64| a * self.sr / (TAU * self.params.ls);
+        // Residual of a hypothesis, Hz: the alias nearest the reference (whole turns per
+        // symbol, `SR/LS` each), else the wrapped one.
+        let turn_hz = self.sr / self.params.ls;
+        let residual_of = |alpha: f64| -> f64 {
+            let r = to_hz(alpha);
+            match reference {
+                Some(t) if t.is_finite() && turn_hz.is_finite() && turn_hz > 0.0 => {
+                    r + turn_hz * ((t - (self.params.offset_hz + r)) / turn_hz).round()
+                }
+                _ => r,
+            }
+        };
+        let distance = |f: &(bool, (f64, f64, f64))| match reference {
+            Some(t) if t.is_finite() => (self.params.offset_hz + residual_of(f.1.0) - t).abs(),
+            _ => f.1.0.abs(),
+        };
         let pick = fits
             .iter()
             .max_by(|a, b| {
-                let key = |f: &(bool, (f64, f64, f64))| (fits_ok(f), -f.1.0.abs());
+                let key = |f: &(bool, (f64, f64, f64))| (fits_ok(f), -distance(f));
                 let (ka, kb) = (key(a), key(b));
                 ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1))
             })
             .copied()
             .unwrap_or((false, (0.0, 0.0, 0.0)));
         let (b_model, (alpha, beta, _)) = pick;
-        let to_hz = |a: f64| a * self.sr / (TAU * self.params.ls);
-        let residual = to_hz(alpha);
+        let residual = residual_of(alpha);
         let mut warning = None;
         // The other pilot model is named only when it fits the pilots as well.
         if let Some(other) = fits.iter().find(|f| f.0 != b_model)
@@ -3076,10 +3142,15 @@ impl ChannelAnalysis {
                 if b_model { "B" } else { "A" },
                 residual,
                 if b_model { "A" } else { "B" },
-                to_hz(other.1.0)
+                residual_of(other.1.0)
             ));
         }
-        if self.params.symbol_rotation.is_none() && k.is_finite() && k > 1e-3 && alpha.abs() > 0.15
+        // With a reference the branch is the reference's: no relabelling question.
+        if reference.is_none()
+            && self.params.symbol_rotation.is_none()
+            && k.is_finite()
+            && k > 1e-3
+            && alpha.abs() > 0.15
         {
             // The residual equals the grid rotation of a shift by m whole bins: a relabelling
             // of the bins, or a real offset — the data do not tell (no guessed m).
@@ -3120,8 +3191,45 @@ impl ChannelAnalysis {
     }
 
     /// O-33 sync to the pilot in bin `b` (any channel; meaningful for a pilot): the residual
-    /// frequency of its rotation per symbol (see [`ChannelAnalysis::pilot_correction`]).
+    /// frequency of its rotation per symbol (see [`ChannelAnalysis::pilot_correction`]);
+    /// [`ChannelAnalysis::sync_to_pilot_near`] without a reference.
     pub fn sync_to_pilot(&self, b: i64) -> Option<PilotSync> {
+        self.sync_to_pilot_near(b, None)
+    }
+
+    /// The bin is identified as a pilot, a carrier or the DC carrier (it syncs to itself).
+    pub fn is_pilot_like(&self, b: i64) -> bool {
+        self.pilots.iter().any(|p| p.bin == b)
+            || self.dc_carrier == Some(b)
+            || self.modulation.iter().any(|c| {
+                c.bin == b && matches!(c.modulation, ChannelMod::Pilot | ChannelMod::Carrier)
+            })
+    }
+
+    /// What Sync to pilot of the selected bin `b` syncs to (O-33 / O-42).
+    pub fn sync_source(&self, b: i64) -> SyncSource {
+        let data = self.channel_bins.binary_search(&b).is_ok() && !self.is_pilot_like(b);
+        if !data {
+            return SyncSource::Bin(b);
+        }
+        // A data channel: its rotation is the data's, not the offset's (a scattered pilot
+        // carrier is coherent only every p-th symbol: its peak lies Br/p off).
+        match self
+            .pilots
+            .iter()
+            .min_by_key(|p| ((p.bin - b).abs(), p.bin))
+        {
+            Some(p) => SyncSource::NearestPilot { pilot: p.bin },
+            None => SyncSource::Blind,
+        }
+    }
+
+    /// [`ChannelAnalysis::sync_to_pilot`] with the alias nearest `reference` (Hz, e.g. ADP's
+    /// offset; see [`ChannelAnalysis::pilot_correction`]). A bin that is not identified as a
+    /// pilot, a carrier or the DC carrier ([`ChannelAnalysis::is_pilot_like`]) must be coherent
+    /// as one: `None` when its peak coherence over all frequencies is below
+    /// [`pilot_sync_threshold`] (random data or noise: a meaningless rotation, no change).
+    pub fn sync_to_pilot_near(&self, b: i64, reference: Option<f64>) -> Option<PilotSync> {
         let w: Vec<C64> = self
             .channel(b)
             .into_iter()
@@ -3131,32 +3239,59 @@ impl ChannelAnalysis {
             return None;
         }
         let (c, omega, phase) = coherence(&w);
-        let mut s = self.pilot_correction(&[(b, omega, c)], phase);
+        if !self.is_pilot_like(b) && (c.is_nan() || c < pilot_sync_threshold(w.len())) {
+            return None;
+        }
+        let mut s = self.pilot_correction(&[(b, omega, c)], phase, reference);
         s.ls = self.params.ls;
         Some(s)
     }
 
+    /// Peak coherence (0…1) of bin `b`'s unit values over all frequencies (`None` for a bin
+    /// with fewer than 4 values): ≈ 1 for a pilot, ≈ √(ln n / n) for data or noise.
+    pub fn bin_coherence(&self, b: i64) -> Option<f64> {
+        let w: Vec<C64> = self
+            .channel(b)
+            .into_iter()
+            .map(|v| unit_pow(v, 1))
+            .collect();
+        (w.len() >= 4).then(|| coherence(&w).0)
+    }
+
     /// O-36 automatic frequency (and, with ≥ 2 pilots, LS) correction from all pilots; with
     /// fewer than 2 pilots and service symbols, from the service symbols of every data channel
-    /// ([`ChannelAnalysis::service_correct`]).
+    /// ([`ChannelAnalysis::service_correct`]). [`ChannelAnalysis::auto_correct_near`] without a
+    /// reference.
     pub fn auto_correct(&self) -> Option<PilotSync> {
+        self.auto_correct_near(None)
+    }
+
+    /// [`ChannelAnalysis::auto_correct`] with the alias (and pilot model) nearest `reference`
+    /// (Hz, e.g. ADP's offset): the pilots' rotation is known only modulo `SR/LS`, the
+    /// service symbols' modulo `SR/(N·LS)`.
+    pub fn auto_correct_near(&self, reference: Option<f64>) -> Option<PilotSync> {
         if self.pilots.len() < 2
-            && let Some(s) = self.service_correct()
+            && let Some(s) = self.service_correct_near(reference)
         {
             return Some(s);
         }
         match self.pilots.len() {
             0 => None,
-            1 => self.sync_to_pilot(self.pilots[0].bin),
+            1 => self.sync_to_pilot_near(self.pilots[0].bin, reference),
             _ => {
                 let pts: Vec<(i64, f64, f64)> = self
                     .pilots
                     .iter()
                     .map(|p| (p.bin, p.omega, p.coherence))
                     .collect();
-                Some(self.pilot_correction(&pts, self.pilots[0].phase))
+                Some(self.pilot_correction(&pts, self.pilots[0].phase, reference))
             }
         }
+    }
+
+    /// [`ChannelAnalysis::service_correct_near`] without a reference.
+    pub fn service_correct(&self) -> Option<PilotSync> {
+        self.service_correct_near(None)
     }
 
     /// O-36 from the service symbols (SA: "synchronize the point on an absolute plane,
@@ -3169,8 +3304,9 @@ impl ChannelAnalysis {
     /// (an SR error rotates the channels in proportion to their bin: "an exact setup of the
     /// signal shift at the channel change is necessary, it compensates the sampling frequency
     /// error"). Pilots and the DC carrier are left out. `None` without service symbols or with
-    /// fewer than 3 coherent channels.
-    pub fn service_correct(&self) -> Option<PilotSync> {
+    /// fewer than 3 coherent channels. With a `reference` offset the folded residual is moved
+    /// by whole `SR/(N·LS)` aliases to the one nearest it.
+    pub fn service_correct_near(&self, reference: Option<f64>) -> Option<PilotSync> {
         let (n, s0) = self.service?;
         if n < 2 {
             return None;
@@ -3232,7 +3368,14 @@ impl ChannelAnalysis {
         };
         let alpha = super::wrap(my - c * mx, TAU) / nf;
         let beta = c / nf;
-        let residual = alpha * self.sr / (TAU * self.params.ls);
+        let mut residual = alpha * self.sr / (TAU * self.params.ls);
+        let alias = self.sr / (nf * self.params.ls);
+        if let Some(t) = reference.filter(|t| t.is_finite())
+            && alias.is_finite()
+            && alias > 0.0
+        {
+            residual += alias * ((t - (self.params.offset_hz + residual)) / alias).round();
+        }
         Some(PilotSync {
             offset_hz: self.params.offset_hz + residual,
             residual_hz: residual,

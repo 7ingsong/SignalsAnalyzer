@@ -1888,6 +1888,24 @@ tabs:
     channel. Sync to pilot is disabled on a margin bin. The label ends with the bin's
     level in the units of the level scale, e.g. `channel bin 12 (1500.0000 Hz), 88.1%` or
     `…, -1.1 dB`.
+  * **Sync to pilot, Auto and Reset to ADP shift**: Sync to pilot on a pilot (or a carrier,
+    or a coherent tone outside the channels) stops its rotation. On a data channel it syncs
+    to the nearest fixed pilot instead and says so, e.g. `Synced to pilot bin 81 (bin 33 is a
+    data channel): -0.1973 Hz, LS 320.0010`: the rotation of random data (or of a scattered
+    pilot carrier, coherent only every third symbol) says nothing about the offset. Without
+    pilots a data channel syncs blind (below). A bin that is not coherent changes nothing
+    (`bin N is not coherent …`). A pilot's rotation gives the offset only modulo Br, and the
+    two pilot models differ by a few hertz (7.5 Hz for a K = 1/4 modem's pilot on bin 81), so
+    Sync and Auto take the alias nearest ADP's offset and refuse a result farther than
+    max(3 × ADP's uncertainty, 5 % of the spacing) from it (`… refused — … off ADP's …; kept
+    …`). From a shift that far off, Auto first analyses the channels again at ADP's shift and
+    then corrects. While the virtual shift is that far off ADP's an amber line warns that
+    the channels, pilots and constellations may be wrong (with the channel and pilot counts
+    when they differ from those at ADP's shift). **Reset to ADP shift** puts ADP's shift and
+    LS back and analyses again. Without an ADP result for the LU / LG in use there is no
+    reference: no guard, and Reset is disabled. The status line at the top is cut to the
+    window's width; hover over it for the whole text. CLI: `sa ofdm channels --sync BIN`
+    (and `--auto`, which also comes back from a given `--offset` far off ADP's).
   * **Bar colours**: as in SA, the bars alternate violet (odd bins) and cyan (even bins), so
     a comb of tones on every other bin (an end section, pilots) is all one colour; the
     selected bin is red and pilots are yellow.

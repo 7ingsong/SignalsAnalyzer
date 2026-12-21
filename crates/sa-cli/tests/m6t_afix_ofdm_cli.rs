@@ -161,21 +161,21 @@ fn adp_weak_and_no_triangle() {
 }
 
 /// O-36 `channels --auto` on a DRM-like signal (pilots; Shift 41.667 Hz, true offset +3 Hz):
-/// from ADP's offset the correction is tiny; from a given --offset within 5 % of the spacing
-/// (2.083 Hz) it moves to +3 Hz; from one farther it is refused and the given offset kept.
+/// from ADP's offset the correction is tiny; from a given --offset (ADP ran: no --timing / --ls)
+/// the alias nearest ADP's offset is taken — +3 Hz from 3.4 and from −1.5 Hz (O-33: a shift
+/// left on an alias comes back); without ADP (--timing and --ls given) the reference is the
+/// given offset ± 5 % of the spacing (2.083 Hz), and a correction to +3 Hz from +8 Hz is refused
+/// and the given offset kept.
 #[test]
 fn channels_auto_bound_golden() {
     let d = dir("auto");
     let f = plain_ofdm(&d, "drm", "drm", "12000", "3", "25");
-    let run = |offset: Option<&str>| {
-        let o = offset.map(|x| format!("--offset={x}"));
+    let run = |extra: &[&str]| {
         let mut args = vec!["ofdm", "channels", s(&f), "--auto", "--json"];
-        if let Some(o) = &o {
-            args.push(o);
-        }
+        args.extend_from_slice(extra);
         serde_json::from_str::<serde_json::Value>(&ok(&args)).unwrap()
     };
-    let v = run(None);
+    let v = run(&[]);
     let a = &v["auto"];
     assert_eq!(a["applied"], true, "{v}");
     assert!(
@@ -186,22 +186,41 @@ fn channels_auto_bound_golden() {
         (a["offset_before_hz"].as_f64().unwrap() - 3.0).abs() < 0.02,
         "{a}"
     );
-    let v = run(Some("3.4"));
+    let adp_offset = a["reference_hz"].as_f64().unwrap();
+    assert!((adp_offset - 3.0).abs() < 0.02, "{a}");
+    let (timing, ls) = (
+        v["params"]["timing"].as_f64().unwrap().to_string(),
+        v["params"]["ls"].as_f64().unwrap().to_string(),
+    );
+    for given in ["3.4", "-1.5"] {
+        let o = format!("--offset={given}");
+        let v = run(&[&o]);
+        let a = &v["auto"];
+        assert_eq!(a["applied"], true, "{given}: {a}");
+        assert!(
+            a["bound_hz"].as_f64().unwrap() >= 0.05 * 41.666_667 - 1e-3,
+            "{a}"
+        );
+        assert_eq!(a["reference_hz"].as_f64().unwrap(), adp_offset, "{a}");
+        assert!(
+            (a["offset_before_hz"].as_f64().unwrap() - given.parse::<f64>().unwrap()).abs() < 1e-9,
+            "{a}"
+        );
+        assert!(
+            (a["offset_suggested_hz"].as_f64().unwrap() - 3.0).abs() < 0.02,
+            "{given}: {a}"
+        );
+    }
+    // No ADP: the given offset is the reference.
+    let fixed = ["--timing", timing.as_str(), "--ls", ls.as_str()];
+    let v = run(&[&fixed[..], &["--offset=3.4"]].concat());
     let a = &v["auto"];
     assert_eq!(a["applied"], true, "{a}");
     assert!(
         (a["bound_hz"].as_f64().unwrap() - 0.05 * 41.666_667).abs() < 1e-3,
         "{a}"
     );
-    assert!(
-        (a["offset_before_hz"].as_f64().unwrap() - 3.4).abs() < 1e-9,
-        "{a}"
-    );
-    assert!(
-        (a["offset_suggested_hz"].as_f64().unwrap() - 3.0).abs() < 0.02,
-        "{a}"
-    );
-    let v = run(Some("-1.5"));
+    let v = run(&[&fixed[..], &["--offset=-1.5"]].concat());
     let a = &v["auto"];
     assert_eq!(a["applied"], false, "{a}");
     assert!(
@@ -209,7 +228,9 @@ fn channels_auto_bound_golden() {
         "{a}"
     );
     // Text: the refusal names the bound and the kept offset.
-    let t = ok(&["ofdm", "channels", s(&f), "--auto", "--offset=8"]);
+    let mut args = vec!["ofdm", "channels", s(&f), "--auto", "--offset=8"];
+    args.extend_from_slice(&fixed);
+    let t = ok(&args);
     assert!(
         t.contains("refused") && t.contains("kept +8.0000 Hz"),
         "{t}"

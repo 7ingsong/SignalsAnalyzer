@@ -6,7 +6,9 @@ use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
-use sa_analysis::ofdm::channels::{MatrixKind, angle_clusters};
+use sa_analysis::ofdm::channels::{
+    MatrixKind, SyncSource, alias_bound, angle_clusters, pilot_sync_threshold,
+};
 use sa_analysis::ofdm::{self, CtParams, KListParams, OfdmAdpParams, Prepared, kcalc};
 use sa_analysis::{OpKind, Operation};
 use sa_core::{Selection, Signal};
@@ -339,8 +341,10 @@ pub struct ChannelsArgs {
     #[arg(long, default_value_t = 0)]
     start_plus: usize,
     /// Correct the frequency from the pilots (or the service symbols) first (O-36), starting
-    /// from the offset in use. A correction beyond 3× the offset's uncertainty (ADP's, k = 2;
-    /// at least 5 % of the spacing) is refused as an alias and reported.
+    /// from the offset in use. The rotation gives the offset only modulo Br/N: the alias (and
+    /// pilot model) nearest ADP's offset is taken when ADP ran (without --timing, --offset or
+    /// --ls), else nearest the given --offset; a result beyond 3× ADP's uncertainty (k = 2; at
+    /// least 5 % of the spacing) from that reference is refused as an alias and reported.
     #[arg(long)]
     auto: bool,
     /// Correct the frequency and LS blind, from the data channels' M-th power (O-42: for
@@ -354,6 +358,13 @@ pub struct ChannelsArgs {
     /// the EVM of the absolute constellations before and after.
     #[arg(long, conflicts_with = "auto")]
     blind_auto: bool,
+    /// Sync to pilot of this (signed) bin (O-33, the Channels tab's button): a pilot, carrier
+    /// or other coherent bin syncs to itself, a data channel to the nearest fixed pilot (blind
+    /// from its M-th power without pilots, O-42); the alias nearest the reference (as --auto)
+    /// is taken and a result beyond the bound refused. A bin that is not coherent changes
+    /// nothing.
+    #[arg(long, value_name = "BIN", allow_negative_numbers = true, conflicts_with_all = ["auto", "blind_auto"])]
+    sync: Option<i64>,
     /// Equalised absolute constellation (O-42): --bin prints the values divided by a running
     /// per-channel gain (pilot / blind track, then decision-directed), the QAM grid
     /// axis-aligned; reports the EVM of the data channels, static and equalised.
@@ -904,11 +915,19 @@ fn calc(a: &CalcArgs, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-/// Largest offset move `ofdm channels --auto` accepts: 3× the (k = 2) uncertainty of the
-/// offset it starts from, at least 5 % of the channel spacing `shift` (a given --offset has
-/// no stated uncertainty).
-fn auto_bound(unc: f64, shift: f64) -> f64 {
-    (3.0 * unc).max(0.05 * shift.abs())
+/// Reference of `ofdm channels --auto` / `--blind-auto` (O-33 / O-36 / O-42): ADP's offset
+/// and its bound (3× its k = 2 uncertainty, at least 5 % of the spacing) when ADP ran, else the
+/// given --offset ± 5 % of the spacing. The correction takes the alias nearest it and is
+/// refused when the result lies beyond the bound.
+fn auto_reference(
+    given: Option<f64>,
+    adp: Option<&ofdm::OfdmAdpResult>,
+    shift: f64,
+) -> (f64, f64, bool) {
+    match adp {
+        Some(r) => (r.offset_hz, alias_bound(r.offset_unc_hz, shift), true),
+        None => (given.unwrap_or(0.0), alias_bound(0.0, shift), false),
+    }
 }
 
 fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
@@ -956,20 +975,43 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
     let mut ch = ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &cp, &sa_dsp::no_progress)
         .map_err(|e| op_error("channels", e))?;
     // O-36 --auto: the pilot / service-symbol correction starts from the offset in use (the
-    // given --offset, else ADP's). The rotation it measures is known only modulo Br/N, so a
-    // move far beyond the uncertainty of that offset is an alias: refused (`auto_bound`).
+    // given --offset, else ADP's). The rotation it measures is known only modulo Br/N: the
+    // alias nearest the reference is taken and a result beyond its bound refused
+    // (`auto_reference`). From a given --offset off ADP's (beyond the bound) whose own
+    // correction is not accepted (the pilots may be lost or misdetected there), the channels
+    // are analysed again at ADP's offset first, as the Channels tab's Auto does.
     let mut auto_report = serde_json::Value::Null;
     if a.auto {
-        match ch.auto_correct() {
+        let (reference, bound, from_adp) = auto_reference(a.offset, adp.as_ref(), ch.shift);
+        let mut restarted_from = None;
+        if let Some(r) = adp.as_ref().filter(|_| from_adp)
+            && (cp.offset_hz - reference).abs() > bound
+            && !ch
+                .auto_correct_near(Some(reference))
+                .is_some_and(|s| (s.offset_hz - reference).abs() <= bound)
+        {
+            let given = cp.offset_hz;
+            if !a.input.json {
+                writeln!(
+                    out,
+                    "auto: the offset {given:+.4} Hz is {:+.2} Hz off ADP's {reference:+.4} Hz: \
+                     analysed again at ADP's offset",
+                    given - reference
+                )?;
+            }
+            cp.offset_hz = r.offset_hz;
+            cp.ls = r.ls;
+            cp.symbol_rotation = r.symbol_rotation;
+            cp.rotation = 0.0;
+            ch = ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &cp, &sa_dsp::no_progress)
+                .map_err(|e| op_error("channels", e))?;
+            restarted_from = Some(given);
+        }
+        match ch.auto_correct_near(Some(reference)) {
             Some(s) => {
                 let before = cp.offset_hz;
-                let unc = match (a.offset, &adp) {
-                    (None, Some(r)) if r.offset_unc_hz.is_finite() => r.offset_unc_hz,
-                    _ => 0.0,
-                };
-                let bound = auto_bound(unc, ch.shift);
                 let moved = s.offset_hz - before;
-                let accept = moved.abs() <= bound;
+                let accept = (s.offset_hz - reference).abs() <= bound;
                 if !a.input.json {
                     if let Some(w) = &s.warning {
                         writeln!(out, "warning: auto: {w}")?;
@@ -984,13 +1026,18 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
                     } else {
                         writeln!(
                             out,
-                            "warning: auto: correction {moved:+.4} Hz refused — beyond ±{bound:.4} \
-                             Hz ({}; the pilot / service-symbol rotation is known only modulo \
-                             Br/N, so this is likely an alias); kept {before:+.4} Hz",
-                            if a.offset.is_some() {
-                                "5 % of the spacing around the given --offset".to_string()
+                            "warning: auto: correction {moved:+.4} Hz refused — the result \
+                             {:+.4} Hz lies beyond ±{bound:.4} Hz of {} {reference:+.4} Hz (the \
+                             pilot / service-symbol rotation is known only modulo Br/N, so this \
+                             is likely an alias); kept {before:+.4} Hz",
+                            s.offset_hz,
+                            if from_adp {
+                                format!(
+                                    "ADP's offset ({} k = 2)",
+                                    pm(adp.as_ref().map_or(f64::NAN, |r| r.offset_unc_hz), 4)
+                                )
                             } else {
-                                format!("ADP's offset {} (k = 2)", pm(unc, 4))
+                                "the given --offset".to_string()
                             }
                         )?;
                     }
@@ -998,6 +1045,7 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
                 auto_report = serde_json::json!({
                     "applied": accept, "offset_before_hz": before,
                     "offset_suggested_hz": s.offset_hz, "bound_hz": bound,
+                    "reference_hz": reference, "restarted_from_hz": restarted_from,
                     "ls": s.ls, "warning": s.warning,
                 });
                 if accept {
@@ -1014,7 +1062,8 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
                         "auto: no pilots or service symbols to correct from; offset unchanged"
                     )?;
                 }
-                auto_report = serde_json::json!({"applied": false});
+                auto_report =
+                    serde_json::json!({"applied": false, "restarted_from_hz": restarted_from});
             }
         }
     }
@@ -1026,13 +1075,9 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
             Some(bs) => {
                 let s = &bs.sync;
                 let before = cp.offset_hz;
-                let unc = match (a.offset, &adp) {
-                    (None, Some(r)) if r.offset_unc_hz.is_finite() => r.offset_unc_hz,
-                    _ => 0.0,
-                };
-                let bound = auto_bound(unc, ch.shift);
+                let (reference, bound, _) = auto_reference(a.offset, adp.as_ref(), ch.shift);
                 let moved = s.offset_hz - before;
-                let accept = moved.abs() <= bound;
+                let accept = (s.offset_hz - reference).abs() <= bound;
                 if accept {
                     cp.offset_hz = s.offset_hz;
                     cp.ls = s.ls;
@@ -1066,16 +1111,19 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
                     } else {
                         writeln!(
                             out,
-                            "warning: blind auto: correction {moved:+.4} Hz refused — beyond \
-                             ±{bound:.4} Hz (the M-th power's rotation is ambiguous beyond \
-                             Br/(4M), so this is likely an alias); kept {before:+.4} Hz"
+                            "warning: blind auto: correction {moved:+.4} Hz refused — the \
+                             result {:+.4} Hz lies beyond ±{bound:.4} Hz of {reference:+.4} Hz \
+                             (the M-th power's rotation is ambiguous beyond Br/(4M), so this is \
+                             likely an alias); kept {before:+.4} Hz",
+                            s.offset_hz
                         )?;
                     }
                 }
                 blind_report = serde_json::json!({
                     "applied": accept, "m": bs.m, "channels": bs.channels, "block": bs.block,
                     "coherence": bs.coherence, "offset_before_hz": before,
-                    "offset_suggested_hz": s.offset_hz, "bound_hz": bound, "ls": s.ls,
+                    "offset_suggested_hz": s.offset_hz, "bound_hz": bound,
+                    "reference_hz": reference, "ls": s.ls,
                     "rotation": s.rotation, "warning": s.warning,
                     "evm_before_db": evm_before.as_ref().map(|e| e.static_db),
                     "evm_after_db": evm_after.as_ref().map(|e| e.static_db),
@@ -1092,6 +1140,95 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
                     )?;
                 }
                 blind_report = serde_json::json!({"applied": false});
+            }
+        }
+    }
+    // O-33 --sync BIN: Sync to pilot of one bin, guarded as --auto.
+    let mut sync_report = serde_json::Value::Null;
+    if let Some(b) = a.sync {
+        let (reference, bound, _) = auto_reference(a.offset, adp.as_ref(), ch.shift);
+        let src = ch.sync_source(b);
+        let (used, blind, r) = match src {
+            SyncSource::Blind => (b, true, ch.blind_sync_channel(b).map(|s| s.sync)),
+            SyncSource::NearestPilot { pilot } => {
+                (pilot, false, ch.sync_to_pilot_near(pilot, Some(reference)))
+            }
+            SyncSource::Bin(x) => (x, false, ch.sync_to_pilot_near(x, Some(reference))),
+        };
+        let before = cp.offset_hz;
+        match r {
+            Some(s) => {
+                let accept = (s.offset_hz - reference).abs() <= bound;
+                let moved = s.offset_hz - before;
+                if !a.input.json {
+                    if used != b {
+                        writeln!(
+                            out,
+                            "sync: bin {b} is a data channel: synced to the pilot in bin {used}"
+                        )?;
+                    }
+                    if let Some(w) = &s.warning {
+                        writeln!(out, "warning: sync: {w}")?;
+                    }
+                    if accept {
+                        writeln!(
+                            out,
+                            "sync{}: frequency correction {moved:+.4} Hz ({before:+.4} → {:+.4} Hz)",
+                            if blind { " (blind)" } else { "" },
+                            s.offset_hz
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "warning: sync: correction {moved:+.4} Hz refused — the result {:+.4} \
+                             Hz lies beyond ±{bound:.4} Hz of {reference:+.4} Hz (likely an \
+                             alias); kept {before:+.4} Hz",
+                            s.offset_hz
+                        )?;
+                    }
+                }
+                sync_report = serde_json::json!({
+                    "bin": b, "synced_bin": used, "blind": blind, "applied": accept,
+                    "offset_before_hz": before, "offset_suggested_hz": s.offset_hz,
+                    "bound_hz": bound, "reference_hz": reference, "warning": s.warning,
+                });
+                if accept {
+                    cp.offset_hz = s.offset_hz;
+                    cp.rotation = s.rotation;
+                    ch = ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &cp, &sa_dsp::no_progress)
+                        .map_err(|e| op_error("channels", e))?;
+                }
+            }
+            None => {
+                let c = ch.bin_coherence(used);
+                if !a.input.json {
+                    if blind {
+                        writeln!(
+                            out,
+                            "sync (blind): the channel's M-th power is not coherent; offset \
+                             unchanged"
+                        )?;
+                    } else if let Some(c) = c {
+                        writeln!(
+                            out,
+                            "sync: bin {used} is not coherent (peak coherence {c:.2} < {:.2}): not \
+                             a pilot or a tone; offset unchanged",
+                            pilot_sync_threshold(ch.nsym)
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "sync: bin {used} has no analysed values (outside the stored bins \
+                             {}…{}); offset unchanged",
+                            ch.bin_lo,
+                            ch.bin_lo + ch.nbins as i64 - 1
+                        )?;
+                    }
+                }
+                sync_report = serde_json::json!({
+                    "bin": b, "synced_bin": used, "blind": blind, "applied": false,
+                    "coherence": c,
+                });
             }
         }
     }
@@ -1150,6 +1287,9 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
         }
         if a.blind_auto {
             v["blind_auto"] = blind_report;
+        }
+        if a.sync.is_some() {
+            v["sync"] = sync_report;
         }
         if a.equalised {
             v["evm"] = serde_json::to_value(&evm)?;
@@ -1601,9 +1741,9 @@ mod tests {
     /// uncertainty, at least 5 % of the spacing).
     #[test]
     fn auto_correction_bound() {
-        assert!((super::auto_bound(1.3275, 86.1328) - 4.3066).abs() < 1e-3);
-        assert!((super::auto_bound(2.0, 86.1328) - 6.0).abs() < 1e-12);
-        assert!((super::auto_bound(0.0, -50.0) - 2.5).abs() < 1e-12);
+        assert!((super::alias_bound(1.3275, 86.1328) - 4.3066).abs() < 1e-3);
+        assert!((super::alias_bound(2.0, 86.1328) - 6.0).abs() < 1e-12);
+        assert!((super::alias_bound(0.0, -50.0) - 2.5).abs() < 1e-12);
     }
 
     /// O-42: `channels --blind-auto --equalised` on a 16-QAM OFDM without pilots (test2
