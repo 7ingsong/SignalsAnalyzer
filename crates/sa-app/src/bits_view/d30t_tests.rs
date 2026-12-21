@@ -569,7 +569,6 @@ fn sessions_out_of_range_and_saved_order() {
 /// (`raster`: `if resp.drag_started() && let Some((k, _, _)) = hover_bit`), so the first 1–6
 /// bits (Zoom X 4…1 px) are lost.
 #[test]
-#[ignore = "bug: drag selection anchors where egui recognises the drag (~6 px after the press), not at the pressed bit"]
 fn drag_selection_starts_at_the_pressed_bit() {
     let bits = random_bits(4000, 5);
     let mut w = BitWin::new(1, "t", bits);

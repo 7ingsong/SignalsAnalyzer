@@ -1177,10 +1177,16 @@ impl BitWin {
                 .map(|k| (k, self.first_row + r, c))
         });
         // Selection: drag from one bit to another; a click clears it.
+        // The anchor is the bit under the press, not where egui recognises the drag (a few
+        // px later; far off on a fast move).
         if resp.drag_started()
-            && let Some((k, _, _)) = hover_bit
+            && let Some(o) = ui.input(|i| i.pointer.press_origin())
         {
-            self.sel = Some((k, k));
+            let (r, c) = cell_of(o);
+            self.sel = (c < cols)
+                .then(|| self.bit_at(len, self.first_row + r, c))
+                .flatten()
+                .map(|k| (k, k));
         }
         if resp.dragged()
             && let (Some((a, _)), Some(p)) = (self.sel, resp.interact_pointer_pos())

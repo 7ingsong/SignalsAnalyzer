@@ -523,7 +523,6 @@ fn order_index_is_an_involution() {
 /// Agreement is a percentage: never above 100 %. A stream that repeats exactly reports
 /// 100.00000000000001 for 110110… (float rounding), which the CLI prints in JSON.
 #[test]
-#[ignore = "bug: agreement of an exactly periodic stream exceeds 100 % by float rounding (100.00000000000001 for 110110…)"]
 fn agreement_never_above_100() {
     let tri: Vec<u8> = (0..3000).map(|k| u8::from(k % 3 != 2)).collect();
     let s = search(&tri, 2, 375);

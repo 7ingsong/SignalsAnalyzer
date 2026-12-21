@@ -462,7 +462,7 @@ pub fn period_search(
         // Σ_{i<N−p} c_i + Σ_{i≥p} c_i.
         let edge = (total - tail[p]) + (total - head[p]);
         let raw = r[p.min(lmax)] + mean * edge + mean * mean * n;
-        agreement[p - min] = 100.0 * (n + raw) / (2.0 * n);
+        agreement[p - min] = (100.0 * (n + raw) / (2.0 * n)).clamp(0.0, 100.0);
     }
     let zi = |p: usize| -> f64 {
         if p < min || p > max {
