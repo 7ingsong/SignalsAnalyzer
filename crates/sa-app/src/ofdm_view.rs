@@ -263,6 +263,10 @@ pub struct OfdmState {
     /// Equalised absolute constellation (O-42; off in older sessions).
     #[serde(default)]
     equalised: bool,
+    /// A typed virtual shift used as the reference of Sync / Auto (O-33; none in older
+    /// sessions: ADP's).
+    #[serde(default)]
+    typed_ref: Option<f64>,
 }
 
 /// Manual channel range of the symbol spectrum (O-38), as SA's CH_Up / CH_Down: the first
@@ -430,6 +434,8 @@ pub struct OfdmWin {
     /// A virtual shift the user typed: the reference of Sync / Auto instead of ADP's (O-33),
     /// until the next ADP result, a new selection or Reset to ADP shift.
     typed_ref: Option<f64>,
+    /// `typed_ref` came from a restored session: kept through the restore's preparation.
+    typed_restored: bool,
     /// Start the channel analysis from the triangle (LU marker) once the map of the current
     /// key is ready (screenshot mode, as a double-click on the candidate).
     ch_from_tri: bool,
@@ -847,6 +853,7 @@ impl OfdmWin {
             auto_correct_once: false,
             ref_layout: None,
             typed_ref: None,
+            typed_restored: false,
             ch_from_tri: false,
             calc_shift: 0.0,
             calc_br: 0.0,
@@ -947,6 +954,7 @@ impl OfdmWin {
             spec_scale: self.spec_scale,
             ch_from_sel: self.ch_from_sel,
             equalised: self.equalised,
+            typed_ref: self.typed_ref,
         }
     }
 
@@ -995,7 +1003,10 @@ impl OfdmWin {
         self.calc_n = st.calc_n.max(1);
         self.chp = st.chp;
         self.chp_from_adp = None;
-        self.typed_ref = None;
+        // A typed reference survives the restore's preparation; the next ADP result or Reset
+        // drops it.
+        self.typed_ref = st.typed_ref.filter(|t| t.is_finite());
+        self.typed_restored = self.typed_ref.is_some();
         self.ref_layout = None;
         self.cur_symbol = st.cur_symbol;
         self.sel_bin = st.sel_bin;
@@ -1262,6 +1273,7 @@ impl OfdmWin {
     /// The user typed virtual shift `hz` (O-33): it becomes the reference of Sync / Auto.
     fn note_typed_shift(&mut self, hz: f64) {
         self.typed_ref = Some(hz);
+        self.typed_restored = false;
         self.ref_layout = None;
     }
 
@@ -1282,6 +1294,7 @@ impl OfdmWin {
         if self.typed_ref.take().is_some() {
             self.ref_layout = None;
         }
+        self.typed_restored = false;
         self.chp = Some(q);
         self.auto_correct_once = then_auto;
         self.start_channels();
@@ -1345,7 +1358,9 @@ impl OfdmWin {
             self.adp = None;
             self.adp_key = None;
             self.ref_layout = None;
-            self.typed_ref = None;
+            if !self.typed_restored {
+                self.typed_ref = None;
+            }
             // Channel parameters still as that ADP set them (the phase origin is set by every
             // channel run) are stale too: rebuilt from the candidate when needed. Edited ones
             // are the user's and stay.
@@ -1500,6 +1515,7 @@ impl OfdmWin {
         self.chp_from_adp = Some(p);
         self.ref_layout = None;
         self.typed_ref = None;
+        self.typed_restored = false;
         if self.cand.is_some_and(|c| c.lu == r.lu) {
             // LU marker on the rising side of the exact triangle.
             let m = r.timing - self.tri_start as f64 - (r.lg as f64 / 4.0).round();
@@ -1639,7 +1655,9 @@ impl OfdmWin {
                 self.prep = Some(p);
                 self.prep_gen += 1;
                 self.ref_layout = None;
-                self.typed_ref = None;
+                if !self.typed_restored {
+                    self.typed_ref = None;
+                }
                 self.drop_stale_adp();
                 self.tri_cache = None;
                 self.apply_prefill();
@@ -3125,7 +3143,7 @@ impl OfdmWin {
             )
             .on_hover_text("FFT window start before the useful part (inside the CP)");
             ui.label("Virtual shift");
-            if precise_value(
+            let r = precise_value(
                 ui,
                 egui::DragValue::new(&mut p.offset_hz)
                     .speed(0.01)
@@ -3137,9 +3155,14 @@ impl OfdmWin {
                      physically (O-33). Adjust until the constellation stops rotating. A typed \
                      shift becomes the reference of Sync to pilot / Auto instead of ADP's (when \
                      ADP's offset is on a wrong branch) until Reset to ADP shift or a new ADP",
-            )
-            .changed()
-            {
+            );
+            // A committed edit (end of a drag, Enter / focus loss after typing, a step by
+            // keyboard or wheel) to a value other than the analysed shift: the reference.
+            let committed = r.drag_stopped()
+                || r.lost_focus()
+                || (r.changed() && !r.dragged() && !r.has_focus());
+            let analysed = self.ch.as_ref().map(|a| a.params.offset_hz);
+            if committed && analysed != Some(p.offset_hz) && self.typed_ref != Some(p.offset_hz) {
                 self.note_typed_shift(p.offset_hz);
             }
             if ui
@@ -3364,6 +3387,28 @@ impl OfdmWin {
         });
         if let Some(text) = scattered_text(&a) {
             ui.label(text);
+        }
+        // A typed reference (O-33): shown while it is active, with a way back to ADP's.
+        if let Some(t) = self.typed_ref {
+            let mut reset = false;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Reference: typed {t:+.2} Hz")).color(AMBER))
+                    .on_hover_text(
+                        "Sync to pilot and Auto take the alias nearest this typed shift (± 5 % \
+                         of the spacing) instead of ADP's offset, until Reset to ADP shift or a \
+                         new ADP result",
+                    );
+                reset = ui
+                    .small_button("Use ADP's")
+                    .on_hover_text("Reset to ADP shift: ADP's shift, LS and reference again")
+                    .clicked();
+            });
+            if reset && self.reset_to_adp_shift(&a, false) {
+                self.status = Some(format!(
+                    "Reset to ADP shift {:+.4} Hz",
+                    self.adp_current().map_or(0.0, |r| r.offset_hz)
+                ));
+            }
         }
         // A shift off ADP's grid (O-33): the channels and pilots may be misdetected.
         if let Some(r) = self.shift_ref(&a)

@@ -3257,8 +3257,9 @@ impl ChannelAnalysis {
     }
 
     /// O-33 Sync to a tone that is not part of the channels ([`SyncSource::Tone`]: a preamble
-    /// tone, a neighbour transmission): the residual frequency that stops its rotation, the
-    /// smallest one (within ±SR/(2·LS)) — no reference, no pilot model. A continuous tone in
+    /// tone, a neighbour transmission): the residual frequency that stops its rotation — no
+    /// reference, no pilot model; of its aliases (modulo SR/LS) the one within ±spacing/2 on the
+    /// side of the neighbour bin with more of the tone. A continuous tone in
     /// bin b turns by 2π·K·b per symbol relative to the FFT frame of symbol-long hops
     /// (`LS = LU·(1 + K)`), which is removed (the known grid rotation of the channels is not
     /// the tone's). `None` when the bin is not coherent ([`pilot_sync_threshold`]) or has
@@ -3283,7 +3284,42 @@ impl ChannelAnalysis {
             0.0
         };
         let alpha = super::wrap(omega - turn, TAU);
-        let residual = alpha * self.sr / (TAU * self.params.ls);
+        let mut residual = alpha * self.sr / (TAU * self.params.ls);
+        // The rotation gives the residual modulo Br = SR/LS, but a tone strongest in bin b lies
+        // within ±spacing/2 = ±SR/(2·LU) of its centre, wider than ±Br/2 with a CP: of the
+        // aliases in (−spacing/2, spacing/2] take the one on the side of the neighbour bin
+        // that holds more of the tone (its leakage turns at the same rate per symbol in every
+        // bin — the tone's frequency times LS; data there average out).
+        let br = self.sr / self.params.ls;
+        let half = 0.5 * self.shift.abs();
+        let cands: Vec<f64> = (-2..=2)
+            .map(|j| residual + j as f64 * br)
+            .filter(|r| *r > -half && *r <= half)
+            .collect();
+        if cands.len() > 1 {
+            let leak = |d: i64| -> Option<f64> {
+                let v = self.channel(b + d);
+                if v.is_empty() {
+                    return None;
+                }
+                Some(
+                    (v.iter()
+                        .enumerate()
+                        .map(|(i, x)| x * C64::from_polar(1.0, -omega * i as f64))
+                        .sum::<C64>()
+                        / v.len() as f64)
+                        .norm(),
+                )
+            };
+            // A neighbour outside the stored bins cannot tell: the alias nearest the centre.
+            residual = match (leak(-1), leak(1)) {
+                (Some(lo), Some(hi)) if hi > lo => {
+                    cands.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                }
+                (Some(_), Some(_)) => cands.iter().copied().fold(f64::INFINITY, f64::min),
+                _ => residual,
+            };
+        }
         Some(PilotSync {
             offset_hz: self.params.offset_hz + residual,
             residual_hz: residual,

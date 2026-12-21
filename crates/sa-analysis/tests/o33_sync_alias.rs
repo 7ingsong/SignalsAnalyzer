@@ -198,19 +198,35 @@ fn adp_reference_on_the_generated_signal() {
     );
 }
 
-/// A weak coherent tone beside the channels (bin 83 of the channel grid, 5 Hz beyond it: a
-/// neighbour transmission) is a bin of its own for Sync to pilot: it syncs to its own rotation, which lies
-/// 5 Hz from the reference (beyond the bound: not an alias of the pilot, the caller applies it
-/// with a note).
+/// A weak coherent tone beside the channels (bin 82 of the channel grid, 5 Hz beyond it: a
+/// neighbour transmission) is a bin of its own for Sync to pilot: it syncs to its own
+/// rotation, which lies 5 Hz from the reference (beyond the bound: not an alias of the pilot,
+/// the caller applies it with a note).
 #[test]
 fn off_grid_tone_syncs_to_itself() {
+    let (a, s) = tone_sync(5.0);
+    assert!((s.offset_hz - REFERENCE).abs() > alias_bound(0.0, a.shift));
+}
+
+/// A tone up to ±spacing/2 (18.75 Hz) from its bin's centre, beyond ±Br/2 = 15 Hz: the alias
+/// on the side of the stronger neighbour, not the one 30 Hz away (+17 Hz read −13 Hz).
+#[test]
+fn off_grid_tone_beyond_half_br() {
+    for d in [17.0, -16.0, 13.0, -13.0] {
+        tone_sync(d);
+    }
+}
+
+/// The HF signal with a weak tone `d` Hz from bin 82 (true offset included), analysed at the
+/// reference; Sync to the tone in bin 82 must give the tone's offset within 0.05 Hz.
+fn tone_sync(d: f64) -> (ChannelAnalysis, sa_analysis::ofdm::channels::PilotSync) {
     let mut p = OfdmParams::hf_modem_like(9600.0).with_duration(16.0);
     p.burst = None;
     p.offset_hz = TRUE_OFFSET;
     p.amp = 0.2;
     p.seed = 5;
     let mut x = sa_gen::ofdm(&p);
-    let f = 83.0 * 37.5 + TRUE_OFFSET + 5.0;
+    let f = 82.0 * 37.5 + TRUE_OFFSET + d;
     if let sa_core::Samples::Real(v) = &mut x {
         let v = std::sync::Arc::make_mut(v);
         for (n, y) in v.iter_mut().enumerate() {
@@ -236,17 +252,17 @@ fn off_grid_tone_syncs_to_itself() {
     );
     // Weak (about 27 dB below a channel, near the noise of a bin): not a channel, not a pilot — a tone of its own.
     assert!(
-        a.channel_bins.binary_search(&83).is_err(),
+        a.channel_bins.binary_search(&82).is_err(),
         "{:?}",
         a.channel_bins
     );
-    assert!(!a.is_pilot_like(83));
-    assert_eq!(a.sync_source(83), SyncSource::Tone(83));
-    let s = a.sync_to_tone(83).expect("coherent tone");
+    assert!(!a.is_pilot_like(82));
+    assert_eq!(a.sync_source(82), SyncSource::Tone(82));
+    let s = a.sync_to_tone(82).expect("coherent tone");
     assert!(
-        (s.offset_hz - (TRUE_OFFSET + 5.0)).abs() < 0.05,
-        "tone sync {:+.4}",
+        (s.offset_hz - (TRUE_OFFSET + d)).abs() < 0.05,
+        "tone {d:+} Hz: sync {:+.4}",
         s.offset_hz
     );
-    assert!((s.offset_hz - REFERENCE).abs() > alias_bound(0.0, a.shift));
+    (a, s)
 }

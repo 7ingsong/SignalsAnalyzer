@@ -423,3 +423,86 @@ fn auto_beyond_the_bound_restarts_first() {
     assert!((q.offset_hz - TRUE_OFFSET).abs() < 0.05, "{}", q.offset_hz);
     assert!((q.ls - adp_ls).abs() < 0.003, "LS {} vs ADP {adp_ls}", q.ls);
 }
+
+impl H {
+    /// Rectangle of the Virtual shift DragValue: the spin button right of its label.
+    fn shift_field(&self) -> Rect {
+        let label = self
+            .nodes
+            .iter()
+            .find(|n| n.0 == egui::Role::Label && n.1.as_deref() == Some("Virtual shift"))
+            .expect("Virtual shift label")
+            .2;
+        self.nodes
+            .iter()
+            .filter(|n| {
+                n.0 == egui::Role::SpinButton
+                    && n.2.min.x >= label.max.x - 1.0
+                    && (n.2.center().y - label.center().y).abs() < 6.0
+            })
+            .min_by(|a, b| a.2.min.x.total_cmp(&b.2.min.x))
+            .unwrap_or_else(|| panic!("no shift field: {:?}", self.nodes))
+            .2
+    }
+
+    fn key_event(&mut self, key: egui::Key, modifiers: Modifiers) {
+        for pressed in [true, false] {
+            self.frame(vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            }]);
+        }
+    }
+}
+
+/// Typing into the Virtual shift field through real egui events (click, select all, text,
+/// Enter) makes the typed value the reference once committed, not while typing; a persistent
+/// "Reference: typed" label shows it; the session keeps it (older sessions without it: none);
+/// "Use ADP's" drops it.
+#[test]
+fn typed_shift_through_the_widget_and_session() {
+    let mut h = window();
+    let f = h.shift_field();
+    h.click(f.center());
+    assert!(
+        h.ctx.memory(|m| m.focused()).is_some(),
+        "the DragValue is in edit mode"
+    );
+    h.key_event(egui::Key::A, Modifiers::COMMAND);
+    h.frame(vec![Event::Text("0.8".into())]);
+    h.frames(1);
+    assert_eq!(h.w.typed_ref, None, "taken while typing");
+    h.key_event(egui::Key::Enter, Modifiers::NONE);
+    h.frames(2);
+    assert_eq!(h.w.chp.unwrap().offset_hz, 0.8);
+    assert_eq!(h.w.typed_ref, Some(0.8));
+    assert!(
+        h.nodes
+            .iter()
+            .any(|n| n.1.as_deref() == Some("Reference: typed +0.80 Hz")),
+        "no reference label"
+    );
+    // Session: kept, and restored.
+    let st = h.w.session_state();
+    let json = serde_json::to_value(&st).unwrap();
+    assert_eq!(json["typed_ref"], 0.8);
+    let mut old = json.clone();
+    old.as_object_mut().unwrap().remove("typed_ref");
+    let old: OfdmState = serde_json::from_value(old).unwrap();
+    h.w.restore_session(&old);
+    assert_eq!(h.w.typed_ref, None);
+    h.w.restore_session(&st);
+    assert_eq!(h.w.typed_ref, Some(0.8));
+    h.frames(2);
+    let p = h
+        .node(egui::Role::Button, "Use ADP's")
+        .expect("Use ADP's button");
+    h.click(p);
+    h.wait("reset");
+    h.frames(2);
+    assert_eq!(h.w.typed_ref, None);
+    assert_eq!(h.offset(), h.adp_offset());
+}

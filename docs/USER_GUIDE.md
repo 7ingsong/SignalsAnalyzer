@@ -1903,8 +1903,10 @@ tabs:
     …`). From a shift that far off, Auto always first analyses the channels again at the
     reference's shift and then corrects. If ADP's offset itself is wrong (biased, or on
     another branch of the grid — its uncertainty covers only the fine estimate), **type** the
-    right shift into Virtual shift: a typed shift becomes the reference (± 5 % of the
-    spacing) until the next ADP run, a new selection or Reset to ADP shift. While the virtual
+    right shift into Virtual shift: once the edit is committed (Enter, leaving the field, the
+    end of a drag) the typed shift becomes the reference (± 5 % of the spacing) until the
+    next ADP run, a new selection or Reset to ADP shift; a line `Reference: typed +x.xx Hz`
+    with a **Use ADP's** button shows it, and sessions keep it. While the virtual
     shift is that far off the reference an amber line warns that the channels, pilots and
     constellations may be wrong, naming the reference (`reference: ADP` or `reference:
     typed`; with the channel and pilot counts when they differ from those at its shift).
