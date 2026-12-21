@@ -244,8 +244,6 @@ fn fixed_top_keeps_the_picture_through_scale_switches_and_avg() {
 /// (k = 0). A fixed Top switched to the other scale while ALC was on must keep its level when
 /// ALC is turned off again.
 #[test]
-#[ignore = "bug: set_scale skips the Top conversion while ALC is on, so a fixed Top switched \
-            under ALC keeps the old scale's number (60 dB SA → 60 dB/Hz, +91 dB) when ALC goes off"]
 fn alc_and_scale_switch() {
     let sr = 8000.0;
     let mut w = Win::new(sa_gen::tone(sr, 40_000, 1000.0, 0.5, 0.0), sr);
@@ -431,9 +429,6 @@ fn set_settings_between_scales() {
 /// picture with the other scale's Top (SA dB read as dB/Hz or the reverse) — the automatic
 /// level is recomputed at once, as with the Scale combo (`set_scale`).
 #[test]
-#[ignore = "bug: set_settings (Undo / Redo) switching the Scale with automatic levels keeps \
-            level_done, so the old scale's Top is drawn until the 0.15 s debounce (or, with an \
-            Avg change too, until the new tiles are complete)"]
 fn set_settings_scale_switch_recomputes_auto_top_at_once() {
     let sr = 8000.0;
     let mut w = Win::new(noise(sr, 6.0, 0.05, false), sr);

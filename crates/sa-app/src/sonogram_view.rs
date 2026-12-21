@@ -444,6 +444,9 @@ pub struct SonogramView {
     level_key_time: f64,
     /// An automatic level has been computed at least once.
     level_done: bool,
+    /// The last automatic level came from a partial view (the first image, possibly from
+    /// another generation's fallback tiles): its refinement skips the hysteresis.
+    level_partial: bool,
     /// Height of everything below the plot in the last frame (layout).
     bottom_h: f32,
     /// Edge (transition width) of the band operations in Hz; `None` → automatic,
@@ -568,6 +571,7 @@ impl SonogramView {
             level_pending: false,
             level_key_time: 0.0,
             level_done: false,
+            level_partial: false,
             bottom_h: 60.0,
             edge_hz: None,
             playing: false,
@@ -648,7 +652,8 @@ impl SonogramView {
         if scale == self.scale {
             return;
         }
-        if !self.auto_level && !self.map.alc {
+        // A fixed Top (also one kept under ALC, used again when ALC goes off) keeps its level.
+        if !self.auto_level {
             let dbfs = self.level_to_dbfs(self.map.top_db);
             self.scale = scale;
             self.map.top_db = self.dbfs_to_level(dbfs);
@@ -775,6 +780,8 @@ impl SonogramView {
             self.scale = scale;
             self.strip.axis = None;
             self.level_key = None;
+            // Recompute the automatic level at once (the old Top is on the other scale).
+            self.level_done = false;
         }
         self.avg = if sa_dsp::AVG_CHOICES.contains(&s.avg) {
             s.avg
@@ -1367,12 +1374,16 @@ impl SonogramView {
                 self.map.range_db,
             ),
         };
-        let cur = self.level_done.then_some(self.map.top_db);
+        // Refining a partial first image (fallback tiles of another generation, e.g. after a
+        // Scale + Avg switch): the complete view's level replaces it without hysteresis.
+        let settled = self.level_done && !self.level_partial;
+        self.level_partial = missing > 0;
+        let cur = settled.then_some(self.map.top_db);
         // The hysteresis scales with the narrower palette (a quiet recording's ≈ 4 dB range:
         // 0.4 dB, not 1.5 dB, S-8).
         let scale = range.min(self.map.range_db);
         let new_top = levels::with_hysteresis_in(cur, top, scale);
-        if !self.level_done || new_top != self.map.top_db {
+        if !settled || new_top != self.map.top_db {
             self.map.range_db = range;
         } else {
             self.map.range_db = levels::with_hysteresis_in(Some(self.map.range_db), range, scale);
