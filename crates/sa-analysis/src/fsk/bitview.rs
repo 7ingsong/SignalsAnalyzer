@@ -151,8 +151,8 @@ pub struct PeriodCandidate {
     /// the next one, 0 = no relation); see [`PeriodCandidate::weak`].
     pub score: f64,
     /// Significance of the period: pooled excess correlation of its first [`POOL_LAGS`]
-    /// multiples against the chance level, calibrated on the spread of all the periods'
-    /// scores ([`period_search`]); `relative` and the ranking use the uncalibrated score.
+    /// multiples against the chance level, in units of the lag noise measured on the stream
+    /// ([`period_search`]; the candidates are ranked by it).
     #[serde(default)]
     pub z: f64,
     /// `z` in % of the best candidate's ("% of best" of the Find period list).
@@ -180,13 +180,14 @@ impl PeriodCandidate {
     }
 }
 
-/// Calibrated significance (z) a period must reach to be listed ([`period_search`]). Over
-/// the default range (100 streams of 6000 / 40 000 bits each, `slow_d30_period_calibration`)
-/// random, Markov, biased and 1.3-samples-per-symbol bits gave a false candidate in at most
-/// 1 % of the streams, bits repeated 2× / 3× in 5 % / 3 %; a 32-bit sync word in 30 frames
-/// of 1000 bits reaches ≈ 17, in 12 frames of 3000 bits just above it (the faintest
-/// structure the tester's suite asks for), the start / stop bits of 800 asynchronous ITA-2
-/// characters ≈ 100.
+/// Significance (z, in units of the lag noise measured on the stream) a period must reach
+/// to be listed ([`period_search`]). Over the default range (100 streams of 6000 / 40 000
+/// bits per kind, `slow_d30_period_calibration`) random, Markov, biased and
+/// 1.3-samples-per-symbol bits and bits repeated 2× gave no false candidate, repeated 3× /
+/// 4× in 2 / 1, repeated 8× in 7 streams. A 32-bit sync word in 30 frames of 1000 bits
+/// reaches ≈ 13–15; in 12 frames of 3000 bits it is at the limit (z ≈ 2–5 depending on the
+/// payload, found in a minority of streams); the start / stop bits of 800 asynchronous
+/// ITA-2 characters reach ≈ 25–100.
 pub const PERIOD_Z: f64 = 5.0;
 /// Largest period the search accepts (bits).
 pub const MAX_PERIOD: usize = 16_384;
@@ -245,13 +246,13 @@ pub struct PeriodSearch {
     /// Range actually searched.
     pub min: usize,
     pub max: usize,
-    /// Score (uncalibrated significance) of each period `min..=max` (index `p − min`).
+    /// Significance of each period `min..=max` (index `p − min`).
     pub z: Vec<f64>,
     /// Agreement (%) of each period `min..=max`.
     pub agreement: Vec<f64>,
     /// Score of the best candidate ([`PERIOD_Z`] if there is none): 100 % of the plot.
     pub z_best: f64,
-    /// Score at the significance limit (calibrated [`PERIOD_Z`]; the plot's grey line).
+    /// Significance limit ([`PERIOD_Z`]; the plot's grey line).
     #[serde(default)]
     pub z_limit: f64,
     /// Candidates, best first (a fundamental before its multiples).
@@ -346,22 +347,24 @@ fn block_acf(
 /// to [`POOL_LAGS`]·`max`. For a period `P`:
 ///
 /// * each lag `kP`, `k = 1…`[`POOL_LAGS`], counts with its *excess* `e = R(kP) − B`, `B`
-///   the median of `R` over the `±8` neighbouring lags (`±P/2` for `P < 16`, never reaching
+///   the mean (without the extremes) of `R` over the `±8` neighbouring lags (`±P/2` for `P < 16`, never reaching
 ///   the neighbouring multiples): the correlation every lag shares (idle runs of marks,
 ///   biased bits) and the half-period echoes of asynchronous characters cancel;
 /// * the significance `z(P) = Σ_k e_k / (σ²·√Σ_k (N − kP)·f)` is ≈ N(0, 1) for random bits
-///   (`f` corrects for the noise of the median). Normalising by the number of overlapping
+///   (`f` corrects for the noise of the background). Normalising by the number of overlapping
 ///   pairs keeps long lags, which have few pairs, from beating short true periods (the
 ///   former search over 16 384 periods pooled all multiples and returned noisy 1600-bit lags
 ///   on a 6000-bit async Baudot stream); pooling only the first multiples keeps a period
 ///   coherent where the bit clock drifts or idle gaps break the phase;
 /// * the agreement (fraction of `b_i = b_{i+P}`) and the single-lag score are reported;
-/// * `z` is calibrated on the data, `z_c = (z − median z) / max(1, 1.4826·MAD z)` over the
-///   range: oversampled (each bit 2× / 3×, 1.3 samples per symbol) or correlated (Markov)
-///   bits widen the noise of `z`, which the i.i.d. normalisation does not see.
+/// * the noise of `e` is measured on the data ([`lag_noise_factors`]: the robust spread of
+///   the excess over the lags, per class of lags, never below that of independent bits)
+///   and divides `z`:
+///   oversampled (each bit repeated, 1.3 samples per symbol) or correlated (Markov) bits
+///   widen it, which the i.i.d. normalisation alone does not see.
 ///
-/// Candidates are local maxima of `z` with `z_c ≥` [`PERIOD_Z`] (or, for a period with a
-/// row correlation ≥ 0.5 over ≥ 256 pairs, the uncalibrated `z ≥` [`PERIOD_Z`]). A divisor of a stronger
+/// Candidates are local maxima of `z` with `z ≥` [`PERIOD_Z`] (or, for a period with a
+/// row correlation ≥ 0.5 over ≥ 256 pairs, with the i.i.d. `z ≥` [`PERIOD_Z`]). A divisor of a stronger
 /// candidate with less than 80 % of its `z` only pools that candidate's lags and is dropped,
 /// as is a period whose first lag alone has less than 1/8 of its `z` (an echo of another
 /// period's multiples);
@@ -398,6 +401,7 @@ pub fn period_search(
     }
     let lmax = (POOL_LAGS * max + BACKGROUND_HALF).min(len - 1);
     let r = block_acf(bits, mean, lmax, progress)?;
+    let noise_by_class = lag_noise_factors(&r, len, var);
     // Sums of c = x − mean over the first / last p bits, p ≤ max, and in total (agreement
     // from the raw correlation; O(max) memory).
     let c = |b: u8| (if b & 1 == 1 { 1.0 } else { -1.0 }) - mean;
@@ -415,17 +419,20 @@ pub fn period_search(
     let mut z1 = vec![0.0f64; np];
     let mut agreement = vec![50.0f64; np];
     let mut nb: Vec<f64> = Vec::with_capacity(2 * BACKGROUND_HALF);
+    let mut noise_of = vec![1.0f64; np];
     for p in min..=max {
         // Up to half a period: the neighbouring multiples are never reached, the half-period
         // lags at most at the window ends (an alternating 1010… stays at 2, not 4).
         let w = BACKGROUND_HALF.min(p / 2);
         let m = 2 * w;
-        // Variance of the median of m values relative to one value.
-        let vmed = match m {
-            0 => 0.0,
-            1 | 2 => 1.0 / m as f64,
-            _ => std::f64::consts::PI / (2.0 * m as f64),
-        };
+        // Variance of the background of m values relative to one value.
+        let vmed = background_variance(m);
+        // Noise of the lags kP: the widest of the classes of lags that P belongs to.
+        let noise = (1..=NOISE_CLASSES)
+            .filter(|&g| p.is_multiple_of(g))
+            .map(|g| noise_by_class[g])
+            .fold(1.0f64, f64::max);
+        noise_of[p - min] = noise;
         let (mut s, mut pairs) = (0.0, 0.0);
         for k in 1..=POOL_LAGS {
             let l = k * p;
@@ -435,17 +442,17 @@ pub fn period_search(
             nb.clear();
             nb.extend_from_slice(&r[l - w..l]);
             nb.extend_from_slice(&r[l + 1..=l + w]);
-            let base = median(&mut nb);
+            let base = background(&mut nb);
             let e = r[l] - base;
             s += e;
             pairs += (len - l) as f64;
             if k == 1 {
                 single[p - min] = (e / (var * (len - l) as f64)).min(1.0);
-                z1[p - min] = e / (var * ((len - l) as f64 * (1.0 + vmed)).sqrt());
+                z1[p - min] = e / (var * noise * ((len - l) as f64 * (1.0 + vmed)).sqrt());
             }
         }
         if pairs > 0.0 {
-            z[p - min] = s / (var * pairs.sqrt() * (1.0 + vmed).sqrt());
+            z[p - min] = s / (var * noise * pairs.sqrt() * (1.0 + vmed).sqrt());
         }
         let n = (len - p) as f64;
         // Σ_{i<N−p} c_i + Σ_{i≥p} c_i.
@@ -453,16 +460,6 @@ pub fn period_search(
         let raw = r[p.min(lmax)] + mean * edge + mean * mean * n;
         agreement[p - min] = 100.0 * (n + raw) / (2.0 * n);
     }
-    // Calibration on the data: `z` assumes independent bits; an oversampled stream (each
-    // bit repeated, a fractional number of samples per symbol) or a correlated one (Markov
-    // runs) has a wider noise distribution of `z`. Its robust spread over the searched range
-    // (1.4826·MAD around the median, never below the i.i.d. 1) gives the calibrated
-    // significance `z_c = (z − median) / scale` that the threshold applies to. A stream
-    // that repeats exactly (a strong row correlation, ≥ STRONG_ROW_SCORE over ≥ 256 pairs)
-    // has most periods structured, which inflates the spread itself: such a period needs
-    // only the uncalibrated threshold (1010…: 2).
-    let (center, scale) = robust_center_scale(&z);
-    let zc = |p: usize| (z[p - min] - center) / scale;
     let zi = |p: usize| -> f64 {
         if p < min || p > max {
             f64::NEG_INFINITY
@@ -470,9 +467,14 @@ pub fn period_search(
             z[p - min]
         }
     };
+    // A stream that repeats exactly at a short period (1010…: every lag structured) inflates
+    // the lag noise estimate itself: a period with a strong row correlation (≥
+    // STRONG_ROW_SCORE over ≥ 256 pairs) needs only the i.i.d. significance.
     let significant = |p: usize| {
-        zc(p) >= PERIOD_Z
-            || (z[p - min] >= PERIOD_Z && single[p - min] >= STRONG_ROW_SCORE && len - p >= 256)
+        z[p - min] >= PERIOD_Z
+            || (z[p - min] * noise_of[p - min] >= PERIOD_Z
+                && single[p - min] >= STRONG_ROW_SCORE
+                && len - p >= 256)
     };
     let mut cand: Vec<usize> = (min..=max)
         .filter(|&p| significant(p) && zi(p) >= zi(p - 1) && zi(p) >= zi(p + 1))
@@ -518,7 +520,7 @@ pub fn period_search(
         .map(|&p| PeriodCandidate {
             period: p,
             score: single[p - min],
-            z: zc(p),
+            z: zi(p),
             relative: 100.0 * zi(p) / z_best,
             agreement: agreement[p - min],
             multiple_of: root(p),
@@ -540,23 +542,86 @@ pub fn period_search(
         z,
         agreement,
         z_best,
-        z_limit: center + PERIOD_Z * scale,
+        z_limit: PERIOD_Z,
         candidates: out,
     })
 }
 
-/// Robust centre and spread of the period scores: median and 1.4826·MAD (the standard
-/// deviation of Gaussian noise), the spread never below 1 (independent bits); `(0, 1)` for
-/// fewer than 16 periods.
-fn robust_center_scale(z: &[f64]) -> (f64, f64) {
-    if z.len() < 16 {
-        return (0.0, 1.0);
+/// Lag classes of the noise estimate: the lags that are multiples of `g = 1…8`.
+const NOISE_CLASSES: usize = 8;
+
+/// Noise of the excess correlation measured on the data, relative to independent bits, per
+/// class of lags (index `g = 1…`[`NOISE_CLASSES`]: the lags that are multiples of `g`):
+/// `u(l) = e(l)/√(N − l)` (`e` = `R(l)` minus the trimmed mean of its ±8 neighbours, as in
+/// [`period_search`]), its spread 1.4826·MAD around the class median over the i.i.d. value
+/// `σ²·√(1 + π/32)`, never below 1. Oversampled (each bit repeated, a fractional number of
+/// samples per symbol) and correlated (Markov) bits widen the noise, which this catches;
+/// with each bit repeated m times the lags that are multiples of m are the noisiest, hence
+/// the classes (a period P uses the widest class it belongs to). A real period moves the
+/// median of its lags but not their spread, and touches only a minority of the other lags.
+/// 1 for classes of fewer than 16 lags.
+fn lag_noise_factors(r: &[f64], len: usize, var: f64) -> [f64; NOISE_CLASSES + 1] {
+    let w = BACKGROUND_HALF;
+    let lmax = r.len() - 1;
+    let mut out = [1.0f64; NOISE_CLASSES + 1];
+    if lmax < 2 * w + 16 {
+        return out;
     }
-    let mut v = z.to_vec();
-    let med = median(&mut v);
-    let mut dev: Vec<f64> = z.iter().map(|x| (x - med).abs()).collect();
-    let mad = median(&mut dev);
-    (med, (1.4826 * mad).max(1.0))
+    let mut nb: Vec<f64> = Vec::with_capacity(2 * w);
+    let lags: Vec<(usize, f64)> = (w + 1..=lmax - w)
+        .map(|l| {
+            nb.clear();
+            nb.extend_from_slice(&r[l - w..l]);
+            nb.extend_from_slice(&r[l + 1..=l + w]);
+            (l, (r[l] - background(&mut nb)) / ((len - l) as f64).sqrt())
+        })
+        .collect();
+    let iid = var * (1.0 + background_variance(2 * w)).sqrt();
+    for (g, o) in out.iter_mut().enumerate().skip(1) {
+        let mut u: Vec<f64> = lags
+            .iter()
+            .filter(|(l, _)| l.is_multiple_of(g))
+            .map(|x| x.1)
+            .collect();
+        if u.len() < 16 {
+            continue;
+        }
+        let med = median(&mut u);
+        let mut dev: Vec<f64> = u.iter().map(|x| (x - med).abs()).collect();
+        *o = (1.4826 * median(&mut dev) / iid).max(1.0);
+    }
+    out
+}
+
+/// Background of a lag: the mean of its neighbours without the largest and the smallest
+/// (one peak or half-period echo each side is left out; a linear combination, so its noise
+/// stays Gaussian where the neighbours are correlated, e.g. with each bit repeated, unlike a
+/// median, whose excess has a spike at 0 there).
+fn background(v: &mut [f64]) -> f64 {
+    let n = v.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let sum: f64 = v.iter().sum();
+    if n < 4 {
+        return sum / n as f64;
+    }
+    let (lo, hi) = v
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| {
+            (a.min(x), b.max(x))
+        });
+    (sum - lo - hi) / (n - 2) as f64
+}
+
+/// Variance of [`background`] of `m` independent values relative to one value.
+fn background_variance(m: usize) -> f64 {
+    match m {
+        0 => 0.0,
+        1..=3 => 1.0 / m as f64,
+        // The trimmed mean of m Gaussian values: ≈ 1.1 / (m − 2).
+        _ => 1.1 / (m - 2) as f64,
+    }
 }
 
 /// Median of a small slice (reordered).
@@ -908,6 +973,22 @@ mod tests {
             assert!(s.z_best >= PERIOD_Z);
         }
         assert!(found.len() <= 1, "{found:?}");
+    }
+
+    /// D-30a: one fixed bit every 3rd / 4th / 7th (the rest random) is found first: the
+    /// lag noise is estimated per lag, so a short period's lags do not inflate it.
+    #[test]
+    fn fixed_bit_every_k() {
+        for every in [3usize, 4, 7] {
+            for seed in 0..3 {
+                let mut r = rng(50 + seed);
+                let bits: Vec<u8> = (0..20_000)
+                    .map(|i| if i % every == 0 { 1 } else { (r() & 1) as u8 })
+                    .collect();
+                let c = periods(&bits).candidates;
+                assert_eq!(c.first().map(|c| c.period), Some(every), "{every}: {c:?}");
+            }
+        }
     }
 
     /// D-30a: a sync word in frames: the frame length first, divisors dropped, the level

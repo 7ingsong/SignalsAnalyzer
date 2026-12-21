@@ -477,7 +477,7 @@ equal one period later), significance z and `×k of P` for a multiple of a liste
 16 384) set the range, `--level` (20 %) the listing threshold, `--candidates` (8) their
 number; `--max-period` below `--min-period` is an error. JSON `score` is the correlation of
 the rows one period apart above the background of the neighbouring lags (it was the pooled
-correlation over the multiples), `z` the significance calibrated on the stream's own spread
+correlation over the multiples), `z` the significance in units of the correlation noise measured on the stream
 (so oversampled or correlated bits do not produce false periods). Before D-30a the default
 range was 2…16 384. `--pattern` highlights a sync word. `--show hex|text` prints each row as code groups
 in hex or as characters (`--code 5|7|8`, 5 = ITA-2 letters), `--reverse` reverses the bits

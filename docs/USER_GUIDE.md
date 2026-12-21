@@ -1716,7 +1716,7 @@ the yellow line. Click a candidate or a peak of the plot to use it as the width.
 is a significance against chance: the correlation of the bits one period apart above the
 background of the neighbouring lags, pooled over the first 16 multiples and normalised by the
 number of overlapping bits, so a long lag with few pairs does not beat a short true period;
-it is calibrated on the spread of the scores of the whole range, so oversampled or
+its unit is the noise of the correlation measured on the stream itself, so oversampled or
 correlated bits without a period give no candidate. Level, Min and Max filter the list at
 once; a range wider than the one searched needs **Find**.
 

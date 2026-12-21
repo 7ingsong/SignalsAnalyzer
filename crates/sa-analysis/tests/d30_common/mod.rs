@@ -6,10 +6,12 @@
 use sa_analysis::fsk::bitview::{self, PeriodParams};
 
 /// Kinds of period-free streams.
-pub const KINDS: [&str; 7] = [
+pub const KINDS: [&str; 9] = [
     "iid",
     "rep2",
     "rep3",
+    "rep4",
+    "rep8",
     "markov0.2",
     "markov0.35",
     "bias0.9",
@@ -26,15 +28,15 @@ fn rng(seed: u64) -> impl FnMut() -> u64 {
     }
 }
 
-/// `n` bits of a kind: i.i.d., each random bit repeated 2× / 3×, a Markov chain flipping
+/// `n` bits of a kind: i.i.d., each random bit repeated 2× / 3× / 4× / 8×, a Markov chain flipping
 /// with probability p, 90 % ones, random symbols sampled at 1.3 samples per symbol.
 pub fn stream(kind: &str, n: usize, seed: u64) -> Vec<u8> {
     let mut r = rng(seed);
     let mut bits = Vec::with_capacity(n + 3);
     match kind {
         "iid" => bits.extend((0..n).map(|_| (r() & 1) as u8)),
-        "rep2" | "rep3" => {
-            let k = if kind == "rep2" { 2 } else { 3 };
+        k if k.starts_with("rep") => {
+            let k: usize = k[3..].parse().expect("kind");
             while bits.len() < n {
                 let b = (r() & 1) as u8;
                 bits.extend(std::iter::repeat_n(b, k));
