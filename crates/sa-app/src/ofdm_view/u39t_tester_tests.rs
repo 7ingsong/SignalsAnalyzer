@@ -245,7 +245,6 @@ fn u39t_keys_and_symbol_wheel_in_the_channels_tab() {
 /// the end of the text), so with the pointer resting on the plot the marker moves while the
 /// user edits the field.
 #[test]
-#[ignore = "bug: Right at the last digit (Left at the first) of a focused Find CT field also moves the triangle's LU marker"]
 fn u39t_triangle_marker_keys_not_while_a_field_is_edited() {
     let mut h = window();
     h.w.tab = Tab::FindCt;

@@ -1243,7 +1243,6 @@ fn u39t_keys_after_typing_and_shift_select() {
 /// `count_and_consume_key(Modifiers::NONE, ..)` ignores Shift), which adds the drag speed: 12.5
 /// with speed 7 becomes 19.5, neither a digit step nor a selection.
 #[test]
-#[ignore = "bug: Shift+Up/Down while editing a NumDrag step the value by egui's drag speed"]
 fn u39t_shift_up_down_while_editing_do_not_step() {
     let mut h = H::new();
     let v = Cell::new(12.5f64);
@@ -1277,7 +1276,6 @@ fn u39t_shift_up_down_while_editing_do_not_step() {
 /// the trackpad's fractional remainder (−85 points = −2 steps and −0.125) is kept in the
 /// field's accumulator and eats the next opposite notch (−0.125 + 1 = 0.875: no step).
 #[test]
-#[ignore = "bug: a trackpad remainder swallows the next opposite mouse notch / page on the same field"]
 fn u39t_notch_after_a_trackpad_gesture_is_one_step() {
     let c = cfg(0, "");
     let mut h = H::new();

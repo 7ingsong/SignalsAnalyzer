@@ -261,7 +261,10 @@ pub(crate) fn field_wheel(ui: &egui::Ui, id: egui::Id, hovered: bool) -> i64 {
         }
         track.pending = None;
     }
+    // Trackpad travel (fractions of a step accumulate) and whole mouse notches / pages (a
+    // notch drops a trackpad remainder, so it is always exactly one step).
     let mut lines = 0.0f32;
+    let mut notches = 0.0f32;
     let mut any = false;
     let mut start = false;
     ui.input(|i| {
@@ -286,11 +289,11 @@ pub(crate) fn field_wheel(ui: &egui::Ui, id: egui::Id, hovered: bool) -> i64 {
                     continue;
                 }
                 let d = if delta.y != 0.0 { delta.y } else { delta.x };
-                lines += match unit {
-                    MouseWheelUnit::Line => d,
-                    MouseWheelUnit::Page => d.signum(),
-                    MouseWheelUnit::Point => d / WHEEL_POINTS_PER_STEP,
-                };
+                match unit {
+                    MouseWheelUnit::Line => notches += d,
+                    MouseWheelUnit::Page => notches += d.signum(),
+                    MouseWheelUnit::Point => lines += d / WHEEL_POINTS_PER_STEP,
+                }
             }
         }
     });
@@ -317,10 +320,13 @@ pub(crate) fn field_wheel(ui: &egui::Ui, id: egui::Id, hovered: bool) -> i64 {
                 if let Some((_, taken)) = &mut track.pending {
                     *taken = true;
                 }
+                if notches != 0.0 {
+                    f.acc = 0.0;
+                }
                 f.acc += lines;
                 let whole = f.acc.trunc();
                 f.acc -= whole;
-                steps = whole as i64;
+                steps = whole as i64 + notches.trunc() as i64;
             }
             // The panel under the field does not scroll (also the smoothing's remainder).
             ui.input_mut(|i| {
@@ -655,12 +661,18 @@ impl egui::Widget for NumDrag<'_> {
                 ui.data_mut(|d| d.insert_temp(dirty_id, true));
             }
             let dirty = ui.data(|d| d.get_temp::<bool>(dirty_id)).unwrap_or(false);
-            // Up / Down always belong to the field (egui's own step would apply otherwise).
+            // Up / Down always belong to the field (egui's own step would apply otherwise; it
+            // ignores Shift / Alt, so Shift+Up / Down are taken here too and do nothing).
             let (up, down) = ui.input_mut(|i| {
-                (
+                let r = (
                     consume_plain(i, Key::ArrowUp),
                     consume_plain(i, Key::ArrowDown),
-                )
+                );
+                i.events.retain(|e| {
+                    !matches!(e, Event::Key { key: Key::ArrowUp | Key::ArrowDown, pressed: true, modifiers, .. }
+                        if !modifiers.command && !modifiers.ctrl)
+                });
+                r
             });
             let text = fmt(get());
             let mut active = if dirty {

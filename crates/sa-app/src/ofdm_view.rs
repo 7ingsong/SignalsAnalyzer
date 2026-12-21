@@ -2742,7 +2742,8 @@ impl OfdmWin {
             }),
             resp.dragged().then_some(PlotDrag::VMarker),
         );
-        if resp.hovered() {
+        // Not while a field has the keyboard (its ←/→ move its caret or digit, U-39).
+        if resp.hovered() && !ui.ctx().egui_wants_keyboard_input() {
             let d = ui.input(|i| {
                 f64::from(i.key_pressed(egui::Key::ArrowRight) as i32)
                     - f64::from(i.key_pressed(egui::Key::ArrowLeft) as i32)
