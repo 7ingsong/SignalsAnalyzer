@@ -183,8 +183,9 @@ impl PeriodCandidate {
 /// Significance (z, in units of the lag noise measured on the stream) a period must reach
 /// to be listed ([`period_search`]). Over the default range (100 streams of 6000 / 40 000
 /// bits per kind, `slow_d30_period_calibration`) random, Markov, biased and
-/// 1.3-samples-per-symbol bits and bits repeated 2× gave no false candidate, repeated 3× /
-/// 4× in 2 / 1, repeated 8× in 7 streams. A 32-bit sync word in 30 frames of 1000 bits
+/// 1.3-samples-per-symbol bits and bits repeated 2× / 12× gave no false candidate, repeated
+/// 3× / 4× in 2 / 1, repeated 8× in 7, 5.5 samples per symbol in 6 streams (feed decided
+/// bits, not samples). A 32-bit sync word in 30 frames of 1000 bits
 /// reaches ≈ 13–15; in 12 frames of 3000 bits it is at the limit (z ≈ 2–5 depending on the
 /// payload, found in a minority of streams); the start / stop bits of 800 asynchronous
 /// ITA-2 characters reach ≈ 25–100.
@@ -204,6 +205,9 @@ const BACKGROUND_HALF: usize = 8;
 /// a longer one with at least this fraction of a dividing candidate's significance is marked
 /// as its multiple.
 const ECHO_RATIO: f64 = 0.8;
+/// A divisor of a longer candidate must reach this significance on its own lags (those
+/// that are not multiples of the longer one), else it only pools the longer one's lags.
+const RESIDUAL_Z: f64 = 3.0;
 /// Row correlation of a period that repeats exactly enough to need no calibration.
 const STRONG_ROW_SCORE: f64 = 0.5;
 
@@ -483,14 +487,43 @@ pub fn period_search(
     // (it pools that candidate's lags), and a period whose own first lag carries less than
     // 1/(2·√POOL_LAGS) of its significance (its pool hits the multiples of another period:
     // 10 pools 30, 60 … of 15-bit async characters; a true period, even a drifting one,
-    // correlates best at its first lag).
+    // correlates best at its first lag). A divisor whose own lags — those that are not
+    // multiples of a longer candidate it divides — are not significant is an echo too,
+    // however strong its pool (2 pools 8, 16, 24 … of one fixed bit in 8).
     let all = cand.clone();
     let first_lag_min = 1.0 / (2.0 * (POOL_LAGS as f64).sqrt());
+    let residual = |q: usize, p: usize| -> f64 {
+        let w = BACKGROUND_HALF.min(q / 2);
+        let vb = background_variance(2 * w);
+        let mut nb: Vec<f64> = Vec::with_capacity(2 * w);
+        let (mut s, mut pairs) = (0.0, 0.0);
+        for k in 1..=POOL_LAGS {
+            let l = k * q;
+            if l + w > lmax {
+                break;
+            }
+            if l.is_multiple_of(p) {
+                continue;
+            }
+            nb.clear();
+            nb.extend_from_slice(&r[l - w..l]);
+            nb.extend_from_slice(&r[l + 1..=l + w]);
+            s += r[l] - background(&mut nb);
+            pairs += (len - l) as f64;
+        }
+        if pairs > 0.0 {
+            s / (var * noise_of[q - min] * pairs.sqrt() * (1.0 + vb).sqrt())
+        } else {
+            0.0
+        }
+    };
     cand.retain(|&q| {
         z1[q - min] >= first_lag_min * zi(q)
-            && !all
-                .iter()
-                .any(|&p| p > q && p.is_multiple_of(q) && zi(q) < ECHO_RATIO * zi(p))
+            && !all.iter().any(|&p| {
+                p > q
+                    && p.is_multiple_of(q)
+                    && (zi(q) < ECHO_RATIO * zi(p) || residual(q, p) < RESIDUAL_Z)
+            })
     });
     let z_best = cand
         .iter()
@@ -501,8 +534,12 @@ pub fn period_search(
     // or the shortest candidate dividing that one with comparable significance (48 rather
     // than 96 when both pool the same 48-bit frames).
     let root = |p: usize| -> Option<usize> {
-        let divides =
-            |q: usize, of: usize| q < of && of.is_multiple_of(q) && zi(q) >= ECHO_RATIO * zi(of);
+        let divides = |q: usize, of: usize| {
+            q < of
+                && of.is_multiple_of(q)
+                && zi(q) >= ECHO_RATIO * zi(of)
+                && residual(q, of) >= RESIDUAL_Z
+        };
         let best = cand
             .iter()
             .copied()
@@ -547,8 +584,8 @@ pub fn period_search(
     })
 }
 
-/// Lag classes of the noise estimate: the lags that are multiples of `g = 1…8`.
-const NOISE_CLASSES: usize = 8;
+/// Lag classes of the noise estimate: the lags that are multiples of `g = 1…16`.
+const NOISE_CLASSES: usize = 16;
 
 /// Noise of the excess correlation measured on the data, relative to independent bits, per
 /// class of lags (index `g = 1…`[`NOISE_CLASSES`]: the lags that are multiples of `g`):
@@ -975,11 +1012,12 @@ mod tests {
         assert!(found.len() <= 1, "{found:?}");
     }
 
-    /// D-30a: one fixed bit every 3rd / 4th / 7th (the rest random) is found first: the
-    /// lag noise is estimated per lag, so a short period's lags do not inflate it.
+    /// D-30a: one fixed bit every 3rd / 4th / 7th / 8th (the rest random) is found first,
+    /// not a divisor (8, not 2 with 8 as its multiple): the lag noise is estimated per lag,
+    /// so a short period's lags do not inflate it.
     #[test]
     fn fixed_bit_every_k() {
-        for every in [3usize, 4, 7] {
+        for every in [3usize, 4, 7, 8] {
             for seed in 0..3 {
                 let mut r = rng(50 + seed);
                 let bits: Vec<u8> = (0..20_000)

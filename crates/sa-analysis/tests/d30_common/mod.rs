@@ -6,16 +6,18 @@
 use sa_analysis::fsk::bitview::{self, PeriodParams};
 
 /// Kinds of period-free streams.
-pub const KINDS: [&str; 9] = [
+pub const KINDS: [&str; 11] = [
     "iid",
     "rep2",
     "rep3",
     "rep4",
     "rep8",
+    "rep12",
     "markov0.2",
     "markov0.35",
     "bias0.9",
     "frac1.3",
+    "frac5.5",
 ];
 
 fn rng(seed: u64) -> impl FnMut() -> u64 {
@@ -28,8 +30,8 @@ fn rng(seed: u64) -> impl FnMut() -> u64 {
     }
 }
 
-/// `n` bits of a kind: i.i.d., each random bit repeated 2× / 3× / 4× / 8×, a Markov chain flipping
-/// with probability p, 90 % ones, random symbols sampled at 1.3 samples per symbol.
+/// `n` bits of a kind: i.i.d., each random bit repeated 2× / 3× / 4× / 8× / 12×, a Markov chain flipping
+/// with probability p, 90 % ones, random symbols sampled at 1.3 / 5.5 samples per symbol.
 pub fn stream(kind: &str, n: usize, seed: u64) -> Vec<u8> {
     let mut r = rng(seed);
     let mut bits = Vec::with_capacity(n + 3);
@@ -43,9 +45,10 @@ pub fn stream(kind: &str, n: usize, seed: u64) -> Vec<u8> {
             }
         }
         "bias0.9" => bits.extend((0..n).map(|_| u8::from(!r().is_multiple_of(10)))),
-        "frac1.3" => {
+        k if k.starts_with("frac") => {
+            let sps: f64 = k[4..].parse().expect("kind");
             let syms: Vec<u8> = (0..n).map(|_| (r() & 1) as u8).collect();
-            bits.extend((0..n).map(|i| syms[(i as f64 / 1.3) as usize]));
+            bits.extend((0..n).map(|i| syms[(i as f64 / sps) as usize]));
         }
         k => {
             let p: f64 = k.trim_start_matches("markov").parse().expect("kind");
