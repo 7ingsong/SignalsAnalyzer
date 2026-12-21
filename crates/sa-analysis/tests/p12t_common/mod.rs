@@ -28,6 +28,9 @@ pub struct Rec {
     pub resid: f64,
     /// A steady tone `(from s, Hz from FC, dB over the noise in the symbol band)`.
     pub tone: Option<(f64, f64, f64)>,
+    /// The PSK's symbol indices (point `e^{j2πi/M}`; `None`: random), for the
+    /// unbalanced-data cases.
+    pub syms: Option<Vec<u32>>,
 }
 
 impl Rec {
@@ -40,6 +43,7 @@ impl Rec {
             seed,
             resid: 0.0,
             tone: None,
+            syms: None,
         }
     }
 
@@ -65,8 +69,20 @@ impl Rec {
             complex: true,
             seed: self.seed,
         };
-        let symbols = (self.m == Mod::Pi4)
-            .then(|| sa_gen::pi4_dqpsk_points(sa_gen::shaped_symbol_count(&p), self.seed).0);
+        let symbols = if let Some(ix) = &self.syms {
+            let m = f64::from(self.m.demod().0);
+            Some(
+                ix.iter()
+                    .map(|&i| {
+                        let a = TAU * f64::from(i) / m;
+                        (a.cos(), a.sin())
+                    })
+                    .collect(),
+            )
+        } else {
+            (self.m == Mod::Pi4)
+                .then(|| sa_gen::pi4_dqpsk_points(sa_gen::shaped_symbol_count(&p), self.seed).0)
+        };
         let Samples::Complex(x) = sa_gen::shaped_with(
             &p,
             &ShapedExtra {
@@ -201,6 +217,177 @@ pub fn residual_sweep(
             fails.push(line.clone());
         }
         lines.push(line);
+    }
+    (fails, lines)
+}
+
+/// Differential symbol error rate of `r` against the transmitted indices `truth` (M-PSK) over
+/// the windows `wins` of transmitted symbol indices: the phase steps of the decisions against
+/// those of the truth (immune to the PSK's phase ambiguity), the demodulator's symbol lag
+/// found on its symbols 3000…6000.
+pub fn diff_ser(r: &DemodResult, truth: &[u32], m: u32, wins: &[(usize, usize)]) -> Vec<f64> {
+    let p0 = r.constellation.point(0);
+    let off = f64::from(p0.im).atan2(f64::from(p0.re));
+    let q: Vec<i64> = r
+        .symbols
+        .iter()
+        .map(|s| {
+            let p = r.constellation.point(u32::from(s.index));
+            ((f64::from(p.im).atan2(f64::from(p.re)) - off) / (TAU / f64::from(m))).round() as i64
+        })
+        .collect();
+    let mi = i64::from(m);
+    let dd = |v: &[i64], k: usize| (v[k] - v[k - 1]).rem_euclid(mi);
+    let t: Vec<i64> = truth.iter().map(|&x| i64::from(x)).collect();
+    let mut best = (usize::MAX, 0i64);
+    for l in -20i64..20 {
+        let mut e = 0;
+        for j in 3000..6000.min(q.len()) {
+            let k = j as i64 + l;
+            if k < 1 || k as usize >= t.len() || dd(&q, j) != dd(&t, k as usize) {
+                e += 1;
+            }
+        }
+        if e < best.0 {
+            best = (e, l);
+        }
+    }
+    let l = best.1;
+    wins.iter()
+        .map(|&(a, b)| {
+            let (mut e, mut n) = (0, 0);
+            for k in a..b.min(t.len()) {
+                let j = k as i64 - l;
+                if j < 1 || j as usize >= q.len() {
+                    continue;
+                }
+                n += 1;
+                if dd(&q, j as usize) != dd(&t, k) {
+                    e += 1;
+                }
+            }
+            f64::from(e) / f64::from(n.max(1))
+        })
+        .collect()
+}
+
+/// A PSK whose symbols have a mean of their own, without a carrier (P-12 follow-up review):
+/// `(name, modulation, Es/N0 dB, symbol indices, carrier offset Hz)`. 6 s records:
+/// - an unmodulated preamble (symbol 0 for 0.5 s), then random data, on the carrier and
+///   20 Hz off;
+/// - unbalanced data: symbol 0 with an extra probability of 0.25 / 0.4;
+/// - stretches of 300 symbols, every other one half symbol 0.
+pub type DataMeanCase = (String, Mod, f64, Vec<u32>, f64);
+
+/// Symbols of the unmodulated preamble of [`data_mean_cases`].
+pub const PREAMBLE: usize = (0.5 * BR) as usize;
+
+/// The cases of [`DataMeanCase`] for 8-PSK at 16 dB and QPSK at 10 dB (`seed`: the data).
+pub fn data_mean_cases(seed: u64) -> Vec<DataMeanCase> {
+    let n = (6.0 * BR) as usize + 10;
+    let mut rng = sa_gen::Rng::new(seed);
+    let mut out = Vec::new();
+    for (m, esn0) in [(Mod::Psk8, 16.0), (Mod::Qpsk, 10.0)] {
+        let mm = u64::from(m.demod().0);
+        let rand = |rng: &mut sa_gen::Rng| (rng.next_u64() % mm) as u32;
+        let pre: Vec<u32> = (0..n)
+            .map(|k| if k < PREAMBLE { 0 } else { rand(&mut rng) })
+            .collect();
+        for df in [0.0, 20.0] {
+            out.push((
+                format!("{} {esn0} dB preamble {df} Hz", m.name()),
+                m,
+                esn0,
+                pre.clone(),
+                df,
+            ));
+        }
+        for p in [0.25, 0.4] {
+            let syms: Vec<u32> = (0..n)
+                .map(|_| if rng.uniform() < p { 0 } else { rand(&mut rng) })
+                .collect();
+            out.push((
+                format!("{} {esn0} dB unbalanced {p}", m.name()),
+                m,
+                esn0,
+                syms,
+                0.0,
+            ));
+        }
+        let syms: Vec<u32> = (0..n)
+            .map(|k| {
+                if (k / 300) % 2 == 1 && rng.uniform() < 0.5 {
+                    0
+                } else {
+                    rand(&mut rng)
+                }
+            })
+            .collect();
+        out.push((
+            format!("{} {esn0} dB stretches", m.name()),
+            m,
+            esn0,
+            syms,
+            0.0,
+        ));
+    }
+    out
+}
+
+/// Runs the [`data_mean_cases`] picked by `pick` at `speeds`, with and without the equalizer:
+/// none may treat the data's mean as a residual carrier: nothing is removed (then the
+/// demodulation is that of main before the removal: all 160 runs of the slow set gave the
+/// same SER, MER and lock), and the differential SER is at most 35 % over the first 300
+/// symbols after the preamble (main: up to 31 % at Fast / Hard, a slip in the transition from
+/// the preamble; 0.7…2.8 % at Medium / Slow), 2 % over the next 600, 1 % from symbol 3000 on,
+/// the carrier locked, the MER at least 15.3 (8-PSK) / 9.5 dB (QPSK). Returns the failures
+/// and one line per run.
+pub fn data_mean_runs(
+    seeds: &[u64],
+    pick: impl Fn(&DataMeanCase) -> bool,
+    speeds: &[PllSpeed],
+) -> (Vec<String>, Vec<String>) {
+    let wins = [
+        (PREAMBLE + 10, PREAMBLE + 300),
+        (PREAMBLE + 300, PREAMBLE + 900),
+        (3000, 14000),
+    ];
+    let (mut fails, mut lines) = (Vec::new(), Vec::new());
+    for &seed in seeds {
+        for c in data_mean_cases(seed).iter().filter(|c| pick(c)) {
+            let (name, m, esn0, syms, df) = c;
+            let mut rec = Rec::new(*m, *esn0, 6.0, 7 + seed);
+            rec.syms = Some(syms.clone());
+            let s = rec.build(|_| Some(0.0), |_| *df);
+            for &pll in speeds {
+                for eq in [false, true] {
+                    let r = run(&s, *m, pll, eq);
+                    let e = diff_ser(&r, syms, m.demod().0, &wins);
+                    let st = &r.stats;
+                    let mer_min = if *m == Mod::Psk8 { 15.3 } else { 9.5 };
+                    let line = format!(
+                        "{name} seed {seed} {} eq {eq}: SER {:.4} {:.4} {:.4}, MER {:.1}, locked {}, removed {:?}",
+                        pll.name(),
+                        e[0],
+                        e[1],
+                        e[2],
+                        st.mer_db,
+                        st.carrier_locked,
+                        st.residual_carrier_share
+                    );
+                    if e[0] > 0.35
+                        || e[1] > 0.02
+                        || e[2] > 0.01
+                        || !st.carrier_locked
+                        || st.mer_db < mer_min
+                        || st.residual_carrier_share.is_some()
+                    {
+                        fails.push(line.clone());
+                    }
+                    lines.push(line);
+                }
+            }
+        }
     }
     (fails, lines)
 }

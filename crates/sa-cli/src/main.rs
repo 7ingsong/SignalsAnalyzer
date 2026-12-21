@@ -2195,6 +2195,13 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
             .unwrap_or_default(),
         st.final_br
     )?;
+    if let Some(sh) = st.residual_carrier_share {
+        writeln!(
+            out,
+            "  residual carrier removed ({:.1} % of the symbols' power): MER without it",
+            100.0 * sh
+        )?;
+    }
     writeln!(
         out,
         "  tracked: Carrier {:.2} -> {:.2} Hz ({:+.2} Hz), BR {:.2} -> {:.2} Bd ({:+.0} ppm)",

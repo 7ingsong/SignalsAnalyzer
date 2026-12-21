@@ -2,14 +2,16 @@
 //! its power (BPSK, QPSK, 8-PSK), 25 Hz off the entered carrier from the start and 30 Hz more
 //! at 5 s, at every PLL speed with and without the equalizer, two seeds: the tracked carrier
 //! stays within the speed's limit (3 Hz Slow / Medium, 6 Hz Fast / Hard) after the
-//! acquisition and after the step. The fast suite runs a reduced set
+//! acquisition and after the step; and a PSK whose data has a mean of its own (an unmodulated
+//! preamble, unbalanced or patterned data; 8-PSK 16 dB, QPSK 10 dB) is demodulated as before
+//! the residual carrier removal at every speed. The fast suite runs reduced sets
 //! (`p12t_pll_followups.rs`).
 
 mod ht_common;
 mod p12t_common;
 
 use ht_common::{Mod, limit};
-use p12t_common::{ResidualRun, residual_sweep};
+use p12t_common::{ResidualRun, data_mean_runs, residual_sweep};
 use sa_analysis::phaseplane::PllSpeed;
 
 #[test]
@@ -32,6 +34,27 @@ fn slow_residual_carrier_sweep() {
         }
     }
     let (fails, lines) = residual_sweep(&runs, limit);
+    for l in &lines {
+        println!("{l}");
+    }
+    assert!(
+        fails.is_empty(),
+        "{} of {} runs off:\n{}",
+        fails.len(),
+        lines.len(),
+        fails.join("\n")
+    );
+}
+
+#[test]
+fn slow_data_with_a_mean_is_no_residual_carrier() {
+    let speeds = [
+        PllSpeed::Slow,
+        PllSpeed::Medium,
+        PllSpeed::Fast,
+        PllSpeed::Hard,
+    ];
+    let (fails, lines) = data_mean_runs(&[5, 6], |_| true, &speeds);
     for l in &lines {
         println!("{l}");
     }

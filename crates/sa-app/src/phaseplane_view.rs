@@ -3126,6 +3126,9 @@ impl PhasePlaneWin {
                 if let Some(f) = st.afc_offset_hz {
                     t.push_str(&format!("\nAFC {} Hz", fmt_freq_signed(f, HZ_DEC_FINE)));
                 }
+                if let Some(sh) = st.residual_carrier_share {
+                    t.push_str(&residual_text(sh));
+                }
                 if r.truncated {
                     t.push_str("\nonly the first symbols are stored");
                 }
@@ -3351,6 +3354,15 @@ pub fn density_image(
     egui::ColorImage::new([size, size], pixels)
 }
 
+/// The status line of a removed residual carrier (P-12 follow-up): its share of the
+/// symbols' power; the MER above is that of the modulation without it.
+fn residual_text(share: f64) -> String {
+    format!(
+        "\nResidual carrier removed ({:.1} %): MER without it",
+        100.0 * share
+    )
+}
+
 /// The MER of the status-bar tooltip (P-20): at the floor of the decision-free estimate
 /// (`mer_floor`: noise, or no constellation found) `MER — (no constellation found)`
 /// instead of a measured-looking value.
@@ -3499,6 +3511,10 @@ mod tests {
     #[test]
     fn mer_text_at_the_floor() {
         assert_eq!(super::mer_text(12.345, false), "MER 12.35 dB");
+        assert_eq!(
+            super::residual_text(0.0912),
+            "\nResidual carrier removed (9.1 %): MER without it"
+        );
         assert_eq!(
             super::mer_text(-10.0, true),
             "MER — (no constellation found)"

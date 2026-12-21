@@ -1173,11 +1173,15 @@ plain spectrum and measures again, and takes the new line only when it sits at t
 carrier (a residual carrier moves with the signal; a CW interferer elsewhere in the band is
 not taken). While the loop tracks, the carrier is a fixed point in the derotated symbols: from
 3 % of their power (up to 50 %, above which the signal counts as carrier-dominated) its running
-mean over 512 symbols is taken off before the decisions (with the equalizer, off its input), so
-the constellation shows the PSK alone around the centre and the MER is that of the modulation.
-BPSK / QPSK / 8-PSK with 3…15 % in the carrier are acquired 25 Hz off and follow a further
-30 Hz step at every speed, with and without the equalizer. A signal without a residual carrier
-is demodulated bit for bit as before.
+mean over 512 symbols is taken off before the decisions (with the equalizer, off its input)
+once it is confirmed as a carrier: the decisions leave it over (with the equalizer: the
+symbols keep a constant modulus around it). A mean that is in the data itself (an unmodulated
+preamble, unbalanced or idle data) is not removed. The constellation and the trajectory are
+shown as received, as in SA (the points sit around the carrier's offset); the MER is that of
+the symbols without the carrier, and the status says **Residual carrier removed (x %): MER
+without it**. BPSK / QPSK / 8-PSK with 3…15 % in the carrier are acquired 25 Hz off and
+follow a further 30 Hz step at every speed, with and without the equalizer. A signal without
+a residual carrier is demodulated bit for bit as before.
 With the AFC on, a burst 10 dB
 over a noise lead-in or a gap (also a gap only 10…20 dB under the burst, after about 8000
 symbols of it) starts a new acquisition at every speed and the AFC measures the burst; a

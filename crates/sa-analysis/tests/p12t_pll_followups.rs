@@ -19,7 +19,7 @@ mod ht_common;
 mod p12t_common;
 
 use ht_common::{Mod, demod, limit, params};
-use p12t_common::{BR, FC, Rec, ResidualRun, dev, nearest, residual_sweep, run};
+use p12t_common::{BR, FC, Rec, ResidualRun, data_mean_runs, dev, nearest, residual_sweep, run};
 use sa_analysis::phaseplane::{OffsetMode, PllSpeed};
 
 /// A shallow fade longer than `EQ_FADE_MAX` strobes while locked (the reviewer's open
@@ -212,7 +212,8 @@ fn a_residual_carrier_does_not_block_a_step() {
 /// strongest plain-spectrum line before X^M when it finds no line and takes the line found
 /// at that tone's carrier (`SymbolSync::measure_afc`), the re-check compares the lines
 /// without it, and the loop removes the running mean of the derotated symbols before the
-/// decisions (`ResidualMean`). Measured after 6 s (eq off / on): 10 % 0.64 / 1.39 Hz.
+/// decisions when the decisions confirm it (`ResidualMean`). Measured after 6 s (eq off / on):
+/// 7 % 0.63 / 0.61 Hz, 10 % 0.64 / 0.61 Hz.
 #[test]
 fn a_large_residual_carrier_on_8psk_is_followed() {
     let fails = residual_runs(&[(Mod::Psk8, 14.0, 30.0, &[0.07, 0.1], &[PllSpeed::Hard])]);
@@ -234,6 +235,20 @@ fn residual_carriers_are_acquired_and_followed() {
     .flat_map(|(m, esn0, resid, pll)| [false, true].map(|eq| (m, esn0, resid, pll, eq, 31)))
     .collect();
     let (fails, lines) = residual_sweep(&runs, limit);
+    for l in &lines {
+        println!("{l}");
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// A PSK whose data has a mean of its own (an unmodulated preamble, unbalanced or patterned
+/// data) is no residual carrier (reviewer's finding on 1bee0ab: the mean removal pushed the
+/// 8-PSK points across the decision boundaries, SER 17…40 % for ≈ 500 symbols after a
+/// preamble, 6.5…42 % on unbalanced data, the lock lost). Reduced set (8-PSK at 16 dB, Hard,
+/// eq off / on; the full set is `slow_p12t_residual_carrier.rs`): as before the removal.
+#[test]
+fn data_with_a_mean_is_no_residual_carrier() {
+    let (fails, lines) = data_mean_runs(&[5], |c| c.1 == Mod::Psk8, &[PllSpeed::Hard]);
     for l in &lines {
         println!("{l}");
     }
