@@ -1345,12 +1345,35 @@ impl SaApp {
     /// indicator); apply Stop / Dismiss / collapse.
     fn busy_frame(&mut self, ctx: &egui::Context) {
         let now = self.busy_clock.now();
+        // The OFDM windows' own jobs (O-44): their ends first (the tracker still knows them;
+        // as for the main jobs, a cancellation leaves a notice only after the panel's Stop),
+        // then the running ones with the main jobs.
+        let ended: Vec<(u64, crate::busy::Finish)> = self
+            .ofdms
+            .iter_mut()
+            .flat_map(|w| std::mem::take(&mut w.ended))
+            .collect();
+        let mut alert = false;
+        for (id, fin) in ended {
+            let user_stop = self.busy_user_stops.remove(&id);
+            // Cancelled by the program (superseded, a new analysis): no notice.
+            if fin == crate::busy::Finish::Cancelled && !user_stop {
+                continue;
+            }
+            alert |= self.busy_finish(id, fin);
+        }
+        if alert {
+            self.busy_alert();
+        }
+        let ofdm_jobs: Vec<(u64, String, f32)> =
+            self.ofdms.iter().flat_map(|w| w.busy_jobs()).collect();
         self.busy.update(
             now,
             self.jobs
                 .iter()
                 .filter(|j| !j.audio)
-                .map(|j| (j.handle.id(), j.label.as_str(), j.handle.progress())),
+                .map(|j| (j.handle.id(), j.label.as_str(), j.handle.progress()))
+                .chain(ofdm_jobs.iter().map(|(i, l, p)| (*i, l.as_str(), *p))),
         );
         if !self.settings.busy.indicator {
             return;
@@ -1370,6 +1393,8 @@ impl SaApp {
                 crate::busy::BusyAction::Stop(id) => {
                     if let Some(j) = self.jobs.iter().find(|j| j.handle.id() == id) {
                         j.handle.cancel();
+                        self.busy_user_stops.insert(id);
+                    } else if self.ofdms.iter().any(|w| w.cancel_job(id)) {
                         self.busy_user_stops.insert(id);
                     }
                 }

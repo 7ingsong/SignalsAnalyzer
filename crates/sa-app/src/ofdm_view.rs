@@ -267,6 +267,109 @@ pub struct OfdmState {
     /// sessions: ADP's).
     #[serde(default)]
     typed_ref: Option<f64>,
+    /// Point style of the constellation boxes (O-44; Density in older sessions).
+    #[serde(default)]
+    const_style: ConstStyle,
+}
+
+/// How the points of the constellation boxes are drawn (O-44, GitHub #46; not in SA).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum PointStyle {
+    /// A density image: brighter where more points fall (SA's look; the default).
+    #[default]
+    Density,
+    /// Filled dots.
+    Dot,
+    /// Small crosses (×).
+    Cross,
+    /// Rings.
+    Circle,
+    /// Filled squares.
+    Square,
+}
+
+impl PointStyle {
+    /// All styles with their menu names.
+    pub const ALL: [(PointStyle, &'static str); 5] = [
+        (PointStyle::Density, "Density (as SA)"),
+        (PointStyle::Dot, "Dots"),
+        (PointStyle::Cross, "Crosses"),
+        (PointStyle::Circle, "Circles"),
+        (PointStyle::Square, "Squares"),
+    ];
+}
+
+/// Point style, size and connecting line of the constellation boxes (O-44), from their
+/// context menu; kept in the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ConstStyle {
+    pub style: PointStyle,
+    /// Point size, pixels (1…5; not used by Density).
+    pub size: u8,
+    /// A line through consecutive points (not with Density).
+    pub connect: bool,
+}
+
+impl Default for ConstStyle {
+    fn default() -> Self {
+        ConstStyle {
+            style: PointStyle::Density,
+            size: 2,
+            connect: false,
+        }
+    }
+}
+
+/// Points of the constellation boxes (O-44): `pts` mapped into `rect` (±`range` on both
+/// axes) in `style`.
+fn draw_points(
+    painter: &egui::Painter,
+    rect: Rect,
+    range: f32,
+    pts: &[Complex32],
+    style: ConstStyle,
+) {
+    let colour = Color32::from_rgb(120, 230, 255);
+    let to = |z: &Complex32| {
+        Pos2::new(
+            rect.center().x + z.re / range * rect.width() / 2.0,
+            rect.center().y - z.im / range * rect.height() / 2.0,
+        )
+    };
+    let size = f32::from(style.size.clamp(1, 5));
+    if style.connect && pts.len() > 1 {
+        let line: Vec<Pos2> = pts.iter().map(to).collect();
+        painter.add(egui::Shape::line(
+            line,
+            Stroke::new(1.0, colour.gamma_multiply(0.35)),
+        ));
+    }
+    let painter = painter.with_clip_rect(rect);
+    for z in pts {
+        let p = to(z);
+        match style.style {
+            PointStyle::Density => {}
+            PointStyle::Dot => {
+                painter.circle_filled(p, size / 2.0 + 0.25, colour);
+            }
+            PointStyle::Cross => {
+                let d = size / 2.0 + 1.0;
+                let st = Stroke::new(1.0, colour);
+                painter.line_segment([p + Vec2::new(-d, -d), p + Vec2::new(d, d)], st);
+                painter.line_segment([p + Vec2::new(-d, d), p + Vec2::new(d, -d)], st);
+            }
+            PointStyle::Circle => {
+                painter.circle_stroke(p, size / 2.0 + 1.0, Stroke::new(1.0, colour));
+            }
+            PointStyle::Square => {
+                painter.rect_filled(
+                    Rect::from_center_size(p, Vec2::splat(size + 0.5)),
+                    0.0,
+                    colour,
+                );
+            }
+        }
+    }
 }
 
 /// Manual channel range of the symbol spectrum (O-38), as SA's CH_Up / CH_Down: the first
@@ -436,6 +539,10 @@ pub struct OfdmWin {
     typed_ref: Option<f64>,
     /// `typed_ref` came from a restored session: kept through the restore's preparation.
     typed_restored: bool,
+    /// Jobs of this window that ended since the app last looked (busy indicator, O-44).
+    pub(crate) ended: Vec<(u64, crate::busy::Finish)>,
+    /// Point style of the constellation boxes (O-44).
+    pub const_style: ConstStyle,
     /// Start the channel analysis from the triangle (LU marker) once the map of the current
     /// key is ready (screenshot mode, as a double-click on the candidate).
     ch_from_tri: bool,
@@ -748,16 +855,31 @@ enum Taken<T> {
 }
 
 /// Take a finished job's outcome.
-fn take<T>(job: &mut Job<T>) -> Taken<T> {
+/// Take a finished job's outcome; its end is logged in `ended` for the busy indicator
+/// (O-44: `(job id, how it ended)`, drained by the app).
+fn take<T>(job: &mut Job<T>, ended: &mut Vec<(u64, crate::busy::Finish)>) -> Taken<T> {
     let Some(o) = job.as_mut().and_then(|j| j.take_result()) else {
         return Taken::Pending;
     };
+    let id = job.as_ref().map_or(0, |j| j.id());
+    let cancelled = job.as_ref().is_some_and(|j| j.is_cancel_requested());
     *job = None;
-    match o {
+    let t = match o {
         JobOutcome::Done(r) => Taken::Done(r),
         JobOutcome::Panicked(m) => Taken::Done(Err(format!("internal error: {m}"))),
         JobOutcome::Cancelled => Taken::Cancelled,
-    }
+    };
+    use crate::busy::Finish;
+    ended.push((
+        id,
+        match &t {
+            _ if cancelled => Finish::Cancelled,
+            Taken::Done(Ok(_)) => Finish::Done,
+            Taken::Done(Err(m)) => Finish::Failed(m.clone()),
+            Taken::Cancelled | Taken::Pending => Finish::Cancelled,
+        },
+    ));
+    t
 }
 
 /// Largest `symbols × LS` of the triangle map / stability (samples per evaluation).
@@ -854,6 +976,8 @@ impl OfdmWin {
             ref_layout: None,
             typed_ref: None,
             typed_restored: false,
+            ended: Vec::new(),
+            const_style: ConstStyle::default(),
             ch_from_tri: false,
             calc_shift: 0.0,
             calc_br: 0.0,
@@ -955,6 +1079,7 @@ impl OfdmWin {
             ch_from_sel: self.ch_from_sel,
             equalised: self.equalised,
             typed_ref: self.typed_ref,
+            const_style: self.const_style,
         }
     }
 
@@ -1007,6 +1132,7 @@ impl OfdmWin {
         // drops it.
         self.typed_ref = st.typed_ref.filter(|t| t.is_finite());
         self.typed_restored = self.typed_ref.is_some();
+        self.const_style = st.const_style;
         self.ref_layout = None;
         self.cur_symbol = st.cur_symbol;
         self.sel_bin = st.sel_bin;
@@ -1056,6 +1182,48 @@ impl OfdmWin {
         if self.prep.is_some() && a >= Auto::FindCt && self.ct_result.is_none() {
             self.start_find_ct();
         }
+    }
+
+    /// The window's running jobs for the busy indicator (U-38 / O-44): `(id, label,
+    /// progress)` of the analytic signal, Find CT, the triangle map, ADP and the channel
+    /// analysis (Auto / blind restarts are channel analyses).
+    pub fn busy_jobs(&self) -> Vec<(u64, String, f32)> {
+        fn one<T>(j: &Job<T>, title: &str, out: &mut Vec<(u64, String, f32)>) {
+            if let Some(h) = j.as_ref().filter(|h| !h.is_finished()) {
+                out.push((h.id(), format!("{} — {title}", h.name()), h.progress()));
+            }
+        }
+        let mut v = Vec::new();
+        one(&self.prep_job, &self.title, &mut v);
+        one(&self.ct_job, &self.title, &mut v);
+        one(&self.tri_job, &self.title, &mut v);
+        one(&self.adp_job, &self.title, &mut v);
+        one(&self.ch_job, &self.title, &mut v);
+        v
+    }
+
+    /// Tests: run `job` as this window's channel analysis.
+    #[cfg(test)]
+    pub(crate) fn set_ch_job(&mut self, job: JobHandle<Result<Arc<ChannelAnalysis>, String>>) {
+        self.ch_job = Some(job);
+    }
+
+    /// Stop job `id` (the busy indicator's Stop): `true` when it is one of this window's.
+    pub fn cancel_job(&self, id: u64) -> bool {
+        fn one<T>(j: &Job<T>, id: u64) -> bool {
+            match j.as_ref().filter(|h| h.id() == id) {
+                Some(h) => {
+                    h.cancel();
+                    true
+                }
+                None => false,
+            }
+        }
+        one(&self.prep_job, id)
+            || one(&self.ct_job, id)
+            || one(&self.tri_job, id)
+            || one(&self.adp_job, id)
+            || one(&self.ch_job, id)
     }
 
     /// No job running and nothing pending.
@@ -1649,7 +1817,7 @@ impl OfdmWin {
     }
 
     fn poll(&mut self) {
-        match take(&mut self.prep_job) {
+        match take(&mut self.prep_job, &mut self.ended) {
             Taken::Done(Ok(p)) => {
                 self.review_start = 0;
                 self.prep = Some(p);
@@ -1672,7 +1840,7 @@ impl OfdmWin {
             Taken::Cancelled => self.auto = Auto::None,
             Taken::Pending => {}
         }
-        match take(&mut self.ct_job) {
+        match take(&mut self.ct_job, &mut self.ended) {
             Taken::Done(Ok(r)) => self.set_ct_result(r),
             Taken::Done(Err(e)) => {
                 self.error = Some(e);
@@ -1684,7 +1852,7 @@ impl OfdmWin {
             Taken::Cancelled => self.auto = Auto::None,
             Taken::Pending => {}
         }
-        match take(&mut self.adp_job) {
+        match take(&mut self.adp_job, &mut self.ended) {
             Taken::Done(Ok((key, r))) => {
                 // A result for a candidate that is no longer selected, or computed on another
                 // fragment / Find CT result, is stale (`key` is the analysis the job ran on).
@@ -1707,7 +1875,7 @@ impl OfdmWin {
             Taken::Cancelled => self.auto = Auto::None,
             Taken::Pending => {}
         }
-        match take(&mut self.ch_job) {
+        match take(&mut self.ch_job, &mut self.ended) {
             Taken::Done(Ok(a)) => self.set_channels(Arc::unwrap_or_clone(a)),
             Taken::Done(Err(e)) => {
                 self.error = Some(e);
@@ -1717,7 +1885,7 @@ impl OfdmWin {
             Taken::Cancelled => self.auto = Auto::None,
             Taken::Pending => {}
         }
-        match take(&mut self.tri_job) {
+        match take(&mut self.tri_job, &mut self.ended) {
             Taken::Done(Ok(v)) => {
                 if self.marker_from_tri
                     && let Some(t) = &v.1
@@ -4302,14 +4470,36 @@ impl OfdmWin {
         let mut over = false;
         ui.horizontal(|ui| {
             for (i, title) in [abs_title, "Relative v(k)·v*(k−1)"].into_iter().enumerate() {
-                let (resp, painter) = ui.allocate_painter(Vec2::splat(size), Sense::hover());
+                let (resp, painter) = ui.allocate_painter(Vec2::splat(size), Sense::click());
                 let rect = resp.rect;
                 rects[i] = rect;
                 over |= resp.hovered();
+                let cs = &mut self.const_style;
                 resp.on_hover_text(
                     "⌘/Ctrl + wheel: previous / next symbol. Show plays the channel symbol by \
-                     symbol",
-                );
+                     symbol. Right-click: point style",
+                )
+                .context_menu(|ui| {
+                    ui.label(RichText::new("Point style").strong());
+                    for (st, name) in PointStyle::ALL {
+                        if ui.radio(cs.style == st, name).clicked() {
+                            cs.style = st;
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    ui.add_enabled_ui(cs.style != PointStyle::Density, |ui| {
+                        ui.label(RichText::new("Point size").strong());
+                        for n in 1..=5u8 {
+                            if ui.radio(cs.size == n, format!("{n} px")).clicked() {
+                                cs.size = n;
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        ui.checkbox(&mut cs.connect, "Connect consecutive points");
+                    });
+                });
                 painter.rect_filled(rect, 0.0, Color32::from_rgb(10, 12, 30));
                 let grid = Stroke::new(1.0, Color32::from_gray(60));
                 painter.line_segment(
@@ -4327,19 +4517,23 @@ impl OfdmWin {
                     grid,
                 );
                 painter.circle_stroke(rect.center(), rect.width() / 2.0 / 1.8, grid);
-                if let Some((_, t)) = &self.pts_tex {
-                    painter.image(
-                        t[i].id(),
-                        rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                }
                 let pts = if i == 0 {
                     &self.acc_pts.abs
                 } else {
                     &self.acc_pts.rel
                 };
+                if self.const_style.style == PointStyle::Density {
+                    if let Some((_, t)) = &self.pts_tex {
+                        painter.image(
+                            t[i].id(),
+                            rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+                } else {
+                    draw_points(&painter, rect, 1.8, pts, self.const_style);
+                }
                 let clusters = ofdm::channels::angle_clusters(pts);
                 painter.text(
                     rect.left_top() + Vec2::new(4.0, 2.0),

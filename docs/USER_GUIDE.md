@@ -618,6 +618,12 @@ seconds and while the operation has not yet made 2 % of progress. Several operat
 are listed under the main one (up to three, then "and N more"), each with its own Stop. The
 status bar keeps its small progress bars as before.
 
+The OFDM window's own long jobs are listed too, named with the window's title: the analytic
+signal (`OFDM: analytic signal — <title>`), `Find CT`, the triangle map (`OFDM triangle`),
+`OFDM ADP` and the channel analysis (`OFDM channels`, also the re-analysis of Auto / Sync /
+Reset to ADP shift). Stop on the panel cancels the job; a long one stopped there leaves a
+`Cancelled` notice, one the window replaces by a newer request leaves none.
+
 The panel does not block anything: the windows under it work as usual, it can be dragged
 anywhere in the main window, and **▴** collapses it to one line (percentage, ETA, name,
 Stop; **▾** expands it again). The collapsed state is remembered between runs. In a narrow
@@ -2042,6 +2048,11 @@ tabs:
     Find CT / ADP first. For
     a model-B signal LS is not corrected blind (the known 2π·K·b turn per symbol absorbs a
     timing drift). With frequency-selective two-path propagation and a differential Doppler f_d between the paths (echo ≥ about 0.35 of the main path), blind Auto can lock on a line f_d/M off and leave an offset error of f_d/M; the pilot Auto does not have this problem.
+  * **Point style** (right-click either constellation box; not in SA, GitHub #46): **Density
+    (as SA)** — the default, brighter where more points fall — or **Dots**, **Crosses**,
+    **Circles**, **Squares** drawn one by one, with **Point size** 1…5 px and **Connect
+    consecutive points** (a faint line through the points in symbol order, useful with a short
+    First…Last range or during Show). The choice applies to both boxes and is kept in sessions.
   * **Equalised** (check box next to Each / Start+; not in SA): the absolute box shows every
     value divided by a running gain of its channel — the phase from the pilot track, or
     without pilots from the data channels' M-th power per block (the blind track), then

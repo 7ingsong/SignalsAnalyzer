@@ -368,3 +368,142 @@ fn one_alert_per_frame() {
     assert_eq!(a.busy.notices().len(), 2);
     assert_eq!(a.busy_alerts, 1);
 }
+
+/// Frames at clock 0 until the new OFDM window's own start-up jobs (the analytic signal) end.
+fn settle_ofdm(a: &mut SaApp) {
+    let t0 = std::time::Instant::now();
+    loop {
+        frame(a, 0.0, vec![]);
+        if a.ofdms[0].busy_jobs().is_empty() {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(20), "OFDM start-up");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    frame(a, 0.0, vec![]);
+    assert!(a.busy.notices().is_empty());
+}
+
+/// O-44 (GitHub #46): an OFDM window's long job (here a channel analysis that runs until
+/// stopped) is listed in the panel with the window's title, and the panel's Stop cancels it.
+#[test]
+fn ofdm_job_is_listed_and_stop_cancels_it() {
+    use sa_core::{OpRecord, Signal, SignalParams};
+    let mut a = app();
+    let x: Vec<f32> = (0..9600)
+        .map(|n| ((n * 7919) % 101) as f32 / 101.0 - 0.5)
+        .collect();
+    let s = Signal::new(sa_core::Samples::Real(x.into()), 9600.0, "ofdm-busy");
+    let op = OpRecord::new("open_file", serde_json::json!({}));
+    let doc = a
+        .graph
+        .insert(None, op, s, SignalParams::default(), "ofdm-busy.wav");
+    a.open_ofdm(doc, None);
+    settle_ofdm(&mut a);
+    let handle = sa_jobs::spawn("OFDM channels", |ctx| {
+        loop {
+            ctx.check()?;
+            ctx.set_progress(0.4);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    });
+    let t0 = std::time::Instant::now();
+    while handle.progress() < 0.4 {
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let id = handle.id();
+    a.ofdms[0].set_ch_job(handle);
+    frame(&mut a, 0.0, vec![]);
+    frame(&mut a, 1.15, vec![]);
+    let upd = frame(&mut a, 1.2, vec![]);
+    assert!(has(&upd, |t| t == "Working…"), "{:?}", texts(&upd));
+    assert!(
+        has(&upd, |t| t.starts_with("OFDM channels — ")
+            && t.contains("ofdm-busy")),
+        "{:?}",
+        texts(&upd)
+    );
+    let stop = top_node(&upd, accesskit::Role::Button, |t| t == "Stop").expect("Stop");
+    for (k, ev) in click(stop).into_iter().enumerate() {
+        frame(&mut a, 1.3 + 0.05 * k as f64, ev);
+    }
+    assert!(
+        a.busy_user_stops.contains(&id) || a.ofdms[0].busy_jobs().is_empty(),
+        "Stop did not reach the OFDM job"
+    );
+    // The job ends (cancelled) and leaves the panel; a short stopped job leaves no notice.
+    let t0 = std::time::Instant::now();
+    loop {
+        frame(&mut a, 1.5, vec![]);
+        if a.ofdms[0].busy_jobs().is_empty() && a.busy.visible(1e9).is_empty() {
+            break;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "the OFDM job did not stop"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(a.busy.notices().is_empty());
+    let upd = frame(&mut a, 1.7, vec![]);
+    assert!(!has(&upd, |t| t == "Working…"));
+}
+
+/// O-44: an OFDM job stopped from the panel after a long run leaves a "Stopped" notice; one
+/// the program cancels (superseded) leaves none.
+#[test]
+fn ofdm_job_stopped_after_a_long_run_leaves_a_notice() {
+    use sa_core::{OpRecord, Signal, SignalParams};
+    let mut a = app();
+    let x = vec![0.0f32; 9600];
+    let s = Signal::new(sa_core::Samples::Real(x.into()), 9600.0, "ofdm-long");
+    let op = OpRecord::new("open_file", serde_json::json!({}));
+    let doc = a
+        .graph
+        .insert(None, op, s, SignalParams::default(), "ofdm-long.wav");
+    a.open_ofdm(doc, None);
+    settle_ofdm(&mut a);
+    let spawn = || {
+        sa_jobs::spawn("OFDM channels", |ctx| {
+            loop {
+                ctx.check()?;
+                ctx.set_progress(0.4);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        })
+    };
+    // Cancelled by the program: no notice even after a long run.
+    let h = spawn();
+    let id = h.id();
+    a.ofdms[0].set_ch_job(h);
+    frame(&mut a, 0.0, vec![]);
+    frame(&mut a, 20.0, vec![]);
+    assert!(a.busy.visible(1e9).iter().any(|j| j.id == id));
+    assert!(a.ofdms[0].cancel_job(id));
+    let t0 = std::time::Instant::now();
+    while !a.busy.visible(1e9).is_empty() {
+        frame(&mut a, 20.1, vec![]);
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(a.busy.notices().is_empty());
+    // Stopped from the panel after 20 s: a notice.
+    let h = spawn();
+    let id = h.id();
+    a.ofdms[0].set_ch_job(h);
+    frame(&mut a, 30.0, vec![]);
+    frame(&mut a, 50.0, vec![]);
+    let upd = frame(&mut a, 50.05, vec![]);
+    let stop = top_node(&upd, accesskit::Role::Button, |t| t == "Stop").expect("Stop");
+    for (k, ev) in click(stop).into_iter().enumerate() {
+        frame(&mut a, 50.1 + 0.05 * k as f64, ev);
+    }
+    assert!(a.busy_user_stops.contains(&id) || !a.busy.notices().is_empty());
+    let t0 = std::time::Instant::now();
+    while a.busy.notices().is_empty() {
+        frame(&mut a, 50.5, vec![]);
+        assert!(t0.elapsed() < Duration::from_secs(10), "no notice");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}

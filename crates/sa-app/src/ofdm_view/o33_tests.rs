@@ -506,3 +506,75 @@ fn typed_shift_through_the_widget_and_session() {
     assert_eq!(h.w.typed_ref, None);
     assert_eq!(h.offset(), h.adp_offset());
 }
+
+/// O-44 (GitHub #46): right-clicking either constellation box opens the point-style menu;
+/// its choices (style, size, connecting line) change the drawing and are kept in the session
+/// (older sessions: SA's density image).
+#[test]
+fn constellation_context_menu_sets_the_point_style() {
+    let mut h = window();
+    h.w.sel_bin = Some(40);
+    h.frames(3);
+    assert_eq!(h.w.const_style, ConstStyle::default());
+    let right_click = |h: &mut H, p: Pos2| {
+        h.frame(vec![Event::PointerMoved(p)]);
+        for pressed in [true, false] {
+            h.frame(vec![Event::PointerButton {
+                pos: p,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        h.frames(2);
+    };
+    let menu_item = |h: &H, label: &str| {
+        h.nodes
+            .iter()
+            .find(|n| n.1.as_deref() == Some(label))
+            .map(|n| n.2.center())
+            .unwrap_or_else(|| panic!("no menu item {label}"))
+    };
+    // Absolute box: Crosses.
+    let abs = h.w.ch_rects.constellation;
+    assert!(abs.is_positive(), "no Absolute box");
+    right_click(&mut h, abs.center());
+    let p = menu_item(&h, "Crosses");
+    h.click(p);
+    assert_eq!(h.w.const_style.style, PointStyle::Cross);
+    // Relative box: 4 px, then the connecting line.
+    let rel = h.w.ch_rects.constellation_rel;
+    assert!(rel.is_positive(), "no Relative box");
+    right_click(&mut h, rel.center());
+    let p = menu_item(&h, "4 px");
+    h.click(p);
+    assert_eq!(h.w.const_style.size, 4);
+    right_click(&mut h, rel.center());
+    let p = menu_item(&h, "Connect consecutive points");
+    h.click(p);
+    assert!(h.w.const_style.connect);
+    h.frames(2);
+    // Session: kept and restored; an older session without it gets the default.
+    let st = h.w.session_state();
+    let json = serde_json::to_value(&st).unwrap();
+    assert_eq!(json["const_style"]["style"], "Cross");
+    let mut old = json.clone();
+    old.as_object_mut().unwrap().remove("const_style");
+    let old: OfdmState = serde_json::from_value(old).unwrap();
+    h.w.restore_session(&old);
+    assert_eq!(h.w.const_style, ConstStyle::default());
+    h.w.restore_session(&st);
+    assert_eq!(
+        h.w.const_style,
+        ConstStyle {
+            style: PointStyle::Cross,
+            size: 4,
+            connect: true,
+        }
+    );
+    // Every style draws without trouble.
+    for (s, _) in PointStyle::ALL {
+        h.w.const_style.style = s;
+        h.frames(1);
+    }
+}
