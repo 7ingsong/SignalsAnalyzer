@@ -5754,6 +5754,10 @@ mod u11_tester_tests;
 /// and a long status line (O-33 / O-36 / O-31).
 #[cfg(test)]
 mod o33_tests;
+/// Tester's O-33 / O-36 / O-31 Channels-tab tests (Sync / Auto / Reset / Use ADP's by
+/// clicks, the typed reference, refusals, cancel during a restart, narrow status line).
+#[cfg(test)]
+mod o33t_tester_tests;
 /// Tester's O-40 / O-41 workflow and edge tests.
 #[cfg(test)]
 mod o40_tester_tests;
@@ -5770,6 +5774,9 @@ mod o42t_tester_tests;
 /// cells.
 #[cfg(test)]
 mod o43t_tester_tests;
+/// Tester's O-44 point-style menu and the window's busy jobs.
+#[cfg(test)]
+mod o44t_tester_tests;
 /// Level (Y) zoom of the Channels spectrum (O-30, U-10).
 #[cfg(test)]
 mod yzoom_tests;

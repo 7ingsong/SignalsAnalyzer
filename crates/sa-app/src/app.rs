@@ -52,6 +52,9 @@ mod k5_tests;
 mod k5t_tests;
 #[cfg(test)]
 mod lock_tester_tests;
+/// Tester's O-44: the OFDM window's real jobs in the busy indicator.
+#[cfg(test)]
+mod o44t_tester_tests;
 #[cfg(test)]
 mod pp25_tester_tests;
 #[cfg(test)]
