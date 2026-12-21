@@ -2092,7 +2092,7 @@ impl PhasePlaneWin {
                             (p.am, p.xn) = if both { (true, true) } else { (false, true) };
                         }
                         ui.add(
-                            egui::DragValue::new(&mut p.taps)
+                            crate::ui_kit::NumDrag::new(&mut p.taps)
                                 .range(3..=sa_analysis::isd::MAX_TAPS)
                                 .prefix("Equalizer taps "),
                         )
@@ -2102,7 +2102,7 @@ impl PhasePlaneWin {
                              records; strong or long echoes need 41–61 taps",
                         );
                         ui.add(
-                            egui::DragValue::new(&mut p.blocks)
+                            crate::ui_kit::NumDrag::new(&mut p.blocks)
                                 .range(1..=200)
                                 .prefix("Blocks "),
                         )
@@ -2847,7 +2847,7 @@ impl PhasePlaneWin {
                     ui.label("any");
                     if ui
                         .add(
-                            egui::DragValue::new(&mut self.params.n_ary)
+                            crate::ui_kit::NumDrag::new(&mut self.params.n_ary)
                                 .range(1..=phaseplane::MAX_N_ARY),
                         )
                         .changed()
@@ -2874,7 +2874,7 @@ impl PhasePlaneWin {
         ui.horizontal(|ui| {
             ui.label("Range, Hz");
             ui.add(
-                egui::DragValue::new(&mut self.params.carrier_range)
+                crate::ui_kit::NumDrag::new(&mut self.params.carrier_range)
                     .range(0.0..=1.0e6)
                     .speed(1.0)
                     .max_decimals(1)

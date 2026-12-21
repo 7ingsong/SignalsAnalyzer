@@ -561,6 +561,11 @@ WaveForm, ACF and CCF windows (see [WaveForm window](#waveform-window)); off, th
 no scales, as before. The sonogram, Harmonics and the egui plot windows (Spectrum, AOF, FSK,
 OFDM) always have theirs. Remembered between runs.
 
+**Options ▸ Drag to change values** (on by default, remembered between runs): a horizontal
+drag on a numeric field changes its value, as in egui. Turn it off if values change by
+accident when you click a field: then only typing, the wheel and the arrow keys change them
+(see [Numeric fields](#numeric-fields)); a click still opens the field for typing.
+
 **Options ▸ Theme** switches the look of every window at once: **System** (the default,
 follows the light / dark setting of the operating system), **Light** or **Dark**. **Options ▸
 Bright icons** gives the toolbar buttons of every window a brighter face and brighter,
@@ -602,6 +607,22 @@ WF, Spectrum, Harmonics, PhasePlane, AOF, FSK dem, bit viewers, OFDM) are drawn 
 History panel shows it next to each entry. A file keeps its colour while the session lasts
 (also through Undo and Save / Open Session); a new file gets the colour used least by the
 other open files. **Options ▸ Colour windows by file** turns the colours off.
+
+### Numeric fields
+
+Every numeric field (SizeFFT-like counts, Hz, dB, Br, taps…) can be adjusted digit by digit,
+whatever the drag option says:
+
+- **Wheel over a digit**: point at a digit and turn the wheel; up raises the value by that
+  digit's place, down lowers it, with carry and borrow (1499.9 → 1599.9 on the hundreds,
+  9.99 → 10.00 on the hundredths). The digit under the pointer is underlined. The value stays
+  within the field's range. The wheel over a field does not scroll the panel.
+- **While typing in a field** (after a click on it): the digit left of the text cursor is the
+  active one (underlined; at first the last digit). **Up / Down** raise / lower it, **Left /
+  Right** move to the previous / next digit. Enter or a click elsewhere ends the edit.
+- Negative values work the same way (up always raises the value: −12.5 → −2.5 on the tens).
+  The frequency, BR and TS text fields that commit on Enter take the wheel and the arrows too;
+  a wheel or arrow step commits at once.
 
 ### Busy indicator
 

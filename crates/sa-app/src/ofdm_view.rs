@@ -1620,9 +1620,9 @@ impl OfdmWin {
                     (sr / self.ct.min_br) as usize,
                 ));
                 ui.label("LS min");
-                ui.add(egui::DragValue::new(&mut a).range(6..=ofdm::MAX_LS));
+                ui.add(crate::ui_kit::NumDrag::new(&mut a).range(6..=ofdm::MAX_LS));
                 ui.label("max");
-                ui.add(egui::DragValue::new(&mut b).range(6..=ofdm::MAX_LS))
+                ui.add(crate::ui_kit::NumDrag::new(&mut b).range(6..=ofdm::MAX_LS))
                     .on_hover_text(format!("LS up to {} samples (O-2)", ofdm::MAX_LS));
                 self.ct.ls_range = Some((a, b));
                 // SA's Min Br-LS / Max Br-LS pairs: the Br of each end.
@@ -1639,14 +1639,14 @@ impl OfdmWin {
                 ui.label("MinBr");
                 precise_value(
                     ui,
-                    egui::DragValue::new(&mut self.ct.min_br)
+                    crate::ui_kit::NumDrag::new(&mut self.ct.min_br)
                         .range(0.1..=10000.0)
                         .speed(0.5),
                 );
                 ui.label("MaxBr");
                 precise_value(
                     ui,
-                    egui::DragValue::new(&mut self.ct.max_br)
+                    crate::ui_kit::NumDrag::new(&mut self.ct.max_br)
                         .range(0.2..=20000.0)
                         .speed(1.0),
                 );
@@ -1666,7 +1666,7 @@ impl OfdmWin {
             } else {
                 RichText::new("Symbols")
             });
-            ui.add(egui::DragValue::new(&mut self.ct.symbols).range(2..=2000))
+            ui.add(crate::ui_kit::NumDrag::new(&mut self.ct.symbols).range(2..=2000))
                 .on_hover_text("Symbols summed (40 recommended; fewer is shown in red, O-2)");
             ui.separator();
             ui.checkbox(&mut self.survey, "Survey").on_hover_text(
@@ -2054,7 +2054,7 @@ impl OfdmWin {
         // Stepping controls (O-5).
         ui.horizontal_wrapped(|ui| {
             ui.label("Step");
-            ui.add(egui::DragValue::new(&mut self.step).range(1..=c.ls.max(1)))
+            ui.add(crate::ui_kit::NumDrag::new(&mut self.step).range(1..=c.ls.max(1)))
                 .on_hover_text("Samples per step (counts)");
             if ui.button("◀").on_hover_text("Back by counts").clicked() {
                 self.set_tri_start(self.tri_start.saturating_sub(self.step));
@@ -2139,7 +2139,7 @@ impl OfdmWin {
             }
             if let Some(spp) = &mut self.tri_spp {
                 ui.add(
-                    egui::DragValue::new(spp)
+                    crate::ui_kit::NumDrag::new(spp)
                         .range(0.02..=fit.max(0.05))
                         .speed(0.05)
                         .suffix(" samples/px"),
@@ -2360,10 +2360,10 @@ impl OfdmWin {
             };
             ui.separator();
             ui.label("Block");
-            ui.add(egui::DragValue::new(&mut self.adp_block).range(adp_min()..=200))
+            ui.add(crate::ui_kit::NumDrag::new(&mut self.adp_block).range(adp_min()..=200))
                 .on_hover_text("Symbols per block of the Br refinement (20–30, at least 6)");
             ui.label("symbols, iterations");
-            ui.add(egui::DragValue::new(&mut self.adp_iterations).range(1..=6));
+            ui.add(crate::ui_kit::NumDrag::new(&mut self.adp_iterations).range(1..=6));
             if let Some(j) = &self.adp_job {
                 if ui.button("Stop").clicked() {
                     j.cancel();
@@ -2579,21 +2579,21 @@ impl OfdmWin {
             ui.label("Br");
             precise_value(
                 ui,
-                egui::DragValue::new(&mut self.k_br)
+                crate::ui_kit::NumDrag::new(&mut self.k_br)
                     .speed(0.001)
                     .max_decimals(6),
             );
             ui.label("Shift");
             precise_value(
                 ui,
-                egui::DragValue::new(&mut self.k_shift)
+                crate::ui_kit::NumDrag::new(&mut self.k_shift)
                     .speed(0.001)
                     .max_decimals(5),
             );
             ui.label("tolerance");
             precise_value(
                 ui,
-                egui::DragValue::new(&mut self.k_tol)
+                crate::ui_kit::NumDrag::new(&mut self.k_tol)
                     .range(1e-5..=0.05)
                     .speed(0.0005)
                     .max_decimals(4),
@@ -2770,7 +2770,7 @@ impl OfdmWin {
             ui.label("Shift");
             precise_value(
                 ui,
-                egui::DragValue::new(&mut self.calc_shift)
+                crate::ui_kit::NumDrag::new(&mut self.calc_shift)
                     .speed(0.01)
                     .max_decimals(5),
             );
@@ -2779,7 +2779,7 @@ impl OfdmWin {
             ui.add_enabled_ui(on, |ui| {
                 precise_value(
                     ui,
-                    egui::DragValue::new(&mut self.calc_br)
+                    crate::ui_kit::NumDrag::new(&mut self.calc_br)
                         .speed(0.01)
                         .max_decimals(6),
                 )
@@ -2789,13 +2789,13 @@ impl OfdmWin {
             ui.add_enabled_ui(on, |ui| {
                 precise_value(
                     ui,
-                    egui::DragValue::new(&mut self.calc_k)
+                    crate::ui_kit::NumDrag::new(&mut self.calc_k)
                         .speed(0.001)
                         .max_decimals(5),
                 )
             });
             ui.label("N");
-            ui.add(egui::DragValue::new(&mut self.calc_n).range(2..=4096));
+            ui.add(crate::ui_kit::NumDrag::new(&mut self.calc_n).range(2..=4096));
         });
         let pairs = kcalc::lu_lg_pairs(
             self.calc_shift,
@@ -2888,12 +2888,14 @@ impl OfdmWin {
             ui.label("LS");
             precise_value(
                 ui,
-                egui::DragValue::new(&mut p.ls).speed(0.001).max_decimals(4),
+                crate::ui_kit::NumDrag::new(&mut p.ls)
+                    .speed(0.001)
+                    .max_decimals(4),
             );
             ui.label("timing");
             precise_value(
                 ui,
-                egui::DragValue::new(&mut p.timing)
+                crate::ui_kit::NumDrag::new(&mut p.timing)
                     .speed(0.1)
                     .max_decimals(2),
             )
@@ -2901,7 +2903,7 @@ impl OfdmWin {
             ui.label("backoff");
             precise_value(
                 ui,
-                egui::DragValue::new(&mut p.backoff)
+                crate::ui_kit::NumDrag::new(&mut p.backoff)
                     .range(0.0..=p.lg as f64)
                     .speed(0.1),
             )
@@ -2909,7 +2911,7 @@ impl OfdmWin {
             ui.label("Virtual shift");
             precise_value(
                 ui,
-                egui::DragValue::new(&mut p.offset_hz)
+                crate::ui_kit::NumDrag::new(&mut p.offset_hz)
                     .speed(0.01)
                     .max_decimals(4)
                     .suffix(" Hz"),
@@ -3829,11 +3831,11 @@ impl OfdmWin {
             };
             ui.label(RichText::new(title).strong());
             ui.label("Each");
-            ui.add(egui::DragValue::new(&mut self.each).range(1..=MAX_EACH))
+            ui.add(crate::ui_kit::NumDrag::new(&mut self.each).range(1..=MAX_EACH))
                 .on_hover_text("Show every N-th symbol (O-32)");
             ui.label("Start+");
             let m = self.each.max(1) - 1;
-            ui.add(egui::DragValue::new(&mut self.start_plus).range(0..=m))
+            ui.add(crate::ui_kit::NumDrag::new(&mut self.start_plus).range(0..=m))
                 .on_hover_text("Offset of the shown symbols, 0…Each−1 (O-32)");
             ui.checkbox(&mut self.equalised, "Equalised").on_hover_text(
                 "Absolute box: every value divided by a running gain of its channel (phase \
@@ -3853,7 +3855,7 @@ impl OfdmWin {
             if ui.small_button("◀").clicked() {
                 f = f.saturating_sub(1);
             }
-            ui.add(egui::DragValue::new(&mut f).range(0..=last_i))
+            ui.add(crate::ui_kit::NumDrag::new(&mut f).range(0..=last_i))
                 .on_hover_text("First symbol shown and played (O-39)");
             if ui.small_button("▶").clicked() {
                 f = (f + 1).min(last_i);
@@ -3870,7 +3872,7 @@ impl OfdmWin {
             if ui.small_button("◀").clicked() {
                 l = l.saturating_sub(1);
             }
-            ui.add(egui::DragValue::new(&mut l).range(0..=last_i))
+            ui.add(crate::ui_kit::NumDrag::new(&mut l).range(0..=last_i))
                 .on_hover_text("Last symbol shown and played (O-39)");
             if ui.small_button("▶").clicked() {
                 l = (l + 1).min(last_i);
@@ -3910,7 +3912,7 @@ impl OfdmWin {
             // Drag speed proportional to the value: 1…5000 stays usable by dragging.
             let drag = (self.play_speed * 0.02).max(0.05);
             ui.add(
-                egui::DragValue::new(&mut self.play_speed)
+                crate::ui_kit::NumDrag::new(&mut self.play_speed)
                     .range(1.0..=MAX_PLAY_SPEED)
                     .speed(drag)
                     .max_decimals(0)
@@ -4461,7 +4463,7 @@ fn phase_color(ph: f32) -> Color32 {
 /// precision, so leaving the field unchanged (Esc or a click elsewhere) never rounds the
 /// value. egui 0.37 commits the edit text once more on the frame after the focus is lost, so a
 /// rounded edit text would replace the value with its rounding.
-fn precise_value(ui: &mut egui::Ui, dv: egui::DragValue<'_>) -> egui::Response {
+fn precise_value(ui: &mut egui::Ui, dv: crate::ui_kit::NumDrag<'_>) -> egui::Response {
     // The DragValue takes the next auto id: in text edit while it has the focus.
     let id = ui.next_auto_id();
     let editing = ui.memory(|m| m.has_focus(id));

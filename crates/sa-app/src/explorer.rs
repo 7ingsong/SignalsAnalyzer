@@ -1603,7 +1603,7 @@ impl Explorer {
                     ui.label("Channels");
                     ui.horizontal(|ui| {
                         ui.add(
-                            egui::DragValue::new(&mut new.channels)
+                            crate::ui_kit::NumDrag::new(&mut new.channels)
                                 .range(1..=MAX_CHANNELS)
                                 .speed(0.05),
                         )

@@ -1493,7 +1493,7 @@ impl FskWin {
                     ui.horizontal(|ui| {
                         if ui
                             .add(
-                                egui::DragValue::new(&mut self.params.levels)
+                                crate::ui_kit::NumDrag::new(&mut self.params.levels)
                                     .range(2..=demod::MAX_LEVELS),
                             )
                             .on_hover_text("Number of levels 2…256 (D-10)")
@@ -1624,7 +1624,7 @@ impl FskWin {
             ui.add_enabled_ui(self.filter_rrc, |ui| {
                 ui.horizontal(|ui| {
                     ui.add(
-                        egui::DragValue::new(&mut self.rrc_alpha)
+                        crate::ui_kit::NumDrag::new(&mut self.rrc_alpha)
                             .range(0.05..=1.0)
                             .speed(0.01)
                             .fixed_decimals(2),
@@ -1693,7 +1693,7 @@ impl FskWin {
             ui.label("Integrate");
             if ui
                 .add(
-                    egui::DragValue::new(&mut self.params.integrate)
+                    crate::ui_kit::NumDrag::new(&mut self.params.integrate)
                         .range(0.0..=0.9)
                         .speed(0.01)
                         .max_decimals(2),
@@ -1726,7 +1726,11 @@ impl FskWin {
             ui.horizontal(|ui| {
                 ui.label("c");
                 if ui
-                    .add(egui::DragValue::new(&mut c).speed(1.0).max_decimals(3))
+                    .add(
+                        crate::ui_kit::NumDrag::new(&mut c)
+                            .speed(1.0)
+                            .max_decimals(3),
+                    )
                     .on_hover_text("Centre of the double half-wave detector (raw domain)")
                     .changed()
                 {
@@ -2446,7 +2450,7 @@ impl FskWin {
             let (mut v, r) = if self.bpp_auto {
                 let mut v = spp;
                 let r = ui.add(
-                    egui::DragValue::new(&mut v)
+                    crate::ui_kit::NumDrag::new(&mut v)
                         .range(1e-3..=MAX_BPP as f64)
                         .max_decimals(2)
                         .min_decimals(if spp.fract() == 0.0 { 0 } else { 2 })
@@ -2456,7 +2460,7 @@ impl FskWin {
             } else {
                 let mut v = b as f64;
                 let r = ui.add(
-                    egui::DragValue::new(&mut v)
+                    crate::ui_kit::NumDrag::new(&mut v)
                         .range(1.0..=MAX_BPP as f64)
                         .max_decimals(0)
                         .speed(0.1),

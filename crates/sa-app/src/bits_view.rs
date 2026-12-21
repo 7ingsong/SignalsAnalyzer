@@ -768,7 +768,7 @@ impl BitWin {
             ui.separator();
             ui.label("Width");
             if ui
-                .add(egui::DragValue::new(&mut self.width).range(1..=65_536))
+                .add(crate::ui_kit::NumDrag::new(&mut self.width).range(1..=65_536))
                 .on_hover_text("Bits per row")
                 .changed()
             {
@@ -789,7 +789,7 @@ impl BitWin {
                 self.width += self.step;
             }
             ui.label("Step");
-            ui.add(egui::DragValue::new(&mut self.step).range(1..=4096))
+            ui.add(crate::ui_kit::NumDrag::new(&mut self.step).range(1..=4096))
                 .on_hover_text("Width step of − / + and the ↑ / ↓ keys");
             ui.separator();
             ui.toggle_value(&mut self.show_find, "Find period…")
@@ -868,7 +868,8 @@ impl BitWin {
                 self.offset = self.offset.saturating_sub(1);
             }
             ui.add(
-                egui::DragValue::new(&mut self.offset).range(0..=self.raw.len().saturating_sub(1)),
+                crate::ui_kit::NumDrag::new(&mut self.offset)
+                    .range(0..=self.raw.len().saturating_sub(1)),
             )
             .on_hover_text("Bits skipped at the start of the stream");
             if ui
@@ -881,14 +882,14 @@ impl BitWin {
             ui.separator();
             ui.label("Zoom X");
             ui.add(
-                egui::DragValue::new(&mut self.cell)
+                crate::ui_kit::NumDrag::new(&mut self.cell)
                     .range(1..=24)
                     .suffix(" px"),
             )
             .on_hover_text("Cell width");
             ui.label("Y");
             ui.add(
-                egui::DragValue::new(&mut self.cell_h)
+                crate::ui_kit::NumDrag::new(&mut self.cell_h)
                     .range(1..=24)
                     .suffix(" px"),
             )
@@ -917,7 +918,7 @@ impl BitWin {
                     .hint_text("0x7E or 01111110"),
             );
             ui.label("errors ≤");
-            let e = ui.add(egui::DragValue::new(&mut self.errors).range(0..=64));
+            let e = ui.add(crate::ui_kit::NumDrag::new(&mut self.errors).range(0..=64));
             let i = ui.checkbox(&mut self.inverted, "also inverted");
             if ui.button("Search").clicked()
                 || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
@@ -964,7 +965,10 @@ impl BitWin {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Find period").strong());
                 ui.label("Min");
-                ui.add(egui::DragValue::new(&mut self.min_period).range(2..=bitview::MAX_PERIOD));
+                ui.add(
+                    crate::ui_kit::NumDrag::new(&mut self.min_period)
+                        .range(2..=bitview::MAX_PERIOD),
+                );
                 ui.label("Max");
                 let mut auto = self.max_period == 0;
                 if ui
@@ -980,7 +984,7 @@ impl BitWin {
                 }
                 if !auto {
                     ui.add(
-                        egui::DragValue::new(&mut self.max_period)
+                        crate::ui_kit::NumDrag::new(&mut self.max_period)
                             .range(self.min_period.max(2)..=bitview::MAX_PERIOD),
                     );
                 } else {
@@ -988,7 +992,7 @@ impl BitWin {
                 }
                 ui.label("Level");
                 ui.add(
-                    egui::DragValue::new(&mut self.level)
+                    crate::ui_kit::NumDrag::new(&mut self.level)
                         .range(0.0..=100.0)
                         .speed(1.0)
                         .suffix(" %"),

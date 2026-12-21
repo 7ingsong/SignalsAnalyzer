@@ -6,6 +6,9 @@
 
 use eframe::egui::{self, Color32, Rect, Sense, Stroke, Vec2};
 
+mod num_drag;
+pub use num_drag::{NumDrag, drag_values, set_drag_values};
+
 /// Thickness of the scroll bars, points.
 pub const BAR: f32 = 14.0;
 /// Shortest scroll-bar thumb, points (U-6).
@@ -408,7 +411,9 @@ pub fn tool(ui: &mut egui::Ui, enabled: bool, text: &str, tip: &str) -> egui::Re
 
 /// Numeric text field that commits when Enter is pressed (and, unless `enter_only`, when it
 /// loses focus); a value that does not parse is reverted. Accepts `,` as the decimal mark.
-/// Returns `true` when `value` changed.
+/// Per-digit adjustment as in [`NumDrag`] (U-39): the wheel over a digit, or Up / Down on the
+/// digit left of the caret while editing (Left / Right pick the digit), steps that digit with
+/// carry and commits at once. Returns `true` when `value` changed.
 pub fn num_field(
     ui: &mut egui::Ui,
     id: impl std::hash::Hash + std::fmt::Debug,
@@ -436,6 +441,61 @@ pub fn num_field_with(
     let mut text: String = ui
         .data_mut(|d| d.get_temp::<String>(id.with("txt")))
         .unwrap_or_else(|| fmt(*value));
+    // Per-digit adjustment (U-39): the text of a stepped value (the field's format when it
+    // parses back to the value, full precision otherwise) and the value committed by a step.
+    let stepped_text = |v: f64, step: f64| {
+        let s = fmt(v);
+        match parse(&s) {
+            Some(p) if (p - v).abs() <= step * 1e-6 => s,
+            _ => full_precision(v),
+        }
+    };
+    let step_text = |text: &str, k: usize, n: i64| -> Option<(f64, f64, String)> {
+        let step = num_drag::digit_step(text, k, &parse)?;
+        let cur = parse(text)?;
+        let all = f64::NEG_INFINITY..=f64::INFINITY;
+        let v = num_drag::step_value(cur, step, n, num_drag::text_decimals(text), &all);
+        let t = stepped_text(v, step);
+        parse(&t).map(|_| (v, step, t))
+    };
+    let mut stepped: Option<f64> = None;
+    if ui.is_enabled() && ui.memory(|m| m.has_focus(id)) {
+        // Editing: Up / Down step the digit left of the caret (the value commits at once),
+        // Left / Right move to the previous / next digit.
+        let (up, down, left, right) = ui.input_mut(|i| {
+            (
+                num_drag::consume_plain(i, egui::Key::ArrowUp),
+                num_drag::consume_plain(i, egui::Key::ArrowDown),
+                num_drag::consume_plain(i, egui::Key::ArrowLeft),
+                num_drag::consume_plain(i, egui::Key::ArrowRight),
+            )
+        });
+        if up + down + left + right > 0 {
+            let len = text.chars().count();
+            let c = num_drag::caret(ui.ctx(), id).unwrap_or(len).min(len);
+            let mut caret_to = None;
+            if let Some(mut k) = num_drag::digit_at_caret(&text, c) {
+                for _ in 0..left {
+                    k = num_drag::neighbour_digit(&text, k, -1);
+                }
+                for _ in 0..right {
+                    k = num_drag::neighbour_digit(&text, k, 1);
+                }
+                caret_to = Some(k + 1);
+                let n = up as i64 - down as i64;
+                if n != 0
+                    && let Some((v, step, t)) = step_text(&text, k, n)
+                {
+                    caret_to = num_drag::digit_with_step(&t, step, &parse).map(|k| k + 1);
+                    text = t;
+                    stepped = Some(v);
+                }
+            }
+            if let Some(c) = caret_to {
+                num_drag::set_caret(ui.ctx(), id, c);
+            }
+        }
+    }
     // Never cut the value off: widen the field to its text (e.g. "12000.00367").
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let text_w = ui
@@ -452,6 +512,54 @@ pub fn num_field_with(
         te = te.frame(egui::Frame::NONE);
     }
     let r = ui.add(te);
+    // The wheel over a digit steps it (U-39) and never scrolls the panel.
+    if ui.is_enabled() && r.hovered() {
+        let font = egui::TextStyle::Monospace.resolve(ui.style());
+        let margin = if frame {
+            ui.spacing().button_padding
+        } else {
+            Vec2::ZERO
+        };
+        let spans_of = |t: &str| {
+            num_drag::digit_spans(ui, r.rect, t, 0, font.clone(), margin, egui::Align::Min)
+        };
+        let px = ui.input(|i| i.pointer.hover_pos()).map(|p| p.x);
+        let steps = num_drag::take_wheel_steps(ui, id);
+        if steps != 0
+            && let Some(k) = px.and_then(|x| num_drag::nearest_digit(&spans_of(&text).0, x))
+            && let Some((v, step, t)) = step_text(&text, k, steps)
+        {
+            if r.has_focus()
+                && let Some(k) = num_drag::digit_with_step(&t, step, &parse)
+            {
+                num_drag::set_caret(ui.ctx(), id, k + 1);
+            }
+            text = t;
+            stepped = Some(v);
+            ui.ctx().request_repaint();
+        }
+        if !r.has_focus() {
+            let (spans, y) = spans_of(&text);
+            if let Some(k) = px.and_then(|x| num_drag::nearest_digit(&spans, x)) {
+                num_drag::underline(ui, &spans, y, k);
+            }
+        }
+    }
+    if r.has_focus() {
+        let len = text.chars().count();
+        let c = num_drag::caret(ui.ctx(), id).unwrap_or(len).min(len);
+        if let Some(k) = num_drag::digit_at_caret(&text, c) {
+            let font = egui::TextStyle::Monospace.resolve(ui.style());
+            let margin = if frame {
+                ui.spacing().button_padding
+            } else {
+                Vec2::ZERO
+            };
+            let (spans, y) =
+                num_drag::digit_spans(ui, r.rect, &text, 0, font, margin, egui::Align::Min);
+            num_drag::underline(ui, &spans, y, k);
+        }
+    }
     let mut changed = false;
     let seed_id = id.with("seed");
     if r.has_focus() {
@@ -493,6 +601,19 @@ pub fn num_field_with(
             d.remove::<String>(id.with("txt"));
             d.remove::<String>(seed_id);
         });
+    }
+    if let Some(v) = stepped {
+        if v != *value {
+            *value = v;
+            changed = true;
+        }
+        if r.has_focus() {
+            // Committed: a focus loss without further typing commits nothing more.
+            ui.data_mut(|d| {
+                d.insert_temp(id.with("txt"), text.clone());
+                d.insert_temp(seed_id, text.clone());
+            });
+        }
     }
     (changed, r)
 }

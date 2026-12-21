@@ -168,7 +168,7 @@ impl AofWin {
         let sr = self.signal.info.sample_rate;
         ui.horizontal_wrapped(|ui| {
             ui.label("L");
-            ui.add(egui::DragValue::new(&mut self.params.block).range(4..=65_536))
+            ui.add(crate::ui_kit::NumDrag::new(&mut self.params.block).range(4..=65_536))
                 .on_hover_text("Block length in samples (≈ ⅓ of the shortest element, A-2)");
             ui.label(
                 RichText::new(format!(
@@ -178,11 +178,11 @@ impl AofWin {
                 .weak(),
             );
             ui.label("S");
-            ui.add(egui::DragValue::new(&mut self.params.step).range(1..=65_536))
+            ui.add(crate::ui_kit::NumDrag::new(&mut self.params.step).range(1..=65_536))
                 .on_hover_text("Step between blocks, samples");
             ui.label("min quality");
             ui.add(
-                egui::DragValue::new(&mut self.params.min_quality)
+                crate::ui_kit::NumDrag::new(&mut self.params.min_quality)
                     .range(0.0..=1.0)
                     .speed(0.01),
             )

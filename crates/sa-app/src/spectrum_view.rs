@@ -439,12 +439,16 @@ impl SpectrumWin {
                 });
             if let WindowKind::Kaiser { beta } = &mut self.params.window {
                 ui.label("β");
-                ui.add(egui::DragValue::new(beta).range(0.0..=30.0).speed(0.05));
+                ui.add(
+                    crate::ui_kit::NumDrag::new(beta)
+                        .range(0.0..=30.0)
+                        .speed(0.05),
+                );
                 self.beta = *beta;
             }
             ui.label("Overlap");
             ui.add(
-                egui::DragValue::new(&mut self.params.overlap)
+                crate::ui_kit::NumDrag::new(&mut self.params.overlap)
                     .range(0.0..=0.95)
                     .speed(0.01)
                     .max_decimals(2),
@@ -786,7 +790,9 @@ impl SpectrumWin {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Peaks").strong());
             let before = (self.npeaks, self.ranking);
-            ui.add(egui::DragValue::new(&mut self.npeaks).range(1..=crate::loader::MAX_PEAKS));
+            ui.add(
+                crate::ui_kit::NumDrag::new(&mut self.npeaks).range(1..=crate::loader::MAX_PEAKS),
+            );
             for r in [PeakRanking::Prominence, PeakRanking::Level] {
                 ui.selectable_value(&mut self.ranking, r, r.name())
                     .on_hover_text(match r {

@@ -1277,7 +1277,7 @@ impl VmwPanel {
                     for s in STROBES {
                         ui.selectable_value(&mut self.step, s, format!("S {s}"));
                     }
-                    ui.add(egui::DragValue::new(&mut self.step).range(1..=1000))
+                    ui.add(crate::ui_kit::NumDrag::new(&mut self.step).range(1..=1000))
                         .on_hover_text("Any step 1…1000");
                 })
                 .response

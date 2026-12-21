@@ -2,7 +2,8 @@
 //! windows open and whether windows are coloured by source file (G-10), the theme and the
 //! bright toolbar icons (U-12), markers that stay on screen when scrolling (U-13), Info by
 //! default, Show scales (U-21), Cursor marks (U-34), Default palette (U-35),
-//! Help ▸ Show tooltips (U-36), the busy indicator and its sound (U-38), the last used filter rows of the WF window
+//! Help ▸ Show tooltips (U-36), the busy indicator and its sound (U-38), Drag to change values
+//! (U-39), the last used filter rows of the WF window
 //! and of the FSK dem (U-32), the Open Recent list (U-31). Unknown or missing fields take their defaults, so
 //! older and newer files both load.
 
@@ -88,6 +89,11 @@ pub struct Settings {
     /// its default.
     #[serde(deserialize_with = "lenient")]
     pub busy: crate::busy::BusyOptions,
+    /// Options ▸ Drag to change values (U-39, GitHub #47): a pointer drag changes the numeric
+    /// controls. On by default, also for a file written before this option or with a value
+    /// that is not a boolean.
+    #[serde(deserialize_with = "lenient_true")]
+    pub drag_values: bool,
     /// The last used filter row of the WF window (U-32: LPF / RRC, values, α, cycles); `None`
     /// until one is used (new windows copy Br). A broken value is dropped (not the file).
     #[serde(deserialize_with = "lenient")]
@@ -116,6 +122,15 @@ where
     Ok(T::deserialize(v).unwrap_or_default())
 }
 
+/// A boolean that is `true` when its value is not a boolean.
+fn lenient_true<'de, D>(d: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_bool().unwrap_or(true))
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -131,6 +146,7 @@ impl Default for Settings {
             vmw_palette: None,
             show_tooltips: false,
             busy: crate::busy::BusyOptions::default(),
+            drag_values: true,
             wf_filter: None,
             fsk_filter: None,
             wf_sum: false,
@@ -272,6 +288,7 @@ mod tests {
                 sound: false,
                 collapsed: true,
             },
+            drag_values: false,
             wf_filter: Some(crate::wave_view::WfFilterMemory {
                 filter: crate::wave_view::WfFilter::Rrc,
                 lpf_fc: 300.0,
@@ -522,6 +539,38 @@ mod tests {
         std::fs::write(&f, r#"{"show_scales": false, "show_tooltips": "yes"}"#).unwrap();
         let bad = Settings::load_from(&f);
         assert!(!bad.show_tooltips && !bad.show_scales);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// U-39 (GitHub #47): Drag to change values round-trips; on for a fresh install, a file
+    /// written before the option and a bad value (which keeps the other options).
+    #[test]
+    fn drag_values_round_trip_default_on() {
+        let dir = std::env::temp_dir().join(format!("sa-settings-u39-{}", std::process::id()));
+        let f = dir.join("settings.json");
+        assert!(Settings::default().drag_values);
+        for on in [false, true] {
+            let s = Settings {
+                drag_values: on,
+                ..Settings::default()
+            };
+            s.save_to(&f).unwrap();
+            assert_eq!(Settings::load_from(&f), s);
+            let text = std::fs::read_to_string(&f).unwrap();
+            assert!(text.contains(&format!(r#""drag_values": {on}"#)), "{text}");
+        }
+        std::fs::write(&f, r#"{"show_scales": false}"#).unwrap();
+        let old = Settings::load_from(&f);
+        assert!(old.drag_values && !old.show_scales);
+        for bad in [r#""no""#, "0", "null"] {
+            std::fs::write(
+                &f,
+                format!(r#"{{"show_scales": false, "drag_values": {bad}}}"#),
+            )
+            .unwrap();
+            let s = Settings::load_from(&f);
+            assert!(s.drag_values && !s.show_scales, "{bad}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

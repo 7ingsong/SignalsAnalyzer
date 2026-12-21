@@ -343,12 +343,12 @@ impl GenDialog {
                 num_field(ui, "gen_shift", &mut s.shift, fmt_num, 110.0, false);
                 ui.end_row();
                 ui.label("Tones (MFSK-N)");
-                ui.add(egui::DragValue::new(&mut s.levels).range(2..=1024));
+                ui.add(crate::ui_kit::NumDrag::new(&mut s.levels).range(2..=1024));
                 ui.end_row();
             }
             GenKind::PseudoOfdm => {
                 ui.label("Tones");
-                ui.add(egui::DragValue::new(&mut s.ofdm.tones).range(1..=4096));
+                ui.add(crate::ui_kit::NumDrag::new(&mut s.ofdm.tones).range(1..=4096));
                 ui.end_row();
                 ui.label("Tone spacing, Hz");
                 num_field(ui, "gen_shift", &mut s.shift, fmt_num, 110.0, false);
@@ -356,16 +356,16 @@ impl GenDialog {
             }
             GenKind::Multitone => {
                 ui.label("Grid positions (N)");
-                ui.add(egui::DragValue::new(&mut s.ofdm.tones).range(1..=4096))
+                ui.add(crate::ui_kit::NumDrag::new(&mut s.ofdm.tones).range(1..=4096))
                     .on_hover_text("Tones on the grid, spaced by Br (orthogonal: spacing 1/T)");
                 ui.end_row();
                 ui.label("Tones on per symbol");
                 ui.horizontal(|ui| {
                     let n = s.ofdm.tones.max(1);
                     let (a, b) = &mut s.ofdm.active;
-                    ui.add(egui::DragValue::new(a).range(0..=n));
+                    ui.add(crate::ui_kit::NumDrag::new(a).range(0..=n));
                     ui.label("…");
-                    ui.add(egui::DragValue::new(b).range(0..=n))
+                    ui.add(crate::ui_kit::NumDrag::new(b).range(0..=n))
                         .on_hover_text("K fixed (both equal) or random in A…B per symbol");
                     if *a > *b {
                         *b = *a;
@@ -419,16 +419,16 @@ impl GenDialog {
         ui.end_row();
         ui.label("Channels");
         let mut ch = o.channels.unwrap_or(base.channels);
-        ui.add(egui::DragValue::new(&mut ch).range(1..=4096));
+        ui.add(crate::ui_kit::NumDrag::new(&mut ch).range(1..=4096));
         o.channels = Some(ch);
         ui.end_row();
         ui.label("LU / LG (CP), samples at Fd");
         let mut lu = o.lu.unwrap_or(base.lu);
         let mut lg = o.lg.unwrap_or(base.lg);
         ui.horizontal(|ui| {
-            ui.add(egui::DragValue::new(&mut lu).range(2..=65536));
+            ui.add(crate::ui_kit::NumDrag::new(&mut lu).range(2..=65536));
             ui.label("/");
-            ui.add(egui::DragValue::new(&mut lg).range(0..=65536));
+            ui.add(crate::ui_kit::NumDrag::new(&mut lg).range(0..=65536));
         });
         o.lu = Some(lu);
         o.lg = Some(lg);
@@ -453,7 +453,7 @@ impl GenDialog {
         o.fd = Some(fd);
         ui.label("First bin");
         let mut fb = o.first_bin.unwrap_or(base.first_bin);
-        ui.add(egui::DragValue::new(&mut fb).range(-65536..=65536));
+        ui.add(crate::ui_kit::NumDrag::new(&mut fb).range(-65536..=65536));
         o.first_bin = Some(fb);
         ui.end_row();
         ui.label("Offset, Hz");
@@ -498,7 +498,7 @@ impl GenDialog {
         ui.end_row();
         ui.label("Service symbol every");
         let mut se = o.sync_every.unwrap_or(base.sync_every);
-        ui.add(egui::DragValue::new(&mut se).range(0..=100_000))
+        ui.add(crate::ui_kit::NumDrag::new(&mut se).range(0..=100_000))
             .on_hover_text("A known symbol every N symbols (0 = none)");
         o.sync_every = Some(se);
         ui.end_row();
@@ -560,7 +560,7 @@ impl GenDialog {
         }
         ui.end_row();
         ui.label("Seed");
-        ui.add(egui::DragValue::new(&mut self.spec.seed).range(0..=u64::MAX));
+        ui.add(crate::ui_kit::NumDrag::new(&mut self.spec.seed).range(0..=u64::MAX));
         ui.end_row();
     }
 }

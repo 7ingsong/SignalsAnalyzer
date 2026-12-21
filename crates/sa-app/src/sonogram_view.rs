@@ -1463,7 +1463,7 @@ impl SonogramView {
                         ui.label("Samples");
                         if ui
                             .add(
-                                egui::DragValue::new(&mut self.hop)
+                                crate::ui_kit::NumDrag::new(&mut self.hop)
                                     .range(1..=MAX_FFT_SIZE * 4)
                                     .speed(4.0),
                             )
@@ -1517,7 +1517,7 @@ impl SonogramView {
                         let r = ui
                             .add_enabled(
                                 !self.map.alc,
-                                egui::DragValue::new(&mut self.map.top_db)
+                                crate::ui_kit::NumDrag::new(&mut self.map.top_db)
                                     .range(color_strip::LEVEL_DB.0..=color_strip::LEVEL_DB.1)
                                     .speed(0.5)
                                     .max_decimals(1)
@@ -1535,7 +1535,7 @@ impl SonogramView {
                         ui.label("Range");
                         if ui
                             .add(
-                                egui::DragValue::new(&mut self.map.range_db)
+                                crate::ui_kit::NumDrag::new(&mut self.map.range_db)
                                     .range(color_strip::RANGE_DB.0..=color_strip::RANGE_DB.1)
                                     .speed(0.5)
                                     .suffix(" dB"),
@@ -1579,7 +1579,7 @@ impl SonogramView {
                         ui.horizontal(|ui| {
                             ui.label("Kaiser b");
                             ui.add(
-                                egui::DragValue::new(&mut self.beta)
+                                crate::ui_kit::NumDrag::new(&mut self.beta)
                                     .range(0.0..=30.0)
                                     .speed(0.05)
                                     .max_decimals(2),
@@ -3490,7 +3490,7 @@ fn band_field(
         v.override_text_color = Some(fg);
         ui.add_sized(
             [68.0, 18.0],
-            egui::DragValue::new(value)
+            crate::ui_kit::NumDrag::new(value)
                 .range(lo..=hi)
                 .speed(speed)
                 .max_decimals(1),

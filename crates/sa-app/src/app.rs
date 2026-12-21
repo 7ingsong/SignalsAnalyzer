@@ -153,6 +153,8 @@ mod u38_tests;
 #[cfg(test)]
 mod u38t_tester_tests;
 #[cfg(all(test, unix))]
+mod u39_tests;
+#[cfg(all(test, unix))]
 mod u7_tests;
 #[cfg(test)]
 mod u8_tester_tests;
@@ -822,6 +824,8 @@ impl SaApp {
         app.info_default = settings.info_default || opts.info_overlay;
         // Help ▸ Show tooltips (U-36; off by default, GitHub #37).
         crate::tooltips::set_show_tooltips(&app.ctx, settings.show_tooltips);
+        // Options ▸ Drag to change values (U-39; on by default, GitHub #47).
+        crate::ui_kit::set_drag_values(&app.ctx, settings.drag_values);
         app.settings = settings;
         // The last used filter rows of the WF window and the FSK dem (U-32).
         app.apply_remembered_filters();
@@ -4197,6 +4201,19 @@ impl SaApp {
             self.choose_show_scales(ui.ctx(), scales);
             changed = true;
         }
+        let mut drag = crate::ui_kit::drag_values(ui.ctx());
+        if ui
+            .checkbox(&mut drag, "Drag to change values")
+            .on_hover_text(
+                "A horizontal drag on a numeric field changes its value. Off: values change only \
+                 by typing, the wheel over a digit, or Up / Down while editing (Left / Right \
+                 pick the digit); a click still opens the field for typing",
+            )
+            .changed()
+        {
+            self.choose_drag_values(ui.ctx(), drag);
+            changed = true;
+        }
         ui.menu_button("Cursor marks", |ui| {
             let now = crate::marker_tri::mark_size();
             for (choice, label) in crate::marker_tri::MarkSize::ALL {
@@ -4480,6 +4497,13 @@ impl SaApp {
         self.settings.show_scales = on;
     }
 
+    /// Options ▸ Drag to change values (U-39, GitHub #47): every numeric control follows it at
+    /// once; remembered.
+    pub(crate) fn choose_drag_values(&mut self, ctx: &egui::Context, on: bool) {
+        crate::ui_kit::set_drag_values(ctx, on);
+        self.settings.drag_values = on;
+    }
+
     /// Tools: the functions of this program that SA does not have (on the active window).
     /// The Tools ▸ Sonogram / Lower toolbar submenus come first (X-2); `force`: screenshot
     /// mode keeps that submenu open. Returns the menu button's response.
@@ -4571,7 +4595,7 @@ impl SaApp {
                     let mut e = edge;
                     if ui
                         .add(
-                            egui::DragValue::new(&mut e)
+                            crate::ui_kit::NumDrag::new(&mut e)
                                 .range(sr * 1e-6..=sr / 4.0)
                                 .speed(0.1)
                                 .max_decimals(3)
@@ -5705,7 +5729,7 @@ impl SaApp {
             .show(ui, |ui| {
                 ui.label("Shift, Hz");
                 ui.add(
-                    egui::DragValue::new(&mut r.params.shift_hz)
+                    crate::ui_kit::NumDrag::new(&mut r.params.shift_hz)
                         .speed(1.0)
                         .range(-1e9..=1e9)
                         .max_decimals(3),
@@ -5715,7 +5739,7 @@ impl SaApp {
                 ui.label("Sample rate, Hz");
                 ui.horizontal(|ui| {
                     ui.add(
-                        egui::DragValue::new(&mut r.params.sample_rate)
+                        crate::ui_kit::NumDrag::new(&mut r.params.sample_rate)
                             .speed(10.0)
                             .range(1.0..=1e9)
                             .max_decimals(3),
@@ -5746,7 +5770,7 @@ impl SaApp {
                     ui.radio_value(&mut r.keep, false, "Peak");
                     ui.add_enabled(
                         !r.keep,
-                        egui::DragValue::new(&mut r.peak_db)
+                        crate::ui_kit::NumDrag::new(&mut r.peak_db)
                             .range(-60.0..=0.0)
                             .speed(0.1)
                             .max_decimals(1)

@@ -250,7 +250,7 @@ impl MultitoneWin {
             let mut hi = self.params.t_max_s * 1e3;
             ui.label("T min");
             ui.add(
-                egui::DragValue::new(&mut lo)
+                crate::ui_kit::NumDrag::new(&mut lo)
                     .range(0.05..=10_000.0)
                     .speed(0.1)
                     .suffix(" ms"),
@@ -258,7 +258,7 @@ impl MultitoneWin {
             .on_hover_text("Shortest symbol length searched");
             ui.label("T max");
             ui.add(
-                egui::DragValue::new(&mut hi)
+                crate::ui_kit::NumDrag::new(&mut hi)
                     .range(0.1..=20_000.0)
                     .speed(0.5)
                     .suffix(" ms"),

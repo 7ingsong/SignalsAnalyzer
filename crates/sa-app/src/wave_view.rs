@@ -1788,7 +1788,7 @@ impl WaveView {
                         ui.separator();
                         ui.horizontal(|ui| {
                             ui.label("cycles");
-                            ui.add(egui::DragValue::new(cycles).range(1..=sa_dsp::iir::MAX_CYCLES))
+                            ui.add(crate::ui_kit::NumDrag::new(cycles).range(1..=sa_dsp::iir::MAX_CYCLES))
                                 .on_hover_text("Number of soft filtering passes (W-3)");
                         });
                     }
@@ -1844,7 +1844,7 @@ impl WaveView {
             }
             ui.add_enabled_ui(rrc, |ui| {
                 ui.add(
-                    egui::DragValue::new(&mut self.rrc_alpha)
+                    crate::ui_kit::NumDrag::new(&mut self.rrc_alpha)
                         .range(0.05..=1.0)
                         .speed(0.01)
                         .fixed_decimals(2),
@@ -3115,7 +3115,7 @@ impl WaveView {
                     ui.horizontal(|ui| {
                         ui.label("cut-off");
                         ui.add(
-                            egui::DragValue::new(&mut self.hpf_fc)
+                            crate::ui_kit::NumDrag::new(&mut self.hpf_fc)
                                 .range(0.01..=self.sr / 2.0 * 0.98)
                                 .speed(0.5)
                                 .max_decimals(3)

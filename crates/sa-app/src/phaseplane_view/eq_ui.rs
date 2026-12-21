@@ -102,7 +102,7 @@ impl PhasePlaneWin {
             let r = ui
                 .add_enabled(
                     on,
-                    egui::DragValue::new(&mut taps)
+                    crate::ui_kit::NumDrag::new(&mut taps)
                         .range(EQ_TAPS_MIN..=EQ_TAPS_MAX)
                         .speed(0.2),
                 )
@@ -117,7 +117,7 @@ impl PhasePlaneWin {
             if ui
                 .add_enabled(
                     on,
-                    egui::DragValue::new(&mut mu)
+                    crate::ui_kit::NumDrag::new(&mut mu)
                         .range(1e-4..=EQ_MU_MAX)
                         .speed(0.001)
                         .max_decimals(4),

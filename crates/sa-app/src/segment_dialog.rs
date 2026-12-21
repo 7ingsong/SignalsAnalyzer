@@ -343,7 +343,7 @@ impl SegmentDialog {
                         let mut start = self.pick.seg.start_secs(sr);
                         if ui
                             .add(
-                                egui::DragValue::new(&mut start)
+                                crate::ui_kit::NumDrag::new(&mut start)
                                     .range(0.0..=total)
                                     .speed((total / 1000.0).max(step))
                                     .max_decimals(6),
@@ -358,7 +358,7 @@ impl SegmentDialog {
                         let mut dur = self.pick.seg.duration_secs(sr);
                         if ui
                             .add(
-                                egui::DragValue::new(&mut dur)
+                                crate::ui_kit::NumDrag::new(&mut dur)
                                     .range(step..=total)
                                     .speed((total / 1000.0).max(step))
                                     .max_decimals(6),
