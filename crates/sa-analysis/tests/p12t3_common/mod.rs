@@ -98,13 +98,14 @@ pub fn gap_cases(
 
 /// A continuous 8-PSK with 10 % of its power in a residual carrier drifting `rate` Hz/s from
 /// 10 Hz off, 10 s, with a fade of 0.3 s at −12 dB at 3 s and a deep one of 0.5 s at −20 dB at
-/// 6 s. Fails when the tracked carrier is more than the speed's limit off over 1.5…3 s or
-/// from 1 s after each fade, or nothing was removed.
+/// 6 s. Fails when the tracked carrier is more than `max_hz` (None: the speed's limit) off
+/// over 1.5…3 s or from 1 s after each fade, or nothing was removed.
 pub fn deep_fade_cases(
     seed: u64,
     rates: &[f64],
     plls: &[PllSpeed],
     eqs: &[bool],
+    max_hz: Option<f64>,
 ) -> (Vec<String>, Vec<String>) {
     let (mut fails, mut lines) = (Vec::new(), Vec::new());
     let fades = [(3.0, 0.3, -12.0), (6.0, 0.5, -20.0)];
@@ -132,7 +133,7 @@ pub fn deep_fade_cases(
                     .fold(0.0, f64::max);
                 let tag = format!("deep fade {rate:+} Hz/s {} eq {eq} seed {seed}", pll.name());
                 let l = line(&tag, &r, d);
-                if d > limit(pll) || r.stats.residual_carrier_share.is_none() {
+                if d > max_hz.unwrap_or(limit(pll)) || r.stats.residual_carrier_share.is_none() {
                     fails.push(l.clone());
                 }
                 lines.push(l);
