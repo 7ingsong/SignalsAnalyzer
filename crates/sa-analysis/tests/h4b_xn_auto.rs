@@ -430,6 +430,39 @@ fn bursty_symbols_are_no_qam_evidence() {
         ..e(1.32, involution::QAM_LLR_STRONG)
     };
     assert!(scattered.is_qam());
+    // K-4: rings in the lower decile that are not the same in every window (a QAM through
+    // slow fading, or a QPSK through it): PSK or QAM is open.
+    let faded_qam = involution::QamEvidence {
+        k4_low: 1.33,
+        k4_spread: 0.3,
+        ..e(1.64, 0.003)
+    };
+    assert!(!faded_qam.is_qam() && faded_qam.is_ambiguous());
+    // … also where the fades lift the whole fragment's E|y|⁴ above QAM_K4_MAX.
+    let deep = involution::QamEvidence {
+        k4_low: 1.28,
+        k4_spread: 0.09,
+        ..e(2.25, 0.006)
+    };
+    assert!(!deep.is_qam() && deep.is_ambiguous());
+    // Not ambiguous: QAM, a constant modulus in the lower decile, no QAM fit.
+    assert!(!e(1.32, 0.1).is_ambiguous());
+    assert!(!faded.is_ambiguous());
+    assert!(
+        !involution::QamEvidence {
+            k4_low: 1.05,
+            ..e(2.0, 0.01)
+        }
+        .is_ambiguous()
+    );
+    assert!(
+        !involution::QamEvidence {
+            k4_spread: 0.3,
+            ..e(1.5, -0.1)
+        }
+        .is_ambiguous()
+    );
+    assert!(!e(1.1, 0.1).is_ambiguous());
 }
 
 /// The whole record (no H band).

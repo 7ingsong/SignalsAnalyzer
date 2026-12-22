@@ -80,6 +80,7 @@ fn xn(n_ary: Option<u32>, msk: bool) -> XnSummary {
         carrier: Some(1800.0),
         confidence: Some("high"),
         qam_hint: false,
+        qam_unsettled: None,
         msk_like: msk.then_some((1800.0, 1200.0, 3000.0, 4200.0)),
         fsk_like: None,
         plain_fsk: None,
@@ -1049,6 +1050,7 @@ fn pi4_from_an_unfirm_hump_is_a_guess() {
         adp: Some(adp(Some(2400.0), 1.0)),
         harmonics: Some(XnSummary {
             qam_hint: true,
+            qam_unsettled: None,
             hump_carrier: Some(Hump {
                 carrier: 3005.0,
                 method,
@@ -1397,6 +1399,11 @@ fn x4_line_withholds_the_psk8_confirmation() {
     assert_psk_guess(&f, &psk8(vec![order_line(4, 1850.0)]), "X⁴: a clear line");
     assert_psk_guess(&f, &psk8(vec![order_line(4, 2000.0)]), "X⁴: a clear line");
     assert_psk_confirmed(&f, &psk8(vec![order_line(4, 1910.0)]), "X⁴ off the comb");
+    // The X⁸ line is a QPSK's: read as a QPSK guess.
+    let (ranked, params) = decide(&f, &psk8(vec![order_line(4, 1850.0)]));
+    assert_eq!(ranked[0].label, "QPSK", "{ranked:?}");
+    assert!(ranked[0].confidence <= GUESS_CAP, "{ranked:?}");
+    assert_eq!(params.n_ary, Some(4));
 }
 
 /// Aliasing: lines of z^N at k·Br, also folded at the sample rate, are clock lines.
@@ -2719,6 +2726,32 @@ fn unclear_x4_comb_withholds_the_psk8_confirmation() {
         &psk8(vec![line(2120.0, 17.7), line(1580.0, 16.3)]),
         "off the comb",
     );
+    // One smeared line found twice (two candidates on the same comb position) counts once.
+    assert_psk_confirmed(
+        &f,
+        &psk8(vec![line(2150.0, 17.7), line(2153.0, 16.3)]),
+        "one comb position",
+    );
+}
+
+/// K-4: a weak X⁴ line whose equalized symbols keep rings that are not the same in every
+/// window (`QamEvidence::is_ambiguous`: a QAM or a QPSK through slow fading) leaves PSK or QAM
+/// open: the QPSK is a guess.
+#[test]
+fn ambiguous_qam_evidence_withholds_the_psk_confirmation() {
+    let f = feats();
+    let mut t = qpsk_with(Vec::new());
+    assert_psk_confirmed(&f, &t, "no QAM evidence");
+    t.harmonics.as_mut().unwrap().qam_unsettled = Some(crate::involution::QamEvidence {
+        carrier: 1850.0,
+        br: 1200.0,
+        symbols: 4000,
+        k4: 1.64,
+        llr: 0.003,
+        k4_low: 1.33,
+        k4_spread: 0.3,
+    });
+    assert_psk_guess(&f, &t, "PSK or QAM is not settled");
 }
 
 /// K-1: a first line at a non-standard order (PSK-3 / PSK-6 / PSK-16) of medium confidence is

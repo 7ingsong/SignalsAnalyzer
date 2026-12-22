@@ -4,6 +4,8 @@
 //!   and QPSK through two-path Rayleigh fading: never a confident QAM, PSK-8 / PSK-16 or any
 //!   other wrong answer (the QAM hint's windowed `E|y|⁴`, the X⁴ comb under a PSK-8 reading,
 //!   the standard orders);
+//! * QAM-16 / QAM-64 through the same fading: never a confident PSK (rings that come and go
+//!   leave PSK or QAM open); C4FM through fading: never confidently wrong;
 //! * an idling RTTY (ITA-2 on a repeated character, reversals): never an MFSK of more tones
 //!   than an alphabet has (it read "MFSK-116"…"MFSK-234" from the line spectrum at the
 //!   character rate), never confidently wrong;
@@ -63,6 +65,21 @@ fn psk_through_a_strong_static_echo_is_never_confidently_wrong() {
     );
 }
 
+/// Rayleigh channels of the fading tests: (Doppler Hz, second path's delay in symbols, its
+/// amplitude; 0: flat fading).
+const FADING: [(f64, f64, f64); 10] = [
+    (1.0, 0.0, 0.0),
+    (2.0, 0.0, 0.0),
+    (0.5, 1.5, 1.0),
+    (0.3, 1.0, 0.7),
+    (0.5, 0.75, 0.6),
+    (1.0, 0.5, 0.7),
+    (0.2, 1.0, 1.0),
+    (5.0, 1.0, 0.5),
+    (0.2, 1.0, 0.5),
+    (0.3, 0.5, 0.3),
+];
+
 /// QPSK through flat and two-path Rayleigh fading (Doppler 0.2…5 Hz, the second path ½…1½
 /// symbols late at −3…0 dB), 10…30 dB: never a confident QAM (the faded QPSK's `E|y|⁴` of
 /// 1.4–2.1 with a QAM model fitting slightly better read "QAM" 0.49–0.55) or another order.
@@ -70,16 +87,7 @@ fn psk_through_a_strong_static_echo_is_never_confidently_wrong() {
 fn qpsk_through_rayleigh_fading_is_never_confident_qam() {
     let mut cases = Vec::new();
     let mut seed = 300u64;
-    for (fd, frac, g2) in [
-        (1.0, 0.0, 0.0),
-        (2.0, 0.0, 0.0),
-        (0.5, 1.5, 1.0),
-        (0.3, 1.0, 0.7),
-        (0.5, 0.75, 0.6),
-        (1.0, 0.5, 0.7),
-        (0.2, 1.0, 1.0),
-        (5.0, 1.0, 0.5),
-    ] {
+    for (fd, frac, g2) in FADING {
         for snr in [10.0, 20.0, 30.0] {
             seed += 1;
             let spec = format!(
@@ -97,6 +105,98 @@ fn qpsk_through_rayleigh_fading_is_never_confident_qam() {
         }
     }
     let fails = sweep(cases);
+    assert!(
+        fails.is_empty(),
+        "{} failures:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+}
+
+/// QAM-16 / QAM-64 through the same Rayleigh channels, 14…30 dB: never a confident PSK
+/// (review: through slow fading their windowed `E|y|⁴` spreads like a faded QPSK's, 0.22–0.40,
+/// and read a confident QPSK 0.62–0.65; such evidence now leaves PSK or QAM open).
+#[test]
+fn qam_through_rayleigh_fading_is_never_a_confident_psk() {
+    let mut cases = Vec::new();
+    let mut seed = 700u64;
+    for m in [16u32, 64] {
+        for (fd, frac, g2) in FADING {
+            for snr in [14.0, 20.0, 30.0] {
+                seed += 1;
+                let spec = format!(
+                    "qam --order {m} --sr 8000 --freq 1800 --baud 1200 --pulse rrc --alpha 0.35 \
+                     --dur 6 --seed {seed}"
+                );
+                let a: Vec<&str> = spec.split_whitespace().collect();
+                let d = (8000.0f64 / 1200.0 * frac).round() as usize;
+                let y = two_path_fading(&make(&a), fd, d, g2, seed + 3);
+                cases.push((
+                    format!("{spec} fading {fd} Hz, path 2 {d} samples × {g2}, {snr} dB"),
+                    noisy(&y, snr, seed),
+                ));
+            }
+        }
+    }
+    let out: Vec<_> = cases.par_iter().map(|(w, s)| (w, auto(s))).collect();
+    let mut fails = Vec::new();
+    for (w, r) in &out {
+        println!("{w}: {}", summary(r));
+        if r.ranked
+            .iter()
+            .any(|x| x.class == SignalClass::Psk && x.confidence > GUESS_CAP + 1e-9)
+        {
+            fails.push(format!("{w}: {}", summary(r)));
+        }
+    }
+    assert!(
+        fails.is_empty(),
+        "{} failures:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+}
+
+/// C4FM (4-FSK, 4800 Bd, tones ±600 / ±1800 Hz) through flat and two-path Rayleigh fading:
+/// AOF's three resolved tones with a fading envelope (corrected kurtosis over
+/// `SHOULDER_KC`) are damped as a PSK hump's shoulders only when symmetric and narrower than
+/// 0.4·Br — no confident class but MFSK. (The tone spacing is not checked: under flat fading
+/// at 48 kHz AOF reads it 1080–1096 Hz, a tone-measurement matter, not the class.)
+#[test]
+fn c4fm_through_fading_is_never_confidently_wrong() {
+    let mut cases = Vec::new();
+    let mut seed = 800u64;
+    for sr in [24000.0f64, 48000.0] {
+        for (fd, frac, g2) in [
+            (0.5, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+            (2.0, 0.0, 0.0),
+            (0.5, 0.5, 0.7),
+        ] {
+            for snr in [15.0, 25.0] {
+                seed += 1;
+                let spec = format!("c4fm --sr {sr} --dur 5 --freq 6000 --seed {seed}");
+                let a: Vec<&str> = spec.split_whitespace().collect();
+                let d = (sr / 4800.0 * frac).round() as usize;
+                let y = two_path_fading(&make(&a), fd, d, g2, seed + 3);
+                cases.push((
+                    format!("{spec} fading {fd} Hz, path 2 {d} samples × {g2}, {snr} dB"),
+                    noisy(&y, snr, seed),
+                ));
+            }
+        }
+    }
+    let out: Vec<_> = cases.par_iter().map(|(w, s)| (w, auto(s))).collect();
+    let mut fails = Vec::new();
+    for (w, r) in &out {
+        println!("{w}: {}", summary(r));
+        if r.ranked.iter().any(|x| {
+            !matches!(x.class, SignalClass::Mfsk | SignalClass::Unknown)
+                && x.confidence > GUESS_CAP + 1e-9
+        }) {
+            fails.push(format!("{w}: {}", summary(r)));
+        }
+    }
     assert!(
         fails.is_empty(),
         "{} failures:\n{}",

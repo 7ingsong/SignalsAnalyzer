@@ -254,6 +254,10 @@ pub struct XnSummary {
     pub confidence: Option<&'static str>,
     /// Probably QAM.
     pub qam_hint: bool,
+    /// The QAM evidence of a weak X⁴ line that is neither QAM nor a constant modulus
+    /// ([`crate::involution::QamEvidence::is_ambiguous`]: rings that are not the same in every
+    /// window, a QAM or a QPSK through slow fading): PSK or QAM is not settled.
+    pub qam_unsettled: Option<crate::involution::QamEvidence>,
     /// MSK / GMSK / OQPSK-like line pair: `(carrier, Br, tone 1, tone 2)`.
     pub msk_like: Option<(f64, f64, f64, f64)>,
     /// FSK-like tones of the plain spectrum.
@@ -1272,6 +1276,9 @@ pub fn classify(
                 carrier: a.carrier,
                 confidence: a.confidence.map(|c| c.label()),
                 qam_hint: a.qam_hint,
+                qam_unsettled: a
+                    .qam_evidence
+                    .filter(|e| a.qam_line && !a.qam_hint && e.is_ambiguous()),
                 msk_like: a.msk_like.map(|p| {
                     (
                         p.carrier,
