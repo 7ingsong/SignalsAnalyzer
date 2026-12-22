@@ -728,6 +728,13 @@ pub const AFC_GAP_MIN: usize = LOCK_WINDOW;
 /// the drop's median is 10 dB under the reference by its definition, its mean holds the
 /// noise's spread: a fade of 0.3 s at −12 dB of an 8-PSK at Es/N0 14 dB reads 9.2…9.4).
 pub const AFC_GAP_RATIO: f64 = 5.0;
+/// Strobes of such a drop from which an AFC measurement without a line after it still starts
+/// a new carrier acquisition (`SymbolSync::gap_afc`): a gap at least as long as the AFC's
+/// block (0.85 s at 2400 Bd). A shorter one is a fade, whose two-path Rayleigh block often
+/// shows no X^M line while the loop still holds the carrier (8-PSK at 1200 Bd, a second path
+/// at −6 dB, 2 Hz Doppler, Hard with the equalizer: such a restart let p90 of the carrier
+/// error go 1.9 → 10.9 Hz).
+pub const AFC_GAP_LONG: usize = AFC_COARSE_SYMBOLS;
 /// Symbols demodulated each way by the OQPSK detection.
 pub const OFFSET_DETECT_SYMBOLS: usize = 4000;
 /// Input chunk of the front-end.
@@ -2230,6 +2237,8 @@ pub struct SymbolSync {
     /// The pending re-measure ([`Self::afc_again`]) is of the signal after a drop the loop
     /// lost it in ([`Self::gap_ended`]).
     afc_after_gap: bool,
+    /// That drop lasted [`AFC_GAP_LONG`] strobes or more.
+    afc_gap_long: bool,
     /// Wide (RRC-free) front-end of the same input for the AFC's cyclic carrier check
     /// ([`cyclic`]; the matched filter centred on the entered carrier cuts the band edge the
     /// check needs). `None`: the buffer is already wide (RRC off), or no input is attached.
@@ -2353,6 +2362,7 @@ impl SymbolSync {
             afc_tracked: false,
             afc_clean: None,
             afc_after_gap: false,
+            afc_gap_long: false,
             wide: None,
             afc_abs: 0,
             eq_fit: equalizer::EqFit::default(),
@@ -2793,17 +2803,18 @@ impl SymbolSync {
         {
             return;
         }
+        // No re-check is pending (`afc_recheck` goes with a pending `afc_again`).
         self.afc_again = Some(self.t_next.max(0.0) as usize);
-        self.afc_recheck = false;
         self.afc_after_gap = true;
+        self.afc_gap_long = len >= AFC_GAP_LONG;
     }
 
     /// The AFC's measurement after a gap ([`Self::gap_ended`]) on the buffered block (from
     /// the absolute output index `abs0`, a full [`AFC_COARSE_SYMBOLS`] block): a line more
     /// than [`AFC_RECHECK_NEAR_BINS`] of its resolution off the tracked carrier (after the
     /// burst check, [`Self::validate_afc`]) starts a new carrier acquisition from it
-    /// ([`Self::reacquire`]); without a line the acquisition starts again from the tracked
-    /// carrier. Otherwise (a line near the tracked carrier: a fade of a carrier the loop
+    /// ([`Self::reacquire`]); without a line, after a drop of [`AFC_GAP_LONG`] strobes or
+    /// more, the acquisition starts again from the tracked carrier. Otherwise (a line near the tracked carrier: a fade of a carrier the loop
     /// kept; one the burst's check rejects) nothing changes; before, every such drop
     /// restarted the acquisition, which in continuous Rayleigh or QSB fading cost lock and
     /// MER (QAM-16 at 20 dB, 1 Hz Doppler, Medium with the equalizer: MER 12.7 → 6.5 dB)
@@ -2824,8 +2835,11 @@ impl SymbolSync {
         let kc = self.kc;
         let cur = self.omega * self.p.br / TAU;
         let prev = self.afc_offset;
-        let mut took = self.run_afc(0, abs0) && self.afc_took;
-        let no_line = !took;
+        let in_range = self.run_afc(0, abs0);
+        let mut took = in_range && self.afc_took;
+        // No line measured (not one beyond the carrier range, nor one the burst's check
+        // rejects) after a long drop: a gap, not a fade.
+        let no_line = in_range && !self.afc_took && self.afc_gap_long;
         let measured = self.afc_offset;
         if took {
             // The burst's check: a line it does not confirm (it keeps the previous or the
@@ -2853,11 +2867,11 @@ impl SymbolSync {
             (self.resid, self.resid_gain) = resid_saved;
             self.afc_clean = clean_saved;
             self.kc = kc;
-            // Without a line (none measured, not one the burst's check rejected) the loop,
-            // which lost the signal in the drop, acquires again from where it is with the
-            // uncapped loop (8-PSK with a residual carrier drifting +3 Hz/s after a 2 s gap,
-            // Hard: the AFC took no line on the burst, which the capped loop met 15 Hz off and
-            // never pulled in).
+            // Without a line after a gap of [`AFC_GAP_LONG`] strobes or more the loop, which
+            // lost the signal in it, acquires again from where it is with the uncapped loop
+            // (8-PSK with a residual carrier drifting +3 Hz/s after a 2 s gap, Hard: the AFC
+            // took no line on the burst, which the capped loop met 15 Hz off and never pulled
+            // in).
             if no_line {
                 self.reacquire();
             }
@@ -3931,16 +3945,12 @@ impl SymbolSync {
                 if have < need && !self.flushing {
                     break;
                 }
-                // At the end of the pass a re-measure needs [`AFC_SYMBOLS`] symbols, a gap's
-                // check ([`Self::gap_afc`]) a full block: on a short tail the line is noise's
-                // (a restart 512 samples before the end measured 0.0 Hz on a carrier 10 Hz
-                // off and put the loop there). Without one the carrier stays.
-                let min = if self.afc_after_gap {
-                    need
-                } else {
-                    (AFC_SYMBOLS as f64 * self.sps) as usize
-                };
-                if have < min {
+                // At the end of the pass a gap's check ([`Self::gap_afc`]) needs a full block:
+                // on a short tail its line is noise's (a check 512 samples before the end
+                // measured 0.0 Hz on a carrier 10 Hz off and put the loop there); without one
+                // the carrier stays. Other re-measures run on what is left, as before (a
+                // burst's measurement on a 390-symbol tail took its carrier, 18 Hz off).
+                if self.afc_after_gap && have < need {
                     self.afc_again = None;
                     self.afc_recheck = false;
                     self.afc_after_gap = false;

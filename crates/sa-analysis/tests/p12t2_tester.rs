@@ -742,10 +742,10 @@ fn summaries_agree(got: &str, want: &str) -> bool {
 /// the AFC measure burst 2 again (see `MAIN_GOLDEN`). Bit-identical holds for records without
 /// a drop: after a gap or a fade the loop was clearly unlocked through
 /// (`SymbolSync::gap_ended`) the AFC measures the signal again, and a line far from the
-/// tracked carrier, or none, starts a new acquisition (on the review's sweep of continuously
-/// faded records 35 of 864 Rayleigh runs changed, 3 of them from a line, MER within 0.01 dB,
-/// and 1 of 240 QSB runs without a residual carrier; `slow_p12t3_fading.rs` holds such runs
-/// within 0.2 dB of main's MER).
+/// tracked carrier, or none after a long gap, starts a new acquisition (on the review's
+/// sweeps of continuously faded records 3 of 864 Rayleigh runs at 2400 Bd, 7 of 384 at
+/// 1200 / 600 Bd and 1 of 240 QSB runs without a residual carrier changed, none for the
+/// worse; `slow_p12t3_fading.rs` holds such runs to main's).
 #[test]
 fn records_without_a_residual_carrier_match_main() {
     let gs = goldens();

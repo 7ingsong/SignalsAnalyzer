@@ -9,7 +9,7 @@
 //!   the 4 s gap 22…35 Hz off on most runs);
 //! - a deep fade (0.5 s at −20 dB) of a residual carrier drifting ±2 Hz/s, Hard (main: 18.5 Hz
 //!   off without the equalizer on seed 47; with the equalizer at −2 Hz/s 16…20 Hz off, now
-//!   within 8 Hz, 6.9…7.3 Hz on seeds 48 / 49: a known limitation);
+//!   within 10 Hz, 6.9…7.3 Hz on seeds 48 / 49: a known limitation);
 //! - a drifting residual carrier next to a steady CW 60 Hz off: Medium at ±1 Hz/s with the CW
 //!   at the in-band noise's level followed with the removal reported (main: 8…20 Hz off, no
 //!   AFC line); Hard at ±3 Hz/s and a CW 10 dB over the noise are not followed (the known
@@ -95,10 +95,11 @@ fn fades_and_cw(seed: u64) {
     // carrier after the first fade on seeds 48 / 49 (the AFC's line there is within 16 bins,
     // 2.3 Hz, of the tracked carrier, so nothing changes; a restart of the residual
     // carrier's mean there lost the lock on QSB-faded records) and ends 6.9…7.3 Hz off
-    // (main: 16…20 Hz on all four seeds).
+    // (main: 16…20 Hz on all four seeds). The 10 Hz bound leaves room for the platform's
+    // floating point (a slipping loop's error is chaotic) and still fails main's 16…20 Hz.
     report(
         "deep fade, equalizer, -2 Hz/s",
-        deep_fade_cases(seed, &[-2.0], hard, &[true], Some(8.0)),
+        deep_fade_cases(seed, &[-2.0], hard, &[true], Some(10.0)),
         &mut fails,
     );
     report(

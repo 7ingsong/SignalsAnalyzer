@@ -7,11 +7,11 @@
 //! restart 512 samples before the end measured the AFC on that tail (8-PSK in QSB, Medium:
 //! final error 0.1 → 10 Hz).
 //!
-//! Each run is compared with main's (`p12t3_fading_main`): MER at most 0.2 dB under main's,
-//! the max tracked-carrier error from 5 s on at most 1 Hz over main's, and (on macOS
-//! aarch64, where main's numbers were taken: elsewhere a marginal lock flag may flip with the
-//! platform's floating point) locked where main was. 8-PSK, QPSK and QAM-16 at 2400 Bd,
-//! Medium / Fast / Hard, with and without the equalizer; one test per seed.
+//! Each run is compared with main's (`p12t3_fading_main`, taken on macOS aarch64) by
+//! [`worse_than_main`]: tightly where main held the carrier, loosely where its run was
+//! chaotic or the platform's floating point differs. 8-PSK and QPSK at 2400 Bd (no QAM: the
+//! gap check skips it), Medium / Fast / Hard, with and without the equalizer; one test per
+//! seed.
 
 mod ht_common;
 mod p12t3_fading_main;
@@ -23,7 +23,7 @@ use sa_core::Signal;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const MODS: [Mod; 3] = [Mod::Psk8, Mod::Qpsk, Mod::Qam16];
+const MODS: [Mod; 2] = [Mod::Psk8, Mod::Qpsk];
 const PLLS: [PllSpeed; 3] = [PllSpeed::Medium, PllSpeed::Fast, PllSpeed::Hard];
 
 /// Max |tracked − true carrier| over the track from symbol `from` on.
@@ -37,8 +37,25 @@ fn max_err(r: &DemodResult, from: usize, truth: &dyn Fn(usize) -> f64) -> f64 {
 
 type Rec = (String, Signal, Box<dyn Fn(usize) -> f64 + Sync>, f64, Mod);
 
+/// A run against main's `(MER dB, locked, max carrier error Hz)`. Tight where main's run
+/// held the carrier (locked, max error at most 6 Hz) and the platform is main's (`exact`:
+/// macOS aarch64): MER at most 0.2 dB under main's, max error at most 1 Hz over it, locked.
+/// Otherwise loose, as an unlocked run is chaotic (a one-ulp change of the input moved such
+/// a max error 3.4 → 4.5 Hz, a QAM-16's 77 → 160 Hz; a few ulps a locked QPSK's in a 30 dB
+/// fade 1.8 → 4.1 Hz) and another platform's libm differs in the last bits: MER at most
+/// 0.5 dB under main's, max error at most 3 Hz or 1.5 times over it. Both catch the
+/// restarts the check is about (MER −6 dB, max error 2 → 20 Hz).
+fn worse_than_main(run: (f64, bool, f64), main: (f64, bool, f64), exact: bool) -> bool {
+    let ((mer, locked, mx), (mer0, locked0, mx0)) = (run, main);
+    if exact && locked0 && mx0 <= 6.0 {
+        mer < mer0 - 0.2 || mx > mx0 + 1.0 || !locked
+    } else {
+        mer < mer0 - 0.5 || mx > (mx0 + 3.0).max(1.5 * mx0)
+    }
+}
+
 /// Runs every record at every speed with and without the equalizer (4 threads) and checks
-/// each against main.
+/// each against main ([`worse_than_main`]).
 fn check(recs: Vec<Rec>) {
     let work: Vec<(usize, PllSpeed, bool)> = (0..recs.len())
         .flat_map(|i| {
@@ -83,7 +100,7 @@ fn check(recs: Vec<Rec>) {
              max error {mx:.2} Hz (main {mx0:.2})"
         );
         println!("{line}");
-        if *mer < mer0 - 0.2 || *mx > mx0 + 1.0 || (exact && locked0 && !locked) {
+        if worse_than_main((*mer, *locked, *mx), (mer0, locked0, mx0), exact) {
             fails.push(line);
         }
     }
