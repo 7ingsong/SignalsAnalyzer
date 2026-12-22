@@ -605,31 +605,89 @@ fn equalizer_display_with_auto_reset() {
 /// (`p12t2_common::fingerprint`: every stored symbol's bits and decision, the track, the final
 /// carrier, MER, lock and AFC), printed by `print_golden_fingerprints` on a checkout of
 /// baada8f with this branch's test helpers.
-const MAIN_GOLDEN: &[u64] = &[
-    0xd6c9cb370afbb125, // 8-PSK 25 Hz Medium eq false: final 1825.0804, MER 14.113, AFC Some(24.995179545771236), locked true, removed None
-    0x6920416baa42089b, // 8-PSK 25 Hz Hard eq true: final 1825.1929, MER 13.960, AFC Some(24.995179545771236), locked true, removed None
-    0x935b104ca0b32d67, // QPSK drift 2 Hard eq false: final 1826.0514, MER 10.058, AFC Some(10.189914909701455), locked true, removed None
-    0x896b02f0a6514b47, // QPSK drift 2 Fast eq true: final 1826.2059, MER 10.288, AFC Some(10.189914909701455), locked true, removed None
-    0xd9db1a7867f18b8d, // 8-PSK drift 5 Hard eq false: final 1850.0682, MER 13.913, AFC Some(10.53335127410191), locked true, removed None
-    0xa1fb4e1e31cb1004, // 8-PSK drift 5 Hard eq true: final 1850.0855, MER 13.991, AFC Some(10.53335127410191), locked true, removed None
-    0x537d9f0fe917eae8, // 8-PSK CW 100 Medium eq false: final 1800.2088, MER 3.548, AFC None, locked false, removed None
-    0x2661217ea63d387d, // 8-PSK CW 100 Hard eq true: final 1819.8352, MER 8.464, AFC None, locked false, removed None
-    0x44f82e9be66553e8, // 8-PSK weak CW 60 Fast eq false: final 1860.0532, MER 11.443, AFC Some(60.02429653499008), locked false, removed None
-    0x41630b94ac205fc3, // 8-PSK weak CW 60 Hard eq true: final 1860.1231, MER 18.152, AFC Some(60.02429653499008), locked false, removed None
-    0xdca26ce36cccd03a, // 8-PSK drifting CW Medium eq false: final 1799.6358, MER 4.336, AFC None, locked false, removed None
-    0x4249ffaf04a69c6b, // 8-PSK drifting CW Hard eq true: final 1863.5125, MER 13.048, AFC None, locked false, removed None
-    0xaad2d16c1e0e909f, // BPSK 30 Hz Medium eq false: final 1830.1352, MER 10.333, AFC Some(30.018485489737294), locked true, removed None
-    0xb905bd6f75998ca3, // BPSK 30 Hz Hard eq true: final 1830.0605, MER 10.141, AFC Some(30.018485489737294), locked true, removed None
-    0xf1060128a42df462, // QAM-16 Medium eq true: final 1804.9633, MER 19.880, AFC Some(4.992285679010353), locked true, removed None
+const MAIN_GOLDEN: &[(u64, &str)] = &[
+    (
+        0xd6c9cb370afbb125,
+        "8-PSK 25 Hz Medium eq false: final 1825.0804, MER 14.113, AFC Some(24.995179545771236), locked true, removed None",
+    ),
+    (
+        0x6920416baa42089b,
+        "8-PSK 25 Hz Hard eq true: final 1825.1929, MER 13.960, AFC Some(24.995179545771236), locked true, removed None",
+    ),
+    (
+        0x935b104ca0b32d67,
+        "QPSK drift 2 Hard eq false: final 1826.0514, MER 10.058, AFC Some(10.189914909701455), locked true, removed None",
+    ),
+    (
+        0x896b02f0a6514b47,
+        "QPSK drift 2 Fast eq true: final 1826.2059, MER 10.288, AFC Some(10.189914909701455), locked true, removed None",
+    ),
+    (
+        0xd9db1a7867f18b8d,
+        "8-PSK drift 5 Hard eq false: final 1850.0682, MER 13.913, AFC Some(10.53335127410191), locked true, removed None",
+    ),
+    (
+        0xa1fb4e1e31cb1004,
+        "8-PSK drift 5 Hard eq true: final 1850.0855, MER 13.991, AFC Some(10.53335127410191), locked true, removed None",
+    ),
+    (
+        0x537d9f0fe917eae8,
+        "8-PSK CW 100 Medium eq false: final 1800.2088, MER 3.548, AFC None, locked false, removed None",
+    ),
+    (
+        0x2661217ea63d387d,
+        "8-PSK CW 100 Hard eq true: final 1819.8352, MER 8.464, AFC None, locked false, removed None",
+    ),
+    (
+        0x44f82e9be66553e8,
+        "8-PSK weak CW 60 Fast eq false: final 1860.0532, MER 11.443, AFC Some(60.02429653499008), locked false, removed None",
+    ),
+    (
+        0x41630b94ac205fc3,
+        "8-PSK weak CW 60 Hard eq true: final 1860.1231, MER 18.152, AFC Some(60.02429653499008), locked false, removed None",
+    ),
+    (
+        0xdca26ce36cccd03a,
+        "8-PSK drifting CW Medium eq false: final 1799.6358, MER 4.336, AFC None, locked false, removed None",
+    ),
+    (
+        0x4249ffaf04a69c6b,
+        "8-PSK drifting CW Hard eq true: final 1863.5125, MER 13.048, AFC None, locked false, removed None",
+    ),
+    (
+        0xaad2d16c1e0e909f,
+        "BPSK 30 Hz Medium eq false: final 1830.1352, MER 10.333, AFC Some(30.018485489737294), locked true, removed None",
+    ),
+    (
+        0xb905bd6f75998ca3,
+        "BPSK 30 Hz Hard eq true: final 1830.0605, MER 10.141, AFC Some(30.018485489737294), locked true, removed None",
+    ),
+    (
+        0xf1060128a42df462,
+        "QAM-16 Medium eq true: final 1804.9633, MER 19.880, AFC Some(4.992285679010353), locked true, removed None",
+    ),
     // The Fast burst run changed on purpose (P-12 follow-up, `SymbolSync::gap_ended`): during
     // the 3 s gap 12 dB under the bursts the fade guard's reference crept down, so burst 2
     // (60 Hz off) was no restart's rise and main's loop met it at its old carrier; the end of
-    // the drop now has the AFC measure it again. Over 9…12 s: 60.9 → 1.0 Hz off. Main's
-    // fingerprint: 0x97684dce1ce0aaa0 (final 1859.9862, AFC 60.00098).
-    0x67ca42520faaa218, // 8-PSK bursts Fast eq false: final 1859.9862, MER 3.745, AFC Some(60.002928565490265), locked false, removed None
-    0x82b3037dd8c79a49, // 8-PSK bursts Hard eq true: final 1859.7385, MER 5.930, AFC Some(60.002928565490265), locked false, removed None
-    0x9c3bdc35a9a67e6b, // 8-PSK preamble Medium eq false: final 1825.0531, MER 14.088, AFC Some(24.96933688022714), locked true, removed None
-    0xc895ad3c7e6db4ef, // 8-PSK preamble Hard eq true: final 1825.0051, MER 13.942, AFC Some(24.96933688022714), locked true, removed None
+    // the drop now has the AFC measure it again. Over 9…12 s: 60.9 → 1.0 Hz off. Main's entry:
+    // (0x97684dce1ce0aaa0, "8-PSK bursts Fast eq false: final 1859.9862, MER 3.745,
+    // AFC Some(60.00098433426908), locked false, removed None").
+    (
+        0x67ca42520faaa218,
+        "8-PSK bursts Fast eq false: final 1859.9862, MER 3.745, AFC Some(60.002928565490265), locked false, removed None",
+    ),
+    (
+        0x82b3037dd8c79a49,
+        "8-PSK bursts Hard eq true: final 1859.7385, MER 5.930, AFC Some(60.002928565490265), locked false, removed None",
+    ),
+    (
+        0x9c3bdc35a9a67e6b,
+        "8-PSK preamble Medium eq false: final 1825.0531, MER 14.088, AFC Some(24.96933688022714), locked true, removed None",
+    ),
+    (
+        0xc895ad3c7e6db4ef,
+        "8-PSK preamble Hard eq true: final 1825.0051, MER 13.942, AFC Some(24.96933688022714), locked true, removed None",
+    ),
 ];
 
 /// Prints the golden fingerprints (run on main to fill `MAIN_GOLDEN`).
@@ -638,8 +696,34 @@ const MAIN_GOLDEN: &[u64] = &[
 fn print_golden_fingerprints() {
     for g in goldens() {
         let (h, s) = golden_run(&g);
-        println!("    0x{h:016x}, // {s}");
+        println!("    (0x{h:016x}, \"{s}\"),");
     }
+}
+
+/// The numbers of a golden summary ("final F, MER M, AFC Some(A), …"), in order.
+fn summary_numbers(s: &str) -> Vec<f64> {
+    let tail = s.split_once(": ").map_or(s, |(_, t)| t);
+    tail.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+        .filter_map(|w| w.parse::<f64>().ok())
+        .collect()
+}
+
+/// Two golden summaries agree off Apple silicon: the same label, lock and removal words,
+/// the final carrier within 0.01 Hz, the MER within 0.05 dB and the AFC within 1e-4 Hz
+/// (libm rounding differs in the last bits between targets).
+fn summaries_agree(got: &str, want: &str) -> bool {
+    let words = |s: &str| {
+        s.split(|c: char| c.is_ascii_digit() || c == '.' || c == '-')
+            .collect::<String>()
+    };
+    let (g, w) = (summary_numbers(got), summary_numbers(want));
+    let tol = [0.01, 0.05, 1e-4];
+    words(got) == words(want)
+        && g.len() == w.len()
+        && g.iter()
+            .zip(&w)
+            .enumerate()
+            .all(|(i, (a, b))| (a - b).abs() <= *tol.get(i).unwrap_or(&1e-9))
 }
 
 /// Records without a residual carrier are demodulated exactly as on main: the same
@@ -652,12 +736,33 @@ fn records_without_a_residual_carrier_match_main() {
     let gs = goldens();
     assert_eq!(gs.len(), MAIN_GOLDEN.len(), "golden table");
     let mut fails = Vec::new();
-    for (g, &want) in gs.iter().zip(MAIN_GOLDEN) {
+    for (g, &(want, want_s)) in gs.iter().zip(MAIN_GOLDEN) {
         let (h, s) = golden_run(g);
         println!("0x{h:016x} (main 0x{want:016x}) {s}");
-        if h != want {
-            fails.push(format!("differs from main: {s}"));
+        // The bit fingerprint was taken on Apple silicon; other targets round the libm
+        // functions differently in the last bits, so there the summary (final carrier,
+        // MER, AFC, lock, removal) must match instead.
+        let same = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            h == want
+        } else {
+            summaries_agree(&s, want_s)
+        };
+        if !same {
+            fails.push(format!("differs from main: {s}\n          main: {want_s}"));
         }
     }
     assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// The off-Apple-silicon comparison accepts last-bit libm differences (rows seen on the
+/// Linux and Windows CI runners) and rejects a real change.
+#[test]
+fn golden_summaries_compare_with_a_tolerance() {
+    let main = "8-PSK bursts Fast eq false: final 1859.9862, MER 3.745, AFC Some(60.00098433426908), locked false, removed None";
+    let linux = "8-PSK bursts Fast eq false: final 1859.9862, MER 3.754, AFC Some(60.00098430900823), locked false, removed None";
+    assert!(summaries_agree(linux, main));
+    let moved = "8-PSK bursts Fast eq false: final 1859.9862, MER 3.745, AFC Some(60.0110), locked false, removed None";
+    assert!(!summaries_agree(moved, main));
+    let locked = "8-PSK bursts Fast eq false: final 1859.9862, MER 3.745, AFC Some(60.00098433426908), locked true, removed None";
+    assert!(!summaries_agree(locked, main));
 }
