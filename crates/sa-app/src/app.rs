@@ -163,6 +163,9 @@ mod u39t_tester_tests;
 /// U-40: the explorer's list order is taken from and written back to the settings.
 #[cfg(test)]
 mod u40_tests;
+/// Tester's U-40 tests: sorting the Open file list in the app (clicks, settings, start-up).
+#[cfg(test)]
+mod u40t_tester_tests;
 
 // Tests: the settings the next app on this thread starts with (as if read from settings.json,
 // which tests never read nor write).

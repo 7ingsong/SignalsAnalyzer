@@ -2145,6 +2145,9 @@ fn date_text(t: SystemTime) -> String {
 
 #[cfg(test)]
 mod f12_tester_tests;
+/// Tester's U-40 tests: the list sorted by a column (GitHub #48).
+#[cfg(test)]
+mod u40t_tester_tests;
 
 #[cfg(test)]
 mod tests {
