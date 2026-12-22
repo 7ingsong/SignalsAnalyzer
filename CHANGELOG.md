@@ -4,6 +4,8 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-22
+
 ### Added
 - **Open file explorer: sort the list by any column** (U-40, GitHub #48). A click on the Name, Type/Ext, Size or Date header sorts the file list by that column; a second click reverses it, and ▲ / ▼ marks the active column. Date and Size start newest / largest first (one click on Date puts the latest recording at the top), Name and Type A → Z. Folders stay above files, ties are ordered by name and files without a date go last. The search and the Signals filter apply to the sorted list, the selection stays on the same file, the arrow keys follow the shown order, and the folder is not read again. The order is remembered in settings.json (Name ascending by default, also for older settings files); the This PC level keeps the volumes in the system's order.
 - **Numeric fields: Options ▸ Drag to change values and per-digit adjustment** (U-39, GitHub #47). All numeric fields now share one control. **Options ▸ Drag to change values** (on by default, remembered) can be turned off so that a drag never changes a value by accident; a click still opens the field for typing. In every field the wheel over a digit raises or lowers that digit with carry (1499.9 → 1599.9 on the hundreds, 9.99 → 10.00 on the hundredths), within the field's range, and the digit under the pointer is underlined; while typing in a field, Up / Down step the digit left of the cursor and Left / Right move to the previous / next digit. A field takes the wheel only when pointed at (the pointer moved onto it) or after the panel stopped scrolling, so scrolling a dialog does not change a field that slides under the pointer; while a field has the wheel the panel under it does not scroll. The frequency, BR and TS text fields that commit on Enter take the wheel and arrows too (a step commits at once and keeps the digits finer than shown). Sliders show their value in such a field beside them (OFDM Current LS, Symbols, Review start, Symbol; the explorer's Pre-scaler).
@@ -395,6 +397,7 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 See the [GitHub releases](https://github.com/7ingsong/SignalsAnalyzer/releases).
 
+[0.16.0]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.13.0...v0.13.1
