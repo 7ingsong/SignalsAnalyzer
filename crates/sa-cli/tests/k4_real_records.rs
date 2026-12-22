@@ -4,6 +4,8 @@
 //! * `SA_TEST_S4285`: a STANAG 4285 record (8-PSK at 2400 Bd, 9.375 Hz frames).
 //! * `SA_TEST_BAUDOT`: an ITA-2 FSK record at 50 Bd (1.5 stop bits, shift 450 Hz).
 //! * `SA_TEST_FAX_FM`: an FM facsimile record.
+//! * `SA_TEST_PSK8_X4`: a PSK-8 record whose X⁸ line comes with X⁴ lines that read it as a
+//!   QPSK whose carrier line the channel notched (its symbols: r₈ above 0.9, r₄ under 0.05).
 //!
 //! Run: `SA_TEST_S4285=… cargo test -j 4 -p sa-cli --test k4_real_records -- --ignored`
 
@@ -142,4 +144,27 @@ fn fax_fm_is_a_confirmed_analog_fm() {
         "{}",
         j["ranked"][0]
     );
+}
+
+/// K-1 / K-4: a PSK-8 whose X⁴ lines read it as a notched QPSK, but whose symbols at the
+/// line's Br and carrier have the clear 8-fold symmetry without the 4-fold one: PSK-8 (a
+/// guess, the two disagree), never a QPSK anywhere in the list.
+#[test]
+#[ignore = "needs SA_TEST_PSK8_X4"]
+fn psk8_with_x4_lines_is_no_qpsk() {
+    let Some(j) = classify("SA_TEST_PSK8_X4") else {
+        return;
+    };
+    assert_eq!(j["label"], "PSK-8", "{}", j["ranked"]);
+    assert!(
+        j["ranked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["label"] != "QPSK"),
+        "{}",
+        j["ranked"]
+    );
+    let ev = j["ranked"][0]["evidence"].to_string();
+    assert!(ev.contains("the 8-fold symmetry without the"), "{ev}");
 }

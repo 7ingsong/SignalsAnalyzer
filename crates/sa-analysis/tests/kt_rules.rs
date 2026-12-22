@@ -78,6 +78,7 @@ fn aof(tones: &[f64]) -> AofSummary {
         run_p25_s: None,
         tone_run_p90_s: Vec::new(),
         track_period: None,
+        run_grid: None,
         block: 64,
         seconds: 10.0,
     }

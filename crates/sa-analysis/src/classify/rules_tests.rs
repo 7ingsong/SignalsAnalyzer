@@ -68,6 +68,7 @@ fn aof(tones: &[f64]) -> AofSummary {
         run_p25_s: None,
         tone_run_p90_s: Vec::new(),
         track_period: None,
+        run_grid: None,
         block: 64,
         seconds: 10.0,
     }
@@ -2953,4 +2954,608 @@ fn shoulders_without_an_xn_line_need_a_constant_envelope_for_mfsk() {
             .iter()
             .any(|e| e.contains("a centre and two shoulders"))
     }),);
+}
+
+/// Symbols of the line check ([`line_symbols_at`]) with the moments `r2 / r4 / r8`, clear or
+/// not, with rings or not.
+fn line_check(
+    r: [f64; 3],
+    order: Option<u32>,
+    clear: bool,
+    qam_like: bool,
+) -> crate::classify::symbol_order::SymbolOrder {
+    use crate::classify::symbol_order::Moment;
+    let mut s = measured(order.unwrap_or(4), clear, false);
+    s.reading.frame_symbols = None;
+    s.reading.periodic_positions = 0;
+    s.reading.moments = [2u32, 4, 8]
+        .iter()
+        .zip(r)
+        .map(|(&m, r)| Moment { m, r })
+        .collect();
+    s.reading.order = order;
+    s.reading.qam_like = qam_like;
+    s.reading.radial_kurtosis = if qam_like { 2.3 } else { 3.0 };
+    s.br = 1200.0;
+    s.carrier = 1800.0;
+    s.final_carrier_hz = 1800.4;
+    s
+}
+
+/// An X^N line of order `n` (medium, share `share`) at 1800 Hz with ADP's clock at 1200 Bd and
+/// the symbols `so` of the line check.
+fn checked_line(
+    n: u32,
+    share: f64,
+    so: Option<crate::classify::symbol_order::SymbolOrder>,
+) -> Tools {
+    Tools {
+        adp: Some(adp(Some(1200.0), 1.0)),
+        harmonics: Some(XnSummary {
+            confidence: Some("medium"),
+            line_share: Some(share),
+            ..xn(Some(n), false)
+        }),
+        line_order: so,
+        ..Tools::default()
+    }
+}
+
+/// K-4 / H-4: the line's order checked on its symbols. Which lines are checked: X⁸, a weak or
+/// not-high X⁴ line; not a strong X⁴ line, a QAM hint, an MSK pair or BPSK.
+#[test]
+fn line_order_checked_on_the_symbols_which_lines() {
+    let f = feats();
+    let at = |t: &Tools| line_symbols_at(&f, t.harmonics.as_ref().unwrap(), t);
+    assert_eq!(at(&checked_line(8, 0.05, None)), Some((1200.0, 1800.0)));
+    assert_eq!(at(&checked_line(4, 0.01, None)), Some((1200.0, 1800.0)));
+    // A medium X⁴ line with a full share is checked, a high one not.
+    assert!(at(&checked_line(4, 0.3, None)).is_some());
+    let mut high = checked_line(4, 0.3, None);
+    high.harmonics.as_mut().unwrap().confidence = Some("high");
+    assert_eq!(at(&high), None);
+    // A weak high line is checked.
+    high.harmonics.as_mut().unwrap().line_share = Some(0.05);
+    assert!(at(&high).is_some());
+    assert_eq!(at(&checked_line(2, 0.01, None)), None);
+    let mut qam = checked_line(4, 0.01, None);
+    qam.harmonics.as_mut().unwrap().qam_hint = true;
+    assert_eq!(at(&qam), None);
+    let mut msk = checked_line(4, 0.01, None);
+    msk.harmonics.as_mut().unwrap().msk_like = Some((1800.0, 1200.0, 1500.0, 2100.0));
+    assert_eq!(at(&msk), None);
+    // No Br (no X^N Br, ADP weak): nothing to demodulate at.
+    let mut nobr = checked_line(8, 0.05, None);
+    nobr.harmonics.as_mut().unwrap().br = None;
+    nobr.adp = Some(adp(Some(1200.0), 0.3));
+    assert_eq!(at(&nobr), None);
+}
+
+/// K-4 / H-4: an X⁴ line whose symbols have the 8-fold symmetry and not the 4-fold one (a rect
+/// PSK-8 at 4 samples per symbol: r₄ 0.05, r₈ 0.66) is a PSK-8 — confirmed with a constant
+/// modulus, a guess without; never a confirmed QPSK.
+#[test]
+fn x4_line_with_8_fold_symbols_is_psk8() {
+    let f = feats();
+    let t = checked_line(
+        4,
+        0.009,
+        Some(line_check([0.05, 0.05, 0.66], Some(8), false, true)),
+    );
+    let (ranked, p) = decide(&f, &t);
+    assert_eq!(ranked[0].label, "PSK-8", "{ranked:?}");
+    assert!(ranked[0].confidence <= GUESS_CAP + 1e-9, "{ranked:?}");
+    assert!(!ranked.iter().any(|r| r.label == "QPSK"), "{ranked:?}");
+    assert_eq!(p.n_ary, Some(8));
+    let t = checked_line(
+        4,
+        0.009,
+        Some(line_check([0.05, 0.05, 0.66], Some(8), true, false)),
+    );
+    let (ranked, p) = decide(&f, &t);
+    assert_eq!(ranked[0].label, "PSK-8", "{ranked:?}");
+    assert!(ranked[0].confidence > GUESS_CAP, "{ranked:?}");
+    assert_eq!(p.n_ary, Some(8));
+    // A QPSK's symbols (r₄ ≥ r₈): QPSK, confirmed by its clear order.
+    let t = checked_line(
+        4,
+        0.05,
+        Some(line_check([0.05, 0.9, 0.8], Some(4), true, false)),
+    );
+    let (ranked, p) = decide(&f, &t);
+    assert_eq!(ranked[0].label, "QPSK", "{ranked:?}");
+    assert!(ranked[0].confidence > GUESS_CAP, "{ranked:?}");
+    assert_eq!(p.n_ary, Some(4));
+    // The π/4 line pair is left alone (π/4-DQPSK symbols alternate between two QPSK grids).
+    let mut pi4 = checked_line(
+        4,
+        0.009,
+        Some(line_check([0.05, 0.05, 0.66], Some(8), true, false)),
+    );
+    if let Some(x) = pi4.harmonics.as_mut() {
+        x.carrier = Some(1950.0);
+        x.centre = Some(1800.0);
+        x.line_db = Some(20.0);
+        x.sides_db = Some((18.0, 8.0));
+    }
+    let (ranked, _) = decide(&f, &pi4);
+    assert!(!ranked.iter().any(|r| r.label == "PSK-8"), "{ranked:?}");
+}
+
+/// K-4 / H-4: an X⁸ (or weak X⁴) line whose symbols have no symmetry of its order and a
+/// modulus with rings (QAM-32 with an X⁸ line: r₈ 0.10) confirms no PSK and lists QAM, a
+/// guess without n-Ary; a clear order of the line's own on its symbols confirms a medium or
+/// low line, also against an AOF rival.
+#[test]
+fn line_without_its_symmetry_on_the_symbols_is_no_confirmed_psk() {
+    let mut f = feats();
+    f.kurtosis_corrected = 1.45;
+    for (n, r) in [(8u32, [0.06, 0.13, 0.10]), (4, [0.04, 0.14, 0.08])] {
+        let t = checked_line(n, 0.004, Some(line_check(r, None, false, true)));
+        let (ranked, _) = decide(&f, &t);
+        assert_eq!(ranked[0].class, SignalClass::Psk, "{ranked:?}");
+        assert!(ranked[0].confidence <= GUESS_CAP + 1e-9, "{ranked:?}");
+        let q = ranked
+            .iter()
+            .find(|r| r.class == SignalClass::Qam)
+            .expect("a QAM alternative");
+        assert!(q.confidence <= ranked[0].confidence, "{ranked:?}");
+        assert!(
+            ranked[0]
+                .evidence
+                .iter()
+                .any(|e| e.contains(&format!("no {n}-fold symmetry"))),
+            "{ranked:?}"
+        );
+        // Without rings (a constant modulus the demodulator could not follow): nothing said.
+        let t = checked_line(n, 0.004, Some(line_check(r, None, false, false)));
+        let (ranked, _) = decide(&f, &t);
+        assert!(
+            !ranked.iter().any(|r| r.class == SignalClass::Qam),
+            "{ranked:?}"
+        );
+    }
+    // A medium X⁸ line on X^N's band centre, clear PSK-8 symbols: confirmed as a strong line.
+    let mut t = checked_line(
+        8,
+        0.05,
+        Some(line_check([0.05, 0.05, 0.85], Some(8), true, false)),
+    );
+    t.harmonics.as_mut().unwrap().centre = Some(1810.0);
+    let r = top(&f, &t);
+    assert_eq!(r.label, "PSK-8", "{r:?}");
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
+    assert!(r.support >= 0.85 - 1e-9, "{r:?}");
+    // The order found only after the demodulator's AFC moved the carrier 0.14·Br (a rect QPSK
+    // through an echo, X^N's line off the carrier): no confirmation, no boost.
+    let mut moved = t.clone();
+    if let Some(so) = moved.line_order.as_mut() {
+        so.final_carrier_hz = 1966.7;
+    }
+    let r = top(&f, &moved);
+    assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    assert!(
+        r.evidence
+            .iter()
+            .any(|e| e.contains("AFC moved the carrier")),
+        "{r:?}"
+    );
+    let mut moved8 = checked_line(
+        4,
+        0.009,
+        Some(line_check([0.05, 0.05, 0.66], Some(8), true, false)),
+    );
+    if let Some(so) = moved8.line_order.as_mut() {
+        so.final_carrier_hz = 2166.7;
+    }
+    let (ranked, _) = decide(&f, &moved8);
+    assert!(!ranked.iter().any(|r| r.label == "PSK-8"), "{ranked:?}");
+    assert!(ranked[0].confidence <= GUESS_CAP + 1e-9, "{ranked:?}");
+    // Without the check the low line stays a guess.
+    t.harmonics.as_mut().unwrap().confidence = Some("low");
+    t.line_order = None;
+    let r = top(&f, &t);
+    assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+}
+
+/// K-4 / H-4: the clear order on the symbols raises the line to a strong one's support only
+/// when the line and its Br are trustworthy (`line_boost_ok`): not from a low line (a rect
+/// OQPSK at 1800 Bd whose low X⁴ line came with ADP's weak 2760 Bd: QPSK 0.73), not from a
+/// line off X^N's band centre by more than 0.03·Br (a PSK-8 through two-path fading whose X⁸
+/// line X^N took one comb tooth, −0.125·Br, off its carrier: PSK-8 0.85 at the wrong
+/// carrier), not with a strong X² pair symmetric about the carrier off the `k·Br/4` grid (the
+/// X² structure of an OQPSK whose Br X^N did not get). The reading stays a note; a low line
+/// stays a guess.
+#[test]
+fn clear_line_symbols_raise_only_a_trusted_line() {
+    let f = feats();
+    let base = || {
+        let mut t = checked_line(
+            8,
+            0.05,
+            Some(line_check([0.05, 0.05, 0.85], Some(8), true, false)),
+        );
+        t.harmonics.as_mut().unwrap().centre = Some(1805.0);
+        t
+    };
+    let support = |t: &Tools| {
+        let r = top(&f, t);
+        assert_eq!(r.label, "PSK-8", "{r:?}");
+        r
+    };
+    assert!(support(&base()).support >= 0.85 - 1e-9);
+    // A low line: no raise, a guess.
+    let mut low = base();
+    low.harmonics.as_mut().unwrap().confidence = Some("low");
+    let r = support(&low);
+    assert!(
+        r.support < 0.85 - 1e-9 && r.confidence <= GUESS_CAP + 1e-9,
+        "{r:?}"
+    );
+    assert!(
+        r.evidence.iter().any(|e| e.contains("clearly PSK-8")),
+        "{r:?}"
+    );
+    // The line 0.046·Br from X^N's centre, or no centre: no raise (medium line: 0.65).
+    for centre in [Some(1800.0 + 0.046 * 1200.0), None] {
+        let mut off = base();
+        off.harmonics.as_mut().unwrap().centre = centre;
+        let r = support(&off);
+        assert!(r.support < 0.85 - 1e-9, "{centre:?}: {r:?}");
+    }
+    // A strong X² pair at ±0.326·Br (OQPSK's pair at ±Br/2 of its true Br): no raise. At
+    // ±0.5·Br an OQPSK's pair at its own Br (no raise) unless a rect pulse is established
+    // (its clock lines); at ±0.75·Br the Br explains it.
+    let x2 = |off_br: f64| {
+        let mut t = base();
+        t.harmonics.as_mut().unwrap().order_lines = vec![
+            crate::classify::XnLine {
+                n: 2,
+                carrier: 1800.0 - off_br * 1200.0,
+                prominence_db: 34.8,
+                clear: true,
+            },
+            crate::classify::XnLine {
+                n: 2,
+                carrier: 1800.0 + off_br * 1200.0,
+                prominence_db: 34.5,
+                clear: true,
+            },
+        ];
+        t
+    };
+    assert!(support(&x2(0.326)).support < 0.85 - 1e-9);
+    assert!(support(&x2(0.5)).support < 0.85 - 1e-9);
+    let mut rect = x2(0.5);
+    rect.harmonics.as_mut().unwrap().pair_sinc_nulls = true;
+    assert!(support(&rect).support >= 0.85 - 1e-9);
+    assert!(support(&x2(0.75)).support >= 0.85 - 1e-9);
+}
+
+/// K-1 / K-4: an X⁸ line whose X⁴ lines read as a notched QPSK, but whose symbols have the
+/// clear 8-fold symmetry without the 4-fold one (real PSK-8 records: r 0.08 / 0.04 / 0.98)
+/// stays a PSK-8 — a guess, the X⁴ lines and the symbols disagreeing — never a QPSK. A clear
+/// order on the symbols other than the line's is not dropped: the order is not settled.
+#[test]
+fn clear_symbol_order_is_not_dropped() {
+    let f = feats();
+    let notched = |so| {
+        let mut t = checked_line(8, 0.05, Some(so));
+        let x = t.harmonics.as_mut().unwrap();
+        x.centre = Some(1800.0);
+        x.order_lines = vec![crate::classify::XnLine {
+            n: 4,
+            carrier: 1800.0,
+            prominence_db: 25.0,
+            clear: true,
+        }];
+        t
+    };
+    // Without the check: the notched-QPSK reading.
+    let mut t = notched(line_check([0.08, 0.04, 0.98], Some(8), true, false));
+    t.line_order = None;
+    assert_eq!(top(&f, &t).label, "QPSK");
+    let t = notched(line_check([0.08, 0.04, 0.98], Some(8), true, false));
+    let (ranked, p) = decide(&f, &t);
+    assert_eq!(ranked[0].label, "PSK-8", "{ranked:?}");
+    assert!(ranked[0].confidence <= GUESS_CAP + 1e-9, "{ranked:?}");
+    assert!(!ranked.iter().any(|r| r.label == "QPSK"), "{ranked:?}");
+    assert_eq!(p.n_ary, Some(8));
+    // The line 0.13·Br off X^N's band centre: a QPSK demodulated Br/8 off its carrier has the
+    // 8-fold symmetry too — the notched-QPSK reading stands.
+    let mut off = notched(line_check([0.06, 0.03, 0.64], Some(8), true, false));
+    off.harmonics.as_mut().unwrap().centre = Some(1800.0 - 0.13 * 1200.0);
+    let r = top(&f, &off);
+    assert_eq!(r.label, "QPSK", "{r:?}");
+    // Clear QPSK symbols on the notched reading: QPSK, the line note settles it.
+    let t = notched(line_check([0.05, 0.9, 0.8], Some(4), true, false));
+    let r = top(&f, &t);
+    assert_eq!(r.label, "QPSK", "{r:?}");
+    assert!(
+        r.evidence.iter().any(|e| e.contains("clearly QPSK")),
+        "{r:?}"
+    );
+    // Clear QPSK symbols on an X⁸ line without X⁴ lines: no confirmed PSK-8.
+    let mut t = checked_line(
+        8,
+        0.05,
+        Some(line_check([0.05, 0.9, 0.8], Some(4), true, false)),
+    );
+    t.harmonics.as_mut().unwrap().centre = Some(1800.0);
+    let r = top(&f, &t);
+    assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    assert!(
+        r.evidence
+            .iter()
+            .any(|e| e.contains("clearly QPSK, not the PSK-8")),
+        "{r:?}"
+    );
+}
+
+/// K-4: where the 8-fold symmetry changes the order (an X⁴ line, an X⁸ line read as a notched
+/// QPSK), a modulus that is not constant (a star 8-QAM / 8-APSK, or a PSK-8 through the
+/// channel) makes it a PSK-8 guess with QAM listed next to it. On a plain X⁸ line it is the
+/// line's own order and says nothing more (a rect PSK-8 at 20 samples per symbol: r₈ 0.96
+/// with rings): the line's reading stands.
+#[test]
+fn eight_fold_symbols_with_rings_list_qam() {
+    let f = feats();
+    let rings = || line_check([0.05, 0.05, 0.66], None, false, true);
+    let mut notched = checked_line(8, 0.009, Some(rings()));
+    notched.harmonics.as_mut().unwrap().centre = Some(1800.0);
+    notched.harmonics.as_mut().unwrap().order_lines = vec![crate::classify::XnLine {
+        n: 4,
+        carrier: 1800.0,
+        prominence_db: 25.0,
+        clear: true,
+    }];
+    for (what, t) in [
+        ("X⁴", checked_line(4, 0.009, Some(rings()))),
+        ("notched", notched),
+    ] {
+        let (ranked, _) = decide(&f, &t);
+        assert_eq!(ranked[0].label, "PSK-8", "{what}: {ranked:?}");
+        assert!(ranked[0].confidence <= GUESS_CAP + 1e-9, "{ranked:?}");
+        let q = ranked
+            .iter()
+            .find(|r| r.class == SignalClass::Qam)
+            .unwrap_or_else(|| panic!("{what}: a QAM alternative: {ranked:?}"));
+        assert!(q.evidence.iter().any(|e| e.contains("8-APSK")), "{q:?}");
+    }
+    let mut plain = checked_line(8, 0.009, Some(rings()));
+    plain.harmonics.as_mut().unwrap().centre = Some(1800.0);
+    let (ranked, _) = decide(&f, &plain);
+    assert_eq!(ranked[0].label, "PSK-8", "{ranked:?}");
+    assert!(ranked[0].confidence > GUESS_CAP, "{ranked:?}");
+    assert!(
+        !ranked.iter().any(|r| r.class == SignalClass::Qam),
+        "{ranked:?}"
+    );
+}
+
+/// K-1 / K-4: a track that repeats with an image line's period but whose transitions lie on a
+/// grid (an ITA-2 idling on RY at 75 Bd: runs of whole half bits) is no analog FM; the FSK
+/// reading names the keyed runs. Below [`RUN_GRID_KEYED`] the FM reading stays.
+#[test]
+fn keyed_runs_are_no_analog_fm() {
+    let f = feats();
+    let ry = |coherence: f64| Tools {
+        adp: Some(adp(Some(520.0), 0.4)),
+        aof: Some(AofSummary {
+            counts: vec![7992, 9249],
+            good_fraction: 1.0,
+            track_period: Some(super::super::TrackPeriod {
+                period_s: 0.2,
+                corr: 0.999,
+                half_corr: -0.28,
+            }),
+            run_grid: Some(super::super::RunGrid {
+                step_s: 1.0 / 150.0,
+                coherence,
+                intervals: 598,
+            }),
+            ..aof(&[1415.0, 1585.0])
+        }),
+        ..Tools::default()
+    };
+    let (ranked, _) = decide(&f, &ry(0.97));
+    assert!(
+        ranked.iter().all(|r| r.label != "Analog FM (fax-like)"),
+        "{ranked:?}"
+    );
+    assert_eq!(ranked[0].class, SignalClass::Fsk2, "{ranked:?}");
+    assert!(
+        ranked[0]
+            .evidence
+            .iter()
+            .any(|e| e.contains("periodic keying")),
+        "{ranked:?}"
+    );
+    let (ranked, _) = decide(&f, &ry(0.4));
+    assert_eq!(ranked[0].label, "Analog FM (fax-like)", "{ranked:?}");
+}
+
+/// A-3 / K-1: an MFSK's tones from X^N's regular comb of lines on AOF's tones (C4FM at 48 kHz
+/// through fading: AOF 4361 / 5458 / 6515 / 7654 Hz, X⁴ lines 1200 Hz apart): the parameters
+/// carry the exact lines and step; a comb off AOF's tones, irregular or too weak changes
+/// nothing.
+#[test]
+fn mfsk_tones_snap_to_an_xn_comb_on_them() {
+    let f = feats();
+    let line = |n: u32, carrier: f64, db: f64| crate::classify::XnLine {
+        n,
+        carrier,
+        prominence_db: db,
+        clear: false,
+    };
+    let comb = |lines: Vec<crate::classify::XnLine>| Tools {
+        adp: Some(adp(Some(4800.0), 1.0)),
+        aof: Some(AofSummary {
+            spacing: Some(1092.9),
+            ..aof(&[4361.1, 5458.1, 6515.2, 7653.6])
+        }),
+        harmonics: Some(XnSummary {
+            n_ary: None,
+            order: None,
+            carrier: None,
+            confidence: None,
+            br: None,
+            order_lines: lines,
+            ..xn(None, false)
+        }),
+        ..Tools::default()
+    };
+    let x4 = |db: f64| {
+        [7800.03, 4200.04, 6600.03, 5400.04, 3000.04]
+            .iter()
+            .map(|&c| line(4, c, db))
+            .collect::<Vec<_>>()
+    };
+    let t = comb(x4(21.0));
+    let (ranked, p) = decide(&f, &t);
+    assert_eq!(ranked[0].label, "MFSK-4", "{ranked:?}");
+    assert!((p.spacing_hz.unwrap() - 1200.0).abs() < 0.1, "{p:?}");
+    assert!(
+        (p.tones[0] - 4200.04).abs() < 1e-6 && (p.tones[3] - 7800.03).abs() < 1e-6,
+        "{p:?}"
+    );
+    assert!((p.shift_hz.unwrap() - 3600.0).abs() < 0.1, "{p:?}");
+    assert!(
+        ranked[0]
+            .evidence
+            .iter()
+            .any(|e| e.contains("regular comb of lines")),
+        "{ranked:?}"
+    );
+    // Too weak, irregular, or off AOF's tones: AOF's own tones.
+    let irregular = vec![
+        line(4, 4200.0, 21.0),
+        line(4, 5400.0, 21.0),
+        line(4, 6450.0, 21.0),
+        line(4, 7800.0, 21.0),
+    ];
+    let off = vec![
+        line(2, 3800.0, 21.0),
+        line(2, 4900.0, 21.0),
+        line(2, 6000.0, 21.0),
+        line(2, 7100.0, 21.0),
+    ];
+    for lines in [x4(10.0), irregular, off] {
+        let (_, p) = decide(&f, &comb(lines.clone()));
+        assert_eq!(p.tones, vec![4361.1, 5458.1, 6515.2, 7653.6], "{lines:?}");
+        assert_eq!(p.spacing_hz, Some(1092.9), "{lines:?}");
+    }
+}
+
+/// K-4: ADP's clock that does not fit the keyed runs is no Br of an FSK (Apply would write
+/// it): off the run grid's half steps (an RY at 75 Bd: ADP at 35.0 Bd against a grid of
+/// 1/150 s), or — a weak clock — with a quarter of the tone runs under half its symbol (AOF's
+/// blocks too long for the grid). A clock whose symbol is a whole number of grid steps (75 /
+/// 150 Bd on 1/150 s, 50 Bd on a third of its bit) stays.
+#[test]
+fn clock_off_the_keyed_runs_is_no_fsk_br() {
+    let f = feats();
+    let fsk = |br: f64, conf: f64, grid: Option<f64>, p25: Option<f64>| Tools {
+        adp: Some(adp(Some(br), conf)),
+        aof: Some(AofSummary {
+            counts: vec![9000, 9000],
+            good_fraction: 1.0,
+            run_p25_s: p25,
+            run_grid: grid.map(|g| super::super::RunGrid {
+                step_s: g,
+                coherence: 0.98,
+                intervals: 598,
+            }),
+            ..aof(&[1075.0, 1925.0])
+        }),
+        ..Tools::default()
+    };
+    for (what, t) in [
+        ("grid", fsk(35.0, 0.5, Some(1.0 / 150.0), Some(0.0145))),
+        ("runs", fsk(35.0, 0.5, None, Some(0.0119))),
+    ] {
+        let (ranked, p) = decide(&f, &t);
+        assert_eq!(ranked[0].class, SignalClass::Fsk2, "{what}: {ranked:?}");
+        assert!(
+            ranked[0].confidence <= GUESS_CAP + 1e-9,
+            "{what}: {ranked:?}"
+        );
+        assert_eq!(p.br, None, "{what}: {p:?}");
+        assert!(
+            ranked[0]
+                .evidence
+                .iter()
+                .any(|e| e.contains("keying's repetition")),
+            "{what}: {ranked:?}"
+        );
+    }
+    for t in [
+        fsk(75.0, 0.9, Some(1.0 / 150.0), Some(0.0145)),
+        fsk(150.0, 0.9, Some(1.0 / 150.0), Some(0.0145)),
+        fsk(75.0, 0.5, None, Some(0.0145)),
+        // AOF's hop quantises the runs to a third of a bit (50 Bd at 24 kHz: 6.67 ms).
+        fsk(50.0, 0.63, Some(1.0 / 150.0), Some(0.02)),
+    ] {
+        let (ranked, p) = decide(&f, &t);
+        assert!(
+            !ranked[0]
+                .evidence
+                .iter()
+                .any(|e| e.contains("keying's repetition")),
+            "{ranked:?}"
+        );
+        assert!(p.br.is_some(), "{p:?}");
+    }
+}
+
+/// K-4: a strong X² pair symmetric about the carrier off the k·Br/4 grid (a rect OQPSK at
+/// 1200 Bd whose pair is at ±600 Hz, with ADP's Br 1800: 0.333·Br) leaves the Br unsettled —
+/// no confirmed QPSK at that Br. On the grid (±0.5·Br), or on z²'s clock lines (a carrier at
+/// sr/4), it does not.
+#[test]
+fn x2_pair_off_the_br_grid_unsettles_the_br() {
+    let f = feats();
+    let t = |off_br: f64| {
+        let mut t = checked_line(4, 0.26, None);
+        let x = t.harmonics.as_mut().unwrap();
+        x.order_lines = vec![
+            crate::classify::XnLine {
+                n: 2,
+                carrier: 1800.0 - off_br * 1200.0,
+                prominence_db: 32.7,
+                clear: true,
+            },
+            crate::classify::XnLine {
+                n: 2,
+                carrier: 1800.0 + off_br * 1200.0,
+                prominence_db: 32.5,
+                clear: true,
+            },
+        ];
+        t
+    };
+    let r = top(&f, &t(0.333));
+    assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    assert!(
+        r.evidence.iter().any(|e| e.contains("off the k·Br/4 grid")),
+        "{r:?}"
+    );
+    let r = top(&f, &t(0.5));
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
+    // A rect QPSK at the right Br with its carrier at sr/4 (8000 Hz, 1200 Bd, 2000 Hz): the
+    // pair at ±0.667·Br lies on z²'s clock lines 2·Br and sr − 2·Br — no OQPSK, confirmed.
+    let mut clock = t(0.667);
+    let x = clock.harmonics.as_mut().unwrap();
+    x.carrier = Some(2000.0);
+    x.centre = Some(2000.0);
+    x.order_lines[0].carrier = 1200.0;
+    x.order_lines[0].prominence_db = 31.3;
+    x.order_lines[1].carrier = 2800.0;
+    x.order_lines[1].prominence_db = 25.8;
+    let r = top(&f, &clock);
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
+    assert!(
+        !r.evidence.iter().any(|e| e.contains("off the k·Br/4 grid")),
+        "{r:?}"
+    );
 }
