@@ -3446,3 +3446,99 @@ fn mfsk_tones_snap_to_an_xn_comb_on_them() {
         assert_eq!(p.spacing_hz, Some(1092.9), "{lines:?}");
     }
 }
+
+/// K-4: ADP's clock that does not fit the keyed runs is no Br of an FSK (Apply would write
+/// it): off the run grid's half steps (an RY at 75 Bd: ADP at 35.0 Bd against a grid of
+/// 1/150 s), or — a weak clock — with a quarter of the tone runs under half its symbol (AOF's
+/// blocks too long for the grid). A clock whose symbol is a whole number of grid steps (75 /
+/// 150 Bd on 1/150 s, 50 Bd on a third of its bit) stays.
+#[test]
+fn clock_off_the_keyed_runs_is_no_fsk_br() {
+    let f = feats();
+    let fsk = |br: f64, conf: f64, grid: Option<f64>, p25: Option<f64>| Tools {
+        adp: Some(adp(Some(br), conf)),
+        aof: Some(AofSummary {
+            counts: vec![9000, 9000],
+            good_fraction: 1.0,
+            run_p25_s: p25,
+            run_grid: grid.map(|g| super::super::RunGrid {
+                step_s: g,
+                coherence: 0.98,
+                intervals: 598,
+            }),
+            ..aof(&[1075.0, 1925.0])
+        }),
+        ..Tools::default()
+    };
+    for (what, t) in [
+        ("grid", fsk(35.0, 0.5, Some(1.0 / 150.0), Some(0.0145))),
+        ("runs", fsk(35.0, 0.5, None, Some(0.0119))),
+    ] {
+        let (ranked, p) = decide(&f, &t);
+        assert_eq!(ranked[0].class, SignalClass::Fsk2, "{what}: {ranked:?}");
+        assert!(
+            ranked[0].confidence <= GUESS_CAP + 1e-9,
+            "{what}: {ranked:?}"
+        );
+        assert_eq!(p.br, None, "{what}: {p:?}");
+        assert!(
+            ranked[0]
+                .evidence
+                .iter()
+                .any(|e| e.contains("keying's repetition")),
+            "{what}: {ranked:?}"
+        );
+    }
+    for t in [
+        fsk(75.0, 0.9, Some(1.0 / 150.0), Some(0.0145)),
+        fsk(150.0, 0.9, Some(1.0 / 150.0), Some(0.0145)),
+        fsk(75.0, 0.5, None, Some(0.0145)),
+        // AOF's hop quantises the runs to a third of a bit (50 Bd at 24 kHz: 6.67 ms).
+        fsk(50.0, 0.63, Some(1.0 / 150.0), Some(0.02)),
+    ] {
+        let (ranked, p) = decide(&f, &t);
+        assert!(
+            !ranked[0]
+                .evidence
+                .iter()
+                .any(|e| e.contains("keying's repetition")),
+            "{ranked:?}"
+        );
+        assert!(p.br.is_some(), "{p:?}");
+    }
+}
+
+/// K-4: a strong X² pair symmetric about the carrier off the k·Br/4 grid (a rect OQPSK at
+/// 1200 Bd whose pair is at ±600 Hz, with ADP's Br 1800: 0.333·Br) leaves the Br unsettled —
+/// no confirmed QPSK at that Br. On the grid (±0.5·Br) it does not.
+#[test]
+fn x2_pair_off_the_br_grid_unsettles_the_br() {
+    let f = feats();
+    let t = |off_br: f64| {
+        let mut t = checked_line(4, 0.26, None);
+        let x = t.harmonics.as_mut().unwrap();
+        x.order_lines = vec![
+            crate::classify::XnLine {
+                n: 2,
+                carrier: 1800.0 - off_br * 1200.0,
+                prominence_db: 32.7,
+                clear: true,
+            },
+            crate::classify::XnLine {
+                n: 2,
+                carrier: 1800.0 + off_br * 1200.0,
+                prominence_db: 32.5,
+                clear: true,
+            },
+        ];
+        t
+    };
+    let r = top(&f, &t(0.333));
+    assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    assert!(
+        r.evidence.iter().any(|e| e.contains("off the k·Br/4 grid")),
+        "{r:?}"
+    );
+    let r = top(&f, &t(0.5));
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
+}

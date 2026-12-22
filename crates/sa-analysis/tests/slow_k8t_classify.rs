@@ -63,8 +63,8 @@ fn slow_qpsk_band_off_the_carrier_confirms_no_band_centre() {
     assert_none(&fails);
 }
 
-/// The RTTY RY cases with a confident FSK-2 at a wrong Br (pre-existing on main ef25da5 too):
-/// kept out of the sweep, checked by [`slow_rtty_ry_75_bd_850_hz_br_bug`].
+/// The RTTY RY cases that read a confident FSK-2 at a wrong Br (on main ef25da5 too, fixed:
+/// ADP's clock off the keyed runs is no Br): checked by [`slow_rtty_ry_75_bd_850_hz_br_bug`].
 const RTTY_BR_BUG: [&str; 2] = ["seed 85035", "seed 85036"];
 
 #[test]
@@ -75,9 +75,10 @@ fn slow_rtty_ry_is_never_analog_fm() {
     )));
 }
 
-/// BUG (K-4, pre-existing): an ITA-2 RY at 75 Bd, shift 850 Hz, 30 / 40 dB reads a confident
+/// K-4 (was a bug on main): an ITA-2 RY at 75 Bd, shift 850 Hz, 30 / 40 dB read a confident
 /// FSK-2 0.67 with ADP's Br 35.0 Bd (the 7th line of the 5 Hz two-character period), which
-/// Apply to document would write.
+/// Apply to document would write. A weak clock whose symbol is over twice the tone runs' lower
+/// quartile is no Br: an FSK-2 guess without Br.
 #[test]
 fn slow_rtty_ry_75_bd_850_hz_br_bug() {
     assert_none(&run(only(
@@ -91,8 +92,8 @@ fn slow_c4fm_tone_spacing_within_3_percent() {
     assert_none(&run(c4fm_cases()));
 }
 
-/// The OQPSK cases confirmed at a wrong Br (pre-existing on main ef25da5 too): kept out of the
-/// sweep, checked by [`slow_oqpsk_rect_wrong_br_bug`].
+/// The OQPSK cases confirmed at a wrong Br (on main ef25da5 too, fixed: an X² pair off the
+/// k·Br/4 grid leaves the Br unsettled): checked by [`slow_oqpsk_rect_wrong_br_bug`].
 const OQPSK_BR_BUG: [&str; 3] = ["--seed 87009", "--seed 87010", "--seed 87014"];
 
 #[test]
@@ -105,9 +106,10 @@ fn slow_oqpsk_confirms_no_wrong_br() {
     ));
 }
 
-/// BUG (K-4, pre-existing): a rect OQPSK at 1200 Bd / 9600 Hz (15, 25 dB) and 1800 Bd /
-/// 12000 Hz (25 dB) reads QPSK 0.49–0.51, above the guess cap, with ADP's Br 1800 / 1600 Bd
-/// (neither the symbol nor the bit rate).
+/// K-4 (was a bug on main): a rect OQPSK at 1200 Bd / 9600 Hz (15, 25 dB) and 1800 Bd /
+/// 12000 Hz (25 dB) read QPSK 0.49–0.51, above the guess cap, with ADP's Br 1800 / 1600 Bd
+/// (neither the symbol nor the bit rate). Its X² pair at ± its own Br/2 is off the k·Br/4 grid
+/// of ADP's Br: the Br is not settled, a QPSK guess.
 #[test]
 fn slow_oqpsk_rect_wrong_br_bug() {
     let cases: Vec<_> = oqpsk_cases()
