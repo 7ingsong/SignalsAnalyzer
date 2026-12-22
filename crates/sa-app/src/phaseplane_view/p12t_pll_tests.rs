@@ -350,13 +350,11 @@ fn residual_carrier_status_and_raw_display_in_the_window() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
-/// Found while testing the residual carrier's status line (U-36, not P-12; the status bar
-/// code is main's): the PhasePlane status details show when the pointer rests on the status
-/// bar beside its texts, but not on the texts themselves (`F = …`, the file name): the
-/// labels are selectable, so they take the hover from the bar's response. Expected: the
-/// details show over the `F = …` text too.
+/// Found while testing the residual carrier's status line (U-36, not P-12): the PhasePlane
+/// status details show when the pointer rests on the status bar beside its texts and on the
+/// texts themselves (`F = …`, the file name). The labels used to be selectable, which took
+/// the hover from the bar's response, so the details did not show over the texts.
 #[test]
-#[ignore = "BUG (U-36): the PhasePlane status details do not show while the pointer is on the status bar's text labels"]
 fn status_details_show_over_the_status_text() {
     let s = residual_record(0.1);
     let (mut w, ctx, t, texts) = residual_window(&s, false);

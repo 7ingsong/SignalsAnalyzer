@@ -13,9 +13,10 @@
 //! `every_path_of_the_window_holds_the_carrier` checks Slow / Medium after 2400 symbols, Quick
 //! / Hard after the acquisition window, the Carrier field and false locks (passes);
 //! `quick_and_hard_hold_the_carrier_after_2400_symbols_on_every_path` is P-12's 2400-symbol
-//! check for Quick / Hard and fails (BUG, the same on main: with no lock and no AFC line
-//! their acquisition keeps the full width and gain for up to 16 384 symbols and wanders
-//! 10…45 Hz on seeds 2 and 3, also on Run segment).
+//! check for Quick / Hard (it used to fail: with no lock and no AFC line their acquisition
+//! kept the full width and gain for up to 16 384 symbols and wandered 10…45 Hz on seeds 2 and
+//! 3, also on Run segment; it passes since the acquisition with the AFC on but without a line
+//! follows the running S/N, `SymbolSync::carrier_ki`).
 
 use super::*;
 use crate::ui_kit::harness::Harness;
@@ -339,13 +340,12 @@ fn every_path_of_the_window_holds_the_carrier() {
     assert!(f.base.is_empty(), "{}", f.base.join("\n"));
 }
 
-/// BUG (P-12: Quick / Hard within 6 Hz after the first 2400 symbols; the same on main): on
-/// seed 3 Quick wanders 12.7 Hz on every path from the entered carrier, and on a Run segment
-/// (3…11 s) Quick / Hard 12.4 / 10.7 Hz (seed 2) and 44.8 / 43.2 Hz (seed 3) — inside the
-/// acquisition window, with no AFC line.
-// Coordinator decision (task H): documented limitation, the same on main.
+/// P-12: Quick / Hard within 6 Hz after the first 2400 symbols on every path. It failed
+/// before the acquisition with the AFC on but without a line got the running-S/N gain
+/// schedule: on seed 3 Quick wandered 12.7 Hz on every path from the entered carrier, and on
+/// a Run segment (3…11 s) Quick / Hard 12.4 / 10.7 Hz (seed 2) and 44.8 / 43.2 Hz (seed 3) —
+/// inside the acquisition window, with no AFC line.
 #[test]
-#[ignore = "known limitation (P-12): no AFC line → full-gain acquisition; see CHANGELOG"]
 fn quick_and_hard_hold_the_carrier_after_2400_symbols_on_every_path() {
     let f = every_path();
     assert!(f.strict.is_empty(), "{}", f.strict.join("\n"));
