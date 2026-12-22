@@ -510,7 +510,12 @@ pub fn compare_entries(a: &Entry, b: &Entry, sort: ListSort) -> std::cmp::Orderi
     b.is_dir.cmp(&a.is_dir).then_with(|| match sort.key {
         SortKey::Name => dir(by_name(a, b)),
         SortKey::Type => {
-            dir(a.kind.to_lowercase().cmp(&b.kind.to_lowercase())).then_with(|| by_name(a, b))
+            // Case-insensitive without allocating (this runs O(n log n) times).
+            let (ka, kb) = (
+                a.kind.chars().flat_map(char::to_lowercase),
+                b.kind.chars().flat_map(char::to_lowercase),
+            );
+            dir(ka.cmp(kb)).then_with(|| by_name(a, b))
         }
         SortKey::Size if a.is_dir => by_name(a, b),
         SortKey::Size => dir(a.size.cmp(&b.size)).then_with(|| by_name(a, b)),
@@ -692,6 +697,8 @@ pub struct Explorer {
     pub recent: crate::recent::RecentFiles,
     /// Scroll the list to the selected row once.
     scroll_to_selected: bool,
+    /// The rows (indices into the shown rows) painted in the last frame (tests).
+    painted_rows: std::ops::Range<usize>,
     /// SigMF picker of the selected file: (recording of an archive, channel), 0-based.
     pub sigmf_pick: (usize, u16),
     /// The last choice came from Segment… (U-7).
@@ -755,6 +762,7 @@ impl Explorer {
             persist,
             recent: crate::recent::RecentFiles::default(),
             scroll_to_selected: false,
+            painted_rows: 0..0,
             sigmf_pick: (0, 0),
             segment_requested: false,
             options_message: None,
@@ -1339,17 +1347,6 @@ impl Explorer {
 
     fn file_list(&mut self, ui: &mut egui::Ui, height: f32) -> Option<ExplorerAction> {
         let mut action = None;
-        self.update_rows();
-        let entries = Arc::clone(&self.entries);
-        let idx = Arc::clone(&self.filtered);
-        let rows: Vec<&Entry> = idx.iter().map(|&i| &entries[i]).collect();
-        // Fast search: the first match becomes the selection.
-        if !self.search.trim().is_empty()
-            && !rows.iter().any(|e| Some(&e.path) == self.selected.as_ref())
-            && let Some(first) = rows.iter().find(|e| !e.is_dir && !e.special)
-        {
-            self.select(first.path.clone());
-        }
         let row_h = 18.0;
         let w = ui.available_width();
         let cols = [w - 300.0, 90.0, 90.0, 110.0];
@@ -1402,8 +1399,21 @@ impl Explorer {
             }
             x += cw;
         }
+        // The header is handled before the rows are built, so a click re-sorts them in this
+        // frame and the scroll to the selection uses the new order.
         if let Some(k) = clicked {
             self.click_header(k);
+        }
+        self.update_rows();
+        let entries = Arc::clone(&self.entries);
+        let idx = Arc::clone(&self.filtered);
+        let rows: Vec<&Entry> = idx.iter().map(|&i| &entries[i]).collect();
+        // Fast search: the first match in the shown order becomes the selection.
+        if !self.search.trim().is_empty()
+            && !rows.iter().any(|e| Some(&e.path) == self.selected.as_ref())
+            && let Some(first) = rows.iter().find(|e| !e.is_dir && !e.special)
+        {
+            self.select(first.path.clone());
         }
         let mut hovered_now = None;
         let mut enter_dir = None;
@@ -1422,10 +1432,13 @@ impl Explorer {
                     .iter()
                     .position(|e| Some(&e.path) == self.selected.as_ref())
             {
-                sa = sa.vertical_scroll_offset((i as f32 * row_h - 3.0 * row_h).max(0.0));
+                // `show_rows` places the rows one row height plus the item spacing apart.
+                let stride = row_h + ui.spacing().item_spacing.y;
+                sa = sa.vertical_scroll_offset((i as f32 - 3.0).max(0.0) * stride);
                 self.scroll_to_selected = false;
             }
             sa.show_rows(ui, row_h, rows.len(), |ui, range| {
+                self.painted_rows = range.clone();
                 for e in &rows[range] {
                     let sel = if at_pc {
                         Some(&e.path) == self.pc_selected.as_ref()
@@ -3002,6 +3015,62 @@ mod tests {
         );
         // Name descending then Date: Date's own first direction, not the previous one.
         assert!(n.clicked(Name).clicked(Date).descending);
+    }
+
+    /// U-40 review: a header click scrolls to the selection in the new order in the same
+    /// frame (it used the old row index, so the file ended off-screen in a long folder).
+    #[test]
+    fn u40_header_click_scrolls_to_the_selection_in_the_new_order() {
+        let d = tmp("u40scroll");
+        let now = SystemTime::now();
+        for k in 0..200u64 {
+            let p = d.join(format!("f{k:03}.cu8"));
+            std::fs::write(&p, [0u8; 16]).unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            // f199 newest: Date ▼ is the reverse of the name order.
+            f.set_modified(now - Duration::from_secs(1000 - k)).unwrap();
+        }
+        let mut ex = Explorer::new(false);
+        let mut h = crate::ui_kit::harness::Harness::new();
+        crate::tour::set_active(&h.ctx, true);
+        ex.show();
+        ex.go(d.clone());
+        let t0 = Instant::now();
+        loop {
+            h.frame(Vec::new(), &mut |ui| {
+                let _ = ex.ui(ui.ctx());
+            });
+            if !ex.busy() {
+                break;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(20), "listing");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let visible = |ex: &mut Explorer, name: &str| {
+            let i = ex.shown_names().iter().position(|n| n == name).unwrap();
+            (ex.painted_rows.contains(&i), i, ex.painted_rows.clone())
+        };
+        ex.select(d.join("f005.cu8"));
+        assert!(visible(&mut ex, "f005.cu8").0, "near the top by Name");
+        assert!(ex.painted_rows.len() < 150, "the list scrolls");
+        for (key, row) in [(SortKey::Date, 194), (SortKey::Date, 5), (SortKey::Size, 5)] {
+            let r = crate::tour::find_anchor(&h.ctx, header_anchor(key), None).expect("header");
+            h.click(r.center(), egui::PointerButton::Primary, &mut |ui| {
+                let _ = ex.ui(ui.ctx());
+            });
+            let (shown, i, range) = visible(&mut ex, "f005.cu8");
+            assert_eq!(i, row, "{key:?}");
+            assert!(
+                shown,
+                "{key:?}: row {i} painted after the click ({range:?})"
+            );
+            h.frame(Vec::new(), &mut |ui| {
+                let _ = ex.ui(ui.ctx());
+            });
+            let (shown, _, range) = visible(&mut ex, "f005.cu8");
+            assert!(shown, "{key:?}: row {i} still painted ({range:?})");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// U-40 on a real folder through the window: clicks on the headers re-sort the rows (the

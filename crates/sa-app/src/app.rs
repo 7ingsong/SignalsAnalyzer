@@ -163,6 +163,24 @@ mod u39t_tester_tests;
 /// U-40: the explorer's list order is taken from and written back to the settings.
 #[cfg(test)]
 mod u40_tests;
+
+// Tests: the settings the next app on this thread starts with (as if read from settings.json,
+// which tests never read nor write).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_START_SETTINGS: std::cell::RefCell<Option<crate::settings::Settings>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The settings of a run that does not read settings.json (screenshots, tests): the defaults,
+/// or in tests the ones set in [`TEST_START_SETTINGS`].
+fn start_settings_without_file() -> crate::settings::Settings {
+    #[cfg(test)]
+    if let Some(s) = TEST_START_SETTINGS.with(|t| t.borrow_mut().take()) {
+        return s;
+    }
+    crate::settings::Settings::default()
+}
 #[cfg(all(test, unix))]
 mod u7_tests;
 #[cfg(test)]
@@ -807,7 +825,7 @@ impl SaApp {
         let settings = if app.persist_settings {
             crate::settings::Settings::load()
         } else {
-            crate::settings::Settings::default()
+            start_settings_without_file()
         };
         app.mdi.open_maximized = settings.new_windows_maximized && !opts.new_windows_cascaded;
         app.file_colors_on = settings.file_colors;

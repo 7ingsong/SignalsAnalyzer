@@ -66,7 +66,8 @@ multi-gigabyte recordings preview at once. The last folder is remembered.
 latest recording is at the top after one click on Date; Name and Type start A → Z. Folders
 always stay above the files; equal values are ordered by name, and files without a date go
 last. The search and the Signals / All files filter work on the sorted list, the selected file
-stays selected, and the arrow keys follow the order shown. The order is remembered between
+stays selected, the arrow keys follow the order shown, and the fast search selects the first
+match in that order (under Date ▼ the newest matching file). The order is remembered between
 runs (default: Name ascending). The **This PC** level lists the volumes in the system's order.
 
 **Drives ▾** (next to ⬅ ⬆, GitHub #41) lists the drives and volumes of the computer — on
