@@ -3,14 +3,15 @@
 //! - carrier-dominated PSKs (QPSK / 8-PSK with 50 / 60 % of the power in the carrier, Es/N0
 //!   6 / 8 / 10 / 14 dB, seeds 57…60, on the carrier and 25 Hz off, every speed, with and
 //!   without the equalizer; and QPSK / 8-PSK 60 % at 10 dB with a gap of 0.6 / 1 / 2 s at 3 s):
-//!   the release of the carrier-dominated state after an unmodulated preamble cleans none
-//!   that main does not (main (baada8f): QPSK 50 % 60 of 256 runs, 8-PSK 50 % 23,
-//!   QPSK 60 % 2, 8-PSK 60 % 0 — a 50 % carrier at a low S/N reads under 40 %; the gaps none).
-//!   Without the preamble test the release cleaned 24 more and 3 gap runs;
+//!   the release of the carrier-dominated state after an unmodulated preamble cleans exactly
+//!   the runs main (baada8f) cleans (`MAIN_CLEANED`: QPSK 50 % 60 of 256 runs, 8-PSK 50 %
+//!   23, QPSK 60 % 2, 8-PSK 60 % 0 — a 50 % carrier at a low S/N reads under 40 %; the gaps
+//!   none). Without the preamble test the release cleaned 24 more and 3 gap runs;
 //! - 8-PSK at Es/N0 14 dB with 5 / 7 / 10 / 15 % in a residual carrier drifting −5 / +4 / +5 /
 //!   +6 Hz/s from 10 Hz off, Hard, seeds 47…51, with and without the equalizer: at most 11 of
 //!   the 160 runs more than 6 Hz off after 1.5 s (main 80; the piecewise AFC alone 37 with 10
-//!   runs main follows lost), and every 10 % run at ±5 Hz/s followed.
+//!   runs main follows lost), none of the runs main follows (`MAIN_FOLLOWED`) lost, and
+//!   every 10 % run at ±5 Hz/s followed.
 
 mod ht_common;
 mod p12t_common;
@@ -18,15 +19,197 @@ mod p12t_common;
 use ht_common::Mod;
 use p12t_common::{DominatedRun, DriftRun, dominated_removals, drift_sweep};
 use sa_analysis::phaseplane::PllSpeed;
+use std::collections::BTreeSet;
+
+/// The runs of `slow_carrier_dominated_psks_are_not_cleaned` (no gap) whose residual carrier
+/// main (baada8f) removes, as `dominated_removals` names them.
+const MAIN_CLEANED: &[&str] = &[
+    "8-PSK 0.5 10 dB seed 58 0 Hz Fast eq true",
+    "8-PSK 0.5 10 dB seed 58 0 Hz Hard eq true",
+    "8-PSK 0.5 10 dB seed 59 0 Hz Fast eq true",
+    "8-PSK 0.5 10 dB seed 60 0 Hz Hard eq true",
+    "8-PSK 0.5 10 dB seed 60 0 Hz Medium eq true",
+    "8-PSK 0.5 14 dB seed 57 25 Hz Hard eq true",
+    "8-PSK 0.5 14 dB seed 59 0 Hz Fast eq true",
+    "8-PSK 0.5 14 dB seed 59 25 Hz Hard eq true",
+    "8-PSK 0.5 14 dB seed 60 25 Hz Fast eq true",
+    "8-PSK 0.5 6 dB seed 57 0 Hz Fast eq true",
+    "8-PSK 0.5 6 dB seed 57 0 Hz Hard eq true",
+    "8-PSK 0.5 6 dB seed 57 0 Hz Medium eq true",
+    "8-PSK 0.5 6 dB seed 58 0 Hz Fast eq true",
+    "8-PSK 0.5 6 dB seed 59 0 Hz Fast eq true",
+    "8-PSK 0.5 6 dB seed 60 0 Hz Fast eq true",
+    "8-PSK 0.5 6 dB seed 60 0 Hz Hard eq true",
+    "8-PSK 0.5 6 dB seed 60 0 Hz Medium eq true",
+    "8-PSK 0.5 8 dB seed 57 0 Hz Fast eq true",
+    "8-PSK 0.5 8 dB seed 58 0 Hz Fast eq true",
+    "8-PSK 0.5 8 dB seed 59 0 Hz Fast eq true",
+    "8-PSK 0.5 8 dB seed 59 0 Hz Hard eq true",
+    "8-PSK 0.5 8 dB seed 60 0 Hz Fast eq true",
+    "8-PSK 0.5 8 dB seed 60 0 Hz Hard eq true",
+    "QPSK 0.5 10 dB seed 57 0 Hz Hard eq true",
+    "QPSK 0.5 10 dB seed 57 25 Hz Fast eq true",
+    "QPSK 0.5 10 dB seed 57 25 Hz Hard eq false",
+    "QPSK 0.5 10 dB seed 57 25 Hz Hard eq true",
+    "QPSK 0.5 10 dB seed 58 0 Hz Fast eq false",
+    "QPSK 0.5 10 dB seed 58 25 Hz Fast eq false",
+    "QPSK 0.5 10 dB seed 58 25 Hz Hard eq false",
+    "QPSK 0.5 10 dB seed 58 25 Hz Hard eq true",
+    "QPSK 0.5 10 dB seed 59 0 Hz Fast eq true",
+    "QPSK 0.5 10 dB seed 59 0 Hz Hard eq false",
+    "QPSK 0.5 10 dB seed 59 0 Hz Hard eq true",
+    "QPSK 0.5 10 dB seed 60 25 Hz Hard eq false",
+    "QPSK 0.5 14 dB seed 57 0 Hz Hard eq true",
+    "QPSK 0.5 14 dB seed 58 25 Hz Hard eq false",
+    "QPSK 0.5 14 dB seed 59 0 Hz Fast eq true",
+    "QPSK 0.5 14 dB seed 60 0 Hz Hard eq false",
+    "QPSK 0.5 6 dB seed 57 0 Hz Fast eq false",
+    "QPSK 0.5 6 dB seed 57 0 Hz Hard eq false",
+    "QPSK 0.5 6 dB seed 57 0 Hz Hard eq true",
+    "QPSK 0.5 6 dB seed 57 25 Hz Fast eq false",
+    "QPSK 0.5 6 dB seed 57 25 Hz Hard eq false",
+    "QPSK 0.5 6 dB seed 57 25 Hz Hard eq true",
+    "QPSK 0.5 6 dB seed 57 25 Hz Medium eq false",
+    "QPSK 0.5 6 dB seed 58 0 Hz Fast eq false",
+    "QPSK 0.5 6 dB seed 58 0 Hz Hard eq false",
+    "QPSK 0.5 6 dB seed 58 0 Hz Hard eq true",
+    "QPSK 0.5 6 dB seed 58 0 Hz Medium eq false",
+    "QPSK 0.5 6 dB seed 58 25 Hz Fast eq true",
+    "QPSK 0.5 6 dB seed 58 25 Hz Hard eq false",
+    "QPSK 0.5 6 dB seed 58 25 Hz Hard eq true",
+    "QPSK 0.5 6 dB seed 58 25 Hz Medium eq true",
+    "QPSK 0.5 6 dB seed 59 0 Hz Hard eq false",
+    "QPSK 0.5 6 dB seed 59 25 Hz Fast eq false",
+    "QPSK 0.5 6 dB seed 59 25 Hz Fast eq true",
+    "QPSK 0.5 6 dB seed 59 25 Hz Hard eq false",
+    "QPSK 0.5 6 dB seed 60 0 Hz Fast eq false",
+    "QPSK 0.5 6 dB seed 60 0 Hz Fast eq true",
+    "QPSK 0.5 6 dB seed 60 0 Hz Hard eq false",
+    "QPSK 0.5 6 dB seed 60 25 Hz Fast eq false",
+    "QPSK 0.5 6 dB seed 60 25 Hz Fast eq true",
+    "QPSK 0.5 6 dB seed 60 25 Hz Hard eq false",
+    "QPSK 0.5 6 dB seed 60 25 Hz Hard eq true",
+    "QPSK 0.5 6 dB seed 60 25 Hz Medium eq false",
+    "QPSK 0.5 8 dB seed 57 0 Hz Hard eq false",
+    "QPSK 0.5 8 dB seed 57 0 Hz Hard eq true",
+    "QPSK 0.5 8 dB seed 57 25 Hz Fast eq false",
+    "QPSK 0.5 8 dB seed 57 25 Hz Fast eq true",
+    "QPSK 0.5 8 dB seed 57 25 Hz Hard eq false",
+    "QPSK 0.5 8 dB seed 58 0 Hz Hard eq false",
+    "QPSK 0.5 8 dB seed 58 0 Hz Hard eq true",
+    "QPSK 0.5 8 dB seed 58 0 Hz Medium eq false",
+    "QPSK 0.5 8 dB seed 58 25 Hz Fast eq true",
+    "QPSK 0.5 8 dB seed 58 25 Hz Hard eq false",
+    "QPSK 0.5 8 dB seed 59 0 Hz Fast eq false",
+    "QPSK 0.5 8 dB seed 59 0 Hz Hard eq false",
+    "QPSK 0.5 8 dB seed 59 0 Hz Hard eq true",
+    "QPSK 0.5 8 dB seed 60 0 Hz Hard eq false",
+    "QPSK 0.5 8 dB seed 60 0 Hz Hard eq true",
+    "QPSK 0.5 8 dB seed 60 25 Hz Fast eq false",
+    "QPSK 0.5 8 dB seed 60 25 Hz Hard eq false",
+    "QPSK 0.6 6 dB seed 57 0 Hz Hard eq true",
+    "QPSK 0.6 8 dB seed 57 0 Hz Hard eq true",
+];
+
+/// The runs of `slow_drifting_residual_carriers` main (baada8f) follows (within 6 Hz after
+/// 1.5 s), as `drift_sweep` names them.
+const MAIN_FOLLOWED: &[&str] = &[
+    "8-PSK 0.05 +4 Hz/s seed 47 eq false",
+    "8-PSK 0.05 +4 Hz/s seed 47 eq true",
+    "8-PSK 0.05 +4 Hz/s seed 48 eq false",
+    "8-PSK 0.05 +4 Hz/s seed 48 eq true",
+    "8-PSK 0.05 +4 Hz/s seed 49 eq false",
+    "8-PSK 0.05 +4 Hz/s seed 49 eq true",
+    "8-PSK 0.05 +4 Hz/s seed 50 eq false",
+    "8-PSK 0.05 +4 Hz/s seed 50 eq true",
+    "8-PSK 0.05 +4 Hz/s seed 51 eq false",
+    "8-PSK 0.05 +4 Hz/s seed 51 eq true",
+    "8-PSK 0.05 +5 Hz/s seed 48 eq true",
+    "8-PSK 0.05 +5 Hz/s seed 49 eq true",
+    "8-PSK 0.05 +5 Hz/s seed 50 eq false",
+    "8-PSK 0.05 +5 Hz/s seed 50 eq true",
+    "8-PSK 0.05 +6 Hz/s seed 47 eq true",
+    "8-PSK 0.05 +6 Hz/s seed 48 eq true",
+    "8-PSK 0.05 +6 Hz/s seed 49 eq true",
+    "8-PSK 0.05 +6 Hz/s seed 50 eq true",
+    "8-PSK 0.05 +6 Hz/s seed 51 eq true",
+    "8-PSK 0.05 -5 Hz/s seed 47 eq false",
+    "8-PSK 0.05 -5 Hz/s seed 47 eq true",
+    "8-PSK 0.05 -5 Hz/s seed 48 eq false",
+    "8-PSK 0.05 -5 Hz/s seed 48 eq true",
+    "8-PSK 0.05 -5 Hz/s seed 49 eq false",
+    "8-PSK 0.05 -5 Hz/s seed 49 eq true",
+    "8-PSK 0.05 -5 Hz/s seed 50 eq false",
+    "8-PSK 0.05 -5 Hz/s seed 50 eq true",
+    "8-PSK 0.05 -5 Hz/s seed 51 eq false",
+    "8-PSK 0.05 -5 Hz/s seed 51 eq true",
+    "8-PSK 0.07 +4 Hz/s seed 48 eq true",
+    "8-PSK 0.07 +4 Hz/s seed 49 eq false",
+    "8-PSK 0.07 +4 Hz/s seed 49 eq true",
+    "8-PSK 0.07 +4 Hz/s seed 50 eq false",
+    "8-PSK 0.07 +4 Hz/s seed 50 eq true",
+    "8-PSK 0.07 +4 Hz/s seed 51 eq false",
+    "8-PSK 0.07 +4 Hz/s seed 51 eq true",
+    "8-PSK 0.07 +5 Hz/s seed 48 eq true",
+    "8-PSK 0.07 +5 Hz/s seed 49 eq true",
+    "8-PSK 0.07 +5 Hz/s seed 50 eq false",
+    "8-PSK 0.07 +5 Hz/s seed 50 eq true",
+    "8-PSK 0.07 +5 Hz/s seed 51 eq true",
+    "8-PSK 0.07 +6 Hz/s seed 47 eq true",
+    "8-PSK 0.07 +6 Hz/s seed 48 eq true",
+    "8-PSK 0.07 +6 Hz/s seed 49 eq true",
+    "8-PSK 0.07 +6 Hz/s seed 51 eq true",
+    "8-PSK 0.07 -5 Hz/s seed 47 eq false",
+    "8-PSK 0.07 -5 Hz/s seed 47 eq true",
+    "8-PSK 0.07 -5 Hz/s seed 48 eq false",
+    "8-PSK 0.07 -5 Hz/s seed 48 eq true",
+    "8-PSK 0.07 -5 Hz/s seed 49 eq true",
+    "8-PSK 0.07 -5 Hz/s seed 50 eq false",
+    "8-PSK 0.07 -5 Hz/s seed 50 eq true",
+    "8-PSK 0.07 -5 Hz/s seed 51 eq false",
+    "8-PSK 0.07 -5 Hz/s seed 51 eq true",
+    "8-PSK 0.1 +4 Hz/s seed 47 eq true",
+    "8-PSK 0.1 +4 Hz/s seed 48 eq true",
+    "8-PSK 0.1 +4 Hz/s seed 49 eq true",
+    "8-PSK 0.1 +5 Hz/s seed 48 eq true",
+    "8-PSK 0.1 +5 Hz/s seed 49 eq true",
+    "8-PSK 0.1 +6 Hz/s seed 48 eq true",
+    "8-PSK 0.1 +6 Hz/s seed 49 eq true",
+    "8-PSK 0.1 -5 Hz/s seed 47 eq false",
+    "8-PSK 0.1 -5 Hz/s seed 48 eq false",
+    "8-PSK 0.1 -5 Hz/s seed 48 eq true",
+    "8-PSK 0.1 -5 Hz/s seed 49 eq false",
+    "8-PSK 0.1 -5 Hz/s seed 50 eq false",
+    "8-PSK 0.1 -5 Hz/s seed 50 eq true",
+    "8-PSK 0.1 -5 Hz/s seed 51 eq false",
+    "8-PSK 0.1 -5 Hz/s seed 51 eq true",
+    "8-PSK 0.15 +4 Hz/s seed 47 eq true",
+    "8-PSK 0.15 +4 Hz/s seed 48 eq true",
+    "8-PSK 0.15 +5 Hz/s seed 48 eq true",
+    "8-PSK 0.15 -5 Hz/s seed 47 eq false",
+    "8-PSK 0.15 -5 Hz/s seed 47 eq true",
+    "8-PSK 0.15 -5 Hz/s seed 48 eq false",
+    "8-PSK 0.15 -5 Hz/s seed 48 eq true",
+    "8-PSK 0.15 -5 Hz/s seed 49 eq false",
+    "8-PSK 0.15 -5 Hz/s seed 49 eq true",
+    "8-PSK 0.15 -5 Hz/s seed 50 eq false",
+    "8-PSK 0.15 -5 Hz/s seed 51 eq false",
+];
+
+/// The run name of a sweep line (before its `:`).
+fn id(line: &str) -> &str {
+    line.split(':').next().unwrap_or(line)
+}
 
 #[test]
 fn slow_carrier_dominated_psks_are_not_cleaned() {
     let mut fails = Vec::new();
-    for (m, resid, main) in [
-        (Mod::Qpsk, 0.5, 60),
-        (Mod::Psk8, 0.5, 23),
-        (Mod::Qpsk, 0.6, 2),
-        (Mod::Psk8, 0.6, 0),
+    let mut cleaned = BTreeSet::new();
+    for (m, resid) in [
+        (Mod::Qpsk, 0.5),
+        (Mod::Psk8, 0.5),
+        (Mod::Qpsk, 0.6),
+        (Mod::Psk8, 0.6),
     ] {
         let mut runs: Vec<DominatedRun> = Vec::new();
         for esn0 in [6.0, 8.0, 10.0, 14.0] {
@@ -45,19 +228,23 @@ fn slow_carrier_dominated_psks_are_not_cleaned() {
             println!("{l}");
         }
         println!(
-            "{} {resid}: {} of {} removed (main {main})",
+            "{} {resid}: {} of {} removed",
             m.name(),
             got.len(),
             runs.len()
         );
-        if got.len() > main {
-            fails.push(format!(
-                "{} {resid}: {} removed, main {main}",
-                m.name(),
-                got.len()
-            ));
-        }
+        cleaned.extend(got.iter().map(|l| id(l).to_string()));
     }
+    let main: BTreeSet<String> = MAIN_CLEANED.iter().map(|s| s.to_string()).collect();
+    fails.extend(
+        cleaned
+            .difference(&main)
+            .map(|r| format!("cleaned, main does not: {r}")),
+    );
+    fails.extend(
+        main.difference(&cleaned)
+            .map(|r| format!("main cleans, not cleaned: {r}")),
+    );
     for gap in [0.6, 1.0, 2.0] {
         let mut runs: Vec<DominatedRun> = Vec::new();
         for m in [Mod::Qpsk, Mod::Psk8] {
@@ -97,6 +284,14 @@ fn slow_drifting_residual_carriers() {
         .filter(|l| l.starts_with("8-PSK 0.1 -5 ") || l.starts_with("8-PSK 0.1 +5 "))
         .collect();
     assert!(must.is_empty(), "10 % at ±5 Hz/s lost:\n{must:?}");
+    let lost_main: Vec<&String> = fails
+        .iter()
+        .filter(|l| MAIN_FOLLOWED.contains(&id(l)))
+        .collect();
+    assert!(
+        lost_main.is_empty(),
+        "runs main follows lost:\n{lost_main:?}"
+    );
     assert!(
         fails.len() <= 11,
         "{} of {} runs lost (at most 11):\n{}",

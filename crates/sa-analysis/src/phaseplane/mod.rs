@@ -1942,7 +1942,9 @@ impl ResidualMean {
     }
 
     /// Start over (the carrier's phase or frequency jumped: the mean would be at the wrong
-    /// phase), keeping what was seen.
+    /// phase), keeping what was seen. `warm_at` goes back to [`RESIDUAL_SYMBOLS`]: the AFC
+    /// path that set the loops from a drifting residual carrier sets it again
+    /// ([`Self::found_by_afc`], right after this restart in `SymbolSync::run_afc`).
     fn restart(&mut self) {
         *self = ResidualMean {
             seen: self.seen,
@@ -2334,7 +2336,9 @@ impl SymbolSync {
         self.locked_once = false;
         self.acq_from = self.count;
         self.uncap();
-        // The AFC runs again: until it takes a line the carrier is not known.
+        // The AFC runs again: until it takes a line the carrier is not known (nor from the
+        // piecewise removal of a drifting residual carrier, which `carrier_ki` reads).
+        self.afc_tracked = false;
         if std::mem::take(&mut self.afc_line) {
             self.carrier_gains();
         }
@@ -3383,7 +3387,12 @@ impl SymbolSync {
         // loop has confirmed one: a drifting carrier the loop lost (a slip turns the mean away
         // from the removed one), which neither the old carrier nor the X^M lines of the whole
         // block (smeared by the drift) confirm. Not on a gap's or a fade's block, never a comb
-        // alias of the tracked or the previous carrier.
+        // alias of the tracked or the previous carrier. No [`modulated_line_share`] test: it
+        // removes one steady tone over the block, which a drifting carrier survives (the test
+        // would read the PSK's line as a tone's), and the tracked path already is that test
+        // with the tone followed: its line is measured with the tone removed piecewise and
+        // taken only at the tone's carrier, and a tone alone (a CW, also a drifting one)
+        // leaves no X^M line there once removed.
         if self.afc_tracked && resid_saved.seen && !self.eq_fade.dropped() {
             let step = br / mf;
             let alias = |a: f64| {
