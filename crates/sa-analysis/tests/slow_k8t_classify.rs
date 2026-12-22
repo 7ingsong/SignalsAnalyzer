@@ -119,3 +119,37 @@ fn slow_oqpsk_rect_wrong_br_bug() {
     assert_eq!(cases.len(), OQPSK_BR_BUG.len());
     assert_none(&sweep(cases));
 }
+
+/// K-4 regression (developer): a clean rect QPSK at the right Br with its carrier at sr/4 and
+/// a non-integer number of samples per symbol has a strong X² pair on the clock lines of z²
+/// (2·Br and sr − 2·Br: ±0.667·Br about the carrier at 8000 Hz / 1200 Bd / 2000 Hz). It is
+/// the clock's, not an OQPSK's: the QPSK stays confirmed (it read a guess, 0.36–0.38, while
+/// the neighbouring carriers read 0.77–0.78).
+#[test]
+fn slow_rect_qpsk_at_sr_quarter_stays_confirmed() {
+    let mut cases: Vec<Case> = Vec::new();
+    for (sr, br, fc, snr, seed) in [
+        (8000.0, 1200.0, 2000.0, 30.0, 1u64),
+        (12000.0, 1800.0, 3000.0, 15.0, 2),
+        (12000.0, 1800.0, 3000.0, 30.0, 1),
+        (16000.0, 2400.0, 4000.0, 40.0, 1),
+        (8000.0, 1200.0, 2600.0, 25.0, 1),
+    ] {
+        let spec = format!(
+            "qpsk --pulse rect --sr {sr} --baud {br} --freq {fc} --snr {snr} --seed {seed} --dur 4"
+        );
+        let t = Truth::psk(4, br, fc);
+        cases.push((
+            spec.clone(),
+            mk(&spec),
+            Box::new(move |r| {
+                let mut v = psk_checks(&t, r);
+                if !(r.label == "QPSK" && confident(r.confidence)) {
+                    v.push(format!("not confirmed ({:.2})", r.confidence));
+                }
+                v
+            }),
+        ));
+    }
+    assert_none(&run(cases));
+}

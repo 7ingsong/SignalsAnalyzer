@@ -2621,9 +2621,17 @@ fn unsettled_line(
     // Only a pair within ±0.75·Br of at least X2_PAIR_UNSETTLE_DB (the OQPSK pairs: 0.33–0.56
     // × ADP's Br, 32–35 dB; a clean rect QPSK at 300 Bd has folded X² lines of 17 dB at
     // ±2.8·Br).
+    // A pair whose two lines both lie on clock lines of z² (k·Br, also folded at the sample
+    // rate) is the clock's, not an OQPSK's: a rect QPSK with its carrier at sr/4 and a
+    // non-integer number of samples per symbol (8000 Hz, 1200 Bd, 2000 Hz: X² lines at
+    // 2·Br and sr − 2·Br, ±0.667·Br about the carrier, 31 / 26 dB).
+    let sr = f.sample_rate;
     if n >= 4
         && let Some((off, lo, hi)) = x2_pair(x, fc, br, X2_PAIR_UNSETTLE_DB, |q| {
-            q <= 4.0 * X2_PAIR_UNSETTLE_MAX_BR && (q - q.round()).abs() / 4.0 > X2_PAIR_GRID_TOL_BR
+            let d = q * br / 4.0;
+            q <= 4.0 * X2_PAIR_UNSETTLE_MAX_BR
+                && (q - q.round()).abs() / 4.0 > X2_PAIR_GRID_TOL_BR
+                && !(z2_clock_line(2.0 * (fc - d), br, sr) && z2_clock_line(2.0 * (fc + d), br, sr))
         })
     {
         out.push(format!(
@@ -3006,6 +3014,19 @@ fn line_boost_ok(f: &Features, x: &super::XnSummary, t: &Tools) -> bool {
     .is_none()
 }
 
+/// `fz`, a frequency of `z²` in `[0, sr)`, lies on a low clock line `k·Br` (1 ≤ k ≤ 4) or
+/// on its image `sr − k·Br`, within [`ORDER_LINE_TOL_BR`] × Br. Higher harmonics or further
+/// folds are not taken: with them nearly any frequency is a clock line (an OQPSK's X² line at
+/// 3000 Hz is 7 × 1800 − 9600).
+fn z2_clock_line(fz: f64, br: f64, sr: f64) -> bool {
+    let fz = fz.rem_euclid(sr);
+    (1..=4).any(|k| {
+        let kb = f64::from(k) * br;
+        (fz - kb).abs() <= ORDER_LINE_TOL_BR * br
+            || (fz - (sr - kb)).abs() <= ORDER_LINE_TOL_BR * br
+    })
+}
+
 /// `unsettled_line`: an X² pair off the `k·Br/4` grid unsettles the Br from this strength,
 /// dB…
 const X2_PAIR_UNSETTLE_DB: f64 = 25.0;
@@ -3165,7 +3186,8 @@ const RUN_GRID_CLOCK_TOL: f64 = 0.15;
 /// [`RUN_GRID_CLOCK_TOL`] from a whole number ≥ 1). The grid is the finest step every interval
 /// is a multiple of — a bit, half a bit (ITA-2's 1.5 stop bits), or a fraction of it where
 /// AOF's hop quantises the runs (an FSK at 50 Bd, 24 kHz: 6.67 ms, a third of a bit) — so the
-/// keying's symbol is a whole number of steps, and ADP at twice its rate one step; a line of
+/// keying's symbol is a whole number of steps (and ADP at twice its rate, on a half-bit grid,
+/// one step); a line of
 /// the keying's repetition (an ITA-2 idling on RY at 75 Bd: ADP at 35.0 Bd, 4.29 steps of
 /// 1/150 s) is not.
 ///

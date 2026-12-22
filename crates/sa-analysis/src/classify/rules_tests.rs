@@ -3510,7 +3510,8 @@ fn clock_off_the_keyed_runs_is_no_fsk_br() {
 
 /// K-4: a strong X² pair symmetric about the carrier off the k·Br/4 grid (a rect OQPSK at
 /// 1200 Bd whose pair is at ±600 Hz, with ADP's Br 1800: 0.333·Br) leaves the Br unsettled —
-/// no confirmed QPSK at that Br. On the grid (±0.5·Br) it does not.
+/// no confirmed QPSK at that Br. On the grid (±0.5·Br), or on z²'s clock lines (a carrier at
+/// sr/4), it does not.
 #[test]
 fn x2_pair_off_the_br_grid_unsettles_the_br() {
     let f = feats();
@@ -3541,4 +3542,20 @@ fn x2_pair_off_the_br_grid_unsettles_the_br() {
     );
     let r = top(&f, &t(0.5));
     assert!(r.confidence > GUESS_CAP, "{r:?}");
+    // A rect QPSK at the right Br with its carrier at sr/4 (8000 Hz, 1200 Bd, 2000 Hz): the
+    // pair at ±0.667·Br lies on z²'s clock lines 2·Br and sr − 2·Br — no OQPSK, confirmed.
+    let mut clock = t(0.667);
+    let x = clock.harmonics.as_mut().unwrap();
+    x.carrier = Some(2000.0);
+    x.centre = Some(2000.0);
+    x.order_lines[0].carrier = 1200.0;
+    x.order_lines[0].prominence_db = 31.3;
+    x.order_lines[1].carrier = 2800.0;
+    x.order_lines[1].prominence_db = 25.8;
+    let r = top(&f, &clock);
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
+    assert!(
+        !r.evidence.iter().any(|e| e.contains("off the k·Br/4 grid")),
+        "{r:?}"
+    );
 }
