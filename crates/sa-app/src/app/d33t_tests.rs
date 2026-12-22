@@ -34,6 +34,8 @@ fn d33t_save_never_overwrites_the_bit_file_by_any_name() {
         "{files:?}"
     );
     assert_eq!(files.len(), 2, "{files:?}");
+    // `mut` is only needed for the Unix symlink case below.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut names = vec![
         src.clone(),
         d.join(".").join("bits.txt"),
