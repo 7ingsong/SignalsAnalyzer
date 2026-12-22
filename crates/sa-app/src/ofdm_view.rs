@@ -3448,8 +3448,11 @@ impl OfdmWin {
             if committed && analysed != Some(p.offset_hz) && self.typed_ref != Some(p.offset_hz) {
                 self.note_typed_shift(p.offset_hz);
             }
-            // Loop playback (O-45): the new shift applies to the playback by itself.
-            if committed && self.loop_playing() {
+            // Loop playback (O-45): the new shift applies to the playback by itself — after
+            // a committed edit, or a step (Up / Down, the wheel) while the field is being
+            // edited (not a typed character: typing commits on Enter / focus loss).
+            let step = crate::ui_kit::stepped(ui, &r);
+            if (committed || step) && self.loop_playing() {
                 self.chp = Some(p);
                 self.request_loop_rerun();
             }
@@ -3917,12 +3920,46 @@ impl OfdmWin {
         stable_wrapped(ui, &mut slot, |ui| {
             reset = crate::plot_util::zoom_reset_button(ui, true);
             self.ch_rects.reset = ui.min_rect();
-            ui.label(
-                RichText::new(format!(
-                    "FFT spectrum of symbol {} (FFT Size = LU = {lu}, bin {:.4} Hz)",
-                    self.cur_symbol, a.shift
-                ))
-                .strong(),
+            // At the width of its widest symbol number (GitHub #49): a number gaining a digit
+            // during playback must not wrap the row for the first time and move the graphs.
+            let title = |k: &str| {
+                format!(
+                    "FFT spectrum of symbol {k} (FFT Size = LU = {lu}, bin {:.4} Hz)",
+                    a.shift
+                )
+            };
+            let digits = a
+                .nsym
+                .saturating_sub(1)
+                .max(self.cur_symbol)
+                .to_string()
+                .len();
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let widest = ('0'..='9')
+                .map(|c| {
+                    let t = title(&c.to_string().repeat(digits));
+                    ui.painter()
+                        .layout_no_wrap(t, font.clone(), Color32::WHITE)
+                        .size()
+                        .x
+                })
+                .fold(0.0f32, f32::max)
+                // A column narrower than the title: cut, the whole text on hover (a point
+                // inside the row, so that it never widens the column).
+                .min((ui.available_width() - 1.0).floor().max(0.0));
+            let label_h = ui.spacing().interact_size.y;
+            ui.allocate_ui_with_layout(
+                Vec2::new(widest, label_h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(widest);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(title(&self.cur_symbol.to_string())).strong(),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Truncate),
+                    );
+                },
             );
             // Level scale (O-30): Linear (SA's look) | dB.
             let mut scale = self.spec_scale;
@@ -4569,21 +4606,45 @@ impl OfdmWin {
         }
         // Show / Break (O-39).
         stable_wrapped(ui, &mut slots[2], |ui| {
-            if self.playing.is_some() {
-                if ui
-                    .button(RichText::new("Break").strong())
-                    .on_hover_text("Stop; the points shown stay")
-                    .clicked()
-                {
-                    self.press_break();
-                }
-            } else if ui
-                .button(RichText::new("Show").strong())
-                .on_hover_text("Play the channel symbol by symbol from First to Last (O-39)")
-                .clicked()
-            {
-                self.press_show();
-            }
+            // Show and Break in one slot of the wider one's width (GitHub #49): pressing Show
+            // must not wrap the row and move the boxes.
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let slot_w = ["Show", "Break"]
+                .map(|t| {
+                    ui.painter()
+                        .layout_no_wrap(t.into(), font.clone(), Color32::WHITE)
+                        .size()
+                        .x
+                })
+                .into_iter()
+                .fold(0.0f32, f32::max)
+                + 2.0 * ui.spacing().button_padding.x;
+            let slot_h = ui.spacing().interact_size.y;
+            ui.allocate_ui_with_layout(
+                Vec2::new(slot_w, slot_h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(slot_w);
+                    let size = Vec2::new(slot_w, 0.0);
+                    if self.playing.is_some() {
+                        if ui
+                            .add(egui::Button::new(RichText::new("Break").strong()).min_size(size))
+                            .on_hover_text("Stop; the points shown stay")
+                            .clicked()
+                        {
+                            self.press_break();
+                        }
+                    } else if ui
+                        .add(egui::Button::new(RichText::new("Show").strong()).min_size(size))
+                        .on_hover_text(
+                            "Play the channel symbol by symbol from First to Last (O-39)",
+                        )
+                        .clicked()
+                    {
+                        self.press_show();
+                    }
+                },
+            );
             // Drag speed proportional to the value: 1…5000 stays usable by dragging.
             let drag = (self.play_speed * 0.02).max(0.05);
             ui.add(
