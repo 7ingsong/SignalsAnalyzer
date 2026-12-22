@@ -142,6 +142,10 @@ pub const EQ_IMPULSE: f64 = 10.0;
 /// Strobes of the window of the lasting-rise check (its median power, so a level step is
 /// followed after half of it and an impulse shorter than half of it is not).
 pub const EQ_RISE_WINDOW: usize = 32;
+/// Strobes in a row back over the 10 dB mark that end a drop ([`FadeGuard::take_drop_end`]):
+/// a fade a few dB under the mark flickers across it with the noise (8-PSK at Es/N0 14 dB,
+/// 0.3 s at −12 dB: pieces of 200…400 strobes).
+pub const EQ_DROP_HOLD: usize = 4 * EQ_RISE_WINDOW;
 /// A lasting level rise: the median raw strobe power of the last [`EQ_RISE_WINDOW`] strobes
 /// above this times the fade guard's reference (6 dB).
 pub const EQ_RISE: f64 = 4.0;
@@ -809,9 +813,28 @@ pub(crate) struct FadeGuard {
     /// [`EQ_FADE_MAX`], a lasting drop): until the next rise or a carrier lock the strobes are most likely a
     /// gap's ([`FadeGuard::dropped`]).
     quiet: bool,
+    /// The current drop (a fade or a counted lasting drop, until both have ended for
+    /// [`EQ_DROP_HOLD`] strobes in a row): its strobes down, the sum of their raw powers
+    /// (impulses left out), the strobes in a row back up and the reference at its start (the
+    /// reference creeps down during a long drop whose short-term power crosses the 10 dB
+    /// mark now and then).
+    drop_run: Option<(usize, f64, usize, f64)>,
+    /// A drop ended with the signal back within 10 dB of the reference (not followed by
+    /// the reference): `(its strobes, the reference at its start over its mean raw power)`,
+    /// until taken.
+    drop_end: Option<(usize, f64)>,
 }
 
 impl FadeGuard {
+    /// The last drop that ended back at the reference's level (a fade, or a gap 10…20 dB
+    /// under the burst that was not followed as a lasting drop, neither of which re-anchors
+    /// the reference, so the next burst is no rise): `(its strobes, the reference at its
+    /// start over its mean raw power)`; taken once (P-12: the AFC measures a burst after a gap
+    /// again).
+    pub fn take_drop_end(&mut self) -> Option<(usize, f64)> {
+        self.drop_end.take()
+    }
+
     /// In a fade now.
     pub fn fading(&self) -> bool {
         self.fading
@@ -856,11 +879,49 @@ impl FadeGuard {
         self.zs.clear();
         self.low = 0;
         self.quiet = false;
+        self.drop_run = None;
     }
 
     /// Add the raw power of an active strobe; returns `true` when the guard's state changed in
     /// a way that should restart the AGC watchdog (a fade began or ended, a new level).
     pub fn update(&mut self, p: f64) -> bool {
+        let changed = self.update_level(p);
+        if let Some(r) = self.refp
+            && p.is_finite()
+            && p >= 0.0
+            && !self.spike
+        {
+            // Once in a drop (a fade, or a counted lasting drop), the signal is back when its
+            // short-term power has stayed within 10 dB of the reference at the drop's start for
+            // [`EQ_DROP_HOLD`] strobes in a row: the reference creeps down during a long noise
+            // gap whose short-term power crosses the 10 dB mark now and then (8-PSK at Es/N0
+            // 12 dB, a 3 s gap: the drop had "ended" 0.8 s before the burst), and a fade a few
+            // dB under the mark flickers across it with the noise.
+            let short = self.short.unwrap_or(p);
+            match self.drop_run.as_mut() {
+                Some((n, sum, up, r0)) => {
+                    if short < EQ_FADE_LEAVE * *r0 {
+                        *n += 1;
+                        *sum += p;
+                        *up = 0;
+                    } else {
+                        *up += 1;
+                        if *up >= EQ_DROP_HOLD {
+                            let mean = (*sum / *n as f64).max(1e-300);
+                            self.drop_end = Some((*n, *r0 / mean));
+                            self.drop_run = None;
+                        }
+                    }
+                }
+                None if self.fading || self.low > 0 => self.drop_run = Some((1, p, 0, r)),
+                None => {}
+            }
+        }
+        changed
+    }
+
+    /// [`Self::update`] without the drop's bookkeeping.
+    fn update_level(&mut self, p: f64) -> bool {
         if !(p.is_finite() && p >= 0.0) {
             return false;
         }
@@ -897,6 +958,15 @@ impl FadeGuard {
                     .filter(|&x| x <= EQ_IMPULSE * med)
                     .collect();
                 let lvl = new.iter().sum::<f64>() / new.len().max(1) as f64;
+                // A rise out of a drop over a reference that crept down during it (the burst
+                // after a long noise gap): the drop ends there, unless the rise is a restart's
+                // ([`EQ_RESTART_RISE`], which the caller handles as a burst after noise).
+                if rise
+                    && lvl < EQ_RESTART_RISE * r
+                    && let Some((n, sum, _, r0)) = self.drop_run
+                {
+                    self.drop_end = Some((n, r0 / (sum / n as f64).max(1e-300)));
+                }
                 self.anchor(lvl);
                 self.refine = rise;
                 self.short = Some(lvl);
@@ -922,6 +992,7 @@ impl FadeGuard {
                     self.ring.clear();
                     self.low = 0;
                     self.quiet = true;
+                    self.drop_run = None;
                     return false;
                 }
             } else if !self.fading {
