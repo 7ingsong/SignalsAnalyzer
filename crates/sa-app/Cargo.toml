@@ -30,6 +30,9 @@ sa-session.workspace = true
 cpal.workspace = true
 # File › Demo… (generated test signals).
 sa-gen.workspace = true
+# U-40: accent-insensitive name order in the Open file explorer (NFD, combining marks dropped).
+# MIT / Apache-2.0, pulls only tinyvec.
+unicode-normalization = "0.1"
 
 # Windows: the drive letters of the Open file explorer (U-37: GetLogicalDrives, and
 # SetThreadErrorMode so an empty drive raises no message box). Already in the lock file.

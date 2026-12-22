@@ -194,6 +194,7 @@ fn row(name: &str, is_dir: bool, size: u64, mtime: Option<u64>, kind: &str) -> E
     Entry {
         name: name.into(),
         lower: name.to_lowercase(),
+        sort_key: name_sort_key(name),
         path: PathBuf::from("/x").join(name),
         is_dir,
         size,
@@ -430,7 +431,9 @@ fn u40t_golden_orders_on_a_real_folder() {
     std::fs::remove_dir_all(&d).unwrap();
 }
 
-/// In-memory rows: Unicode names (case folded, code point order), equal names in different
+/// In-memory rows: Unicode names (case and accent folded: `äpfel` / `Ärger` / `été` with
+/// their base letters, before `Zebra` — the U-40 follow-up collation; before it they sorted
+/// after `Zebra` by code point; other scripts after Latin), equal names in different
 /// case (a total order: upper case first), sizes up to `u64::MAX`, no time last both ways,
 /// folders with sizes still by name under Size.
 #[test]
@@ -461,11 +464,11 @@ fn u40t_unicode_huge_sizes_and_case_ties() {
             "ωmega2",
             "A.wav",
             "a.wav",
-            "Zebra.wav",
             "äpfel.wav",
             "Ärger.wav",
             "émoji_📡.wav",
             "été.wav",
+            "Zebra.wav",
             "日本.wav"
         ]
     );
@@ -1050,5 +1053,100 @@ fn u40t_typed_search_then_header_click_then_arrows() {
     assert_eq!(ex.selected, Some(d.join("rec_a.wav")));
     h.key(&mut ex, egui::Key::ArrowUp);
     assert_eq!(ex.selected, Some(d.join("rec_b.wav")));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// U-40 follow-up: Home / End / PageUp / PageDown in a long folder (two subfolders above 300
+/// files). Home is the first file (folders are not selectable), End the last; a page is the
+/// rows the list shows in full, clamped at both ends; the selection is painted after each
+/// key. With the search field focused the keys do nothing.
+#[test]
+fn u40_home_end_page_keys() {
+    let d = tmp("pagekeys");
+    let now = SystemTime::now();
+    std::fs::create_dir(d.join("sub_a")).unwrap();
+    std::fs::create_dir(d.join("sub_b")).unwrap();
+    let n = 300usize;
+    for k in 0..n {
+        put(&d.join(format!("f{k:03}.cu8")), 8, now, 1);
+    }
+    let mut h = H::new();
+    let mut ex = open_at(&mut h, &d);
+    let names = ex.shown_names();
+    assert_eq!(names.len(), n + 2);
+    assert_eq!(names[..2], ["sub_a", "sub_b"]);
+    let file = |k: usize| Some(d.join(format!("f{k:03}.cu8")));
+    let shown = |ex: &mut Explorer| {
+        let s = ex.selected.clone().unwrap();
+        ex.shown_names()
+            .iter()
+            .position(|x| d.join(x) == s)
+            .unwrap()
+    };
+    let painted = |h: &mut H, ex: &mut Explorer, what: &str| {
+        h.frame(ex, Vec::new());
+        let i = shown(ex);
+        assert!(
+            ex.painted_rows.contains(&i),
+            "{what}: row {i} not painted ({:?})",
+            ex.painted_rows
+        );
+    };
+    h.key(&mut ex, egui::Key::End);
+    assert_eq!(ex.selected, file(n - 1), "End");
+    painted(&mut h, &mut ex, "End");
+    h.key(&mut ex, egui::Key::Home);
+    assert_eq!(ex.selected, file(0), "Home: the first file");
+    painted(&mut h, &mut ex, "Home");
+    // A page: what the list shows in full (the painted rows include the partly shown ones).
+    h.key(&mut ex, egui::Key::PageDown);
+    let page = shown(&mut ex) - 2;
+    assert!(
+        page >= 5 && page <= ex.painted_rows.len(),
+        "page {page}, painted {:?}",
+        ex.painted_rows
+    );
+    painted(&mut h, &mut ex, "PageDown");
+    h.key(&mut ex, egui::Key::PageDown);
+    assert_eq!(ex.selected, file(2 * page), "two pages down");
+    painted(&mut h, &mut ex, "PageDown 2");
+    h.key(&mut ex, egui::Key::PageUp);
+    assert_eq!(ex.selected, file(page), "one page up");
+    painted(&mut h, &mut ex, "PageUp");
+    for _ in 0..3 {
+        h.key(&mut ex, egui::Key::PageUp);
+    }
+    assert_eq!(ex.selected, file(0), "PageUp stops at the first file");
+    for _ in 0..(n / page + 2) {
+        h.key(&mut ex, egui::Key::PageDown);
+    }
+    assert_eq!(ex.selected, file(n - 1), "PageDown stops at the last file");
+    painted(&mut h, &mut ex, "PageDown to the end");
+    // The keys follow the shown order: under Name ▼ Home is f299.
+    h.header(&mut ex, SortKey::Name);
+    assert!(ex.sort.descending);
+    h.key(&mut ex, egui::Key::Home);
+    assert_eq!(ex.selected, file(n - 1), "Home under Name ▼");
+    h.key(&mut ex, egui::Key::End);
+    assert_eq!(ex.selected, file(0), "End under Name ▼");
+    painted(&mut h, &mut ex, "End under Name ▼");
+    // The search field has the keyboard: Home / End / PageUp / PageDown are its own.
+    let field = h
+        .texts
+        .iter()
+        .find(|(t, _)| t == "part of the file name")
+        .expect("search hint")
+        .1;
+    h.click_at(&mut ex, field.center());
+    assert!(h.ctx.egui_wants_keyboard_input());
+    for k in [
+        egui::Key::Home,
+        egui::Key::PageDown,
+        egui::Key::PageUp,
+        egui::Key::End,
+    ] {
+        h.key(&mut ex, k);
+        assert_eq!(ex.selected, file(0), "{k:?} in the search field");
+    }
     std::fs::remove_dir_all(&d).unwrap();
 }

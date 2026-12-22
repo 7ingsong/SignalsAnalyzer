@@ -865,7 +865,14 @@ fn modal_open_panel_visible_but_clicks_go_to_the_modal() {
     // No modal: the panel's Stop works.
     r.show_at(2.9);
     r.click_at(3.0, stop);
-    assert!(r.a.jobs[0].handle.is_cancel_requested());
+    // A cancelled job may already have ended and been removed in the click's frame
+    // (fast runners), so either it is gone or its cancel was requested.
+    assert!(
+        r.a.jobs
+            .first()
+            .is_none_or(|j| j.handle.is_cancel_requested()),
+        "the panel's Stop cancels the job"
+    );
     r.end_at(3.2);
     assert!(r.a.jobs.is_empty());
 }

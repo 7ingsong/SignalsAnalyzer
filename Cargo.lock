@@ -3410,7 +3410,7 @@ dependencies = [
 
 [[package]]
 name = "sa-analysis"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "criterion",
  "rayon",
@@ -3424,7 +3424,7 @@ dependencies = [
 
 [[package]]
 name = "sa-app"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "clap",
  "cpal",
@@ -3443,13 +3443,14 @@ dependencies = [
  "sa-session",
  "serde",
  "serde_json",
+ "unicode-normalization",
  "windows-sys 0.61.2",
  "winresource",
 ]
 
 [[package]]
 name = "sa-cli"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3465,7 +3466,7 @@ dependencies = [
 
 [[package]]
 name = "sa-core"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "num-complex",
  "serde",
@@ -3474,7 +3475,7 @@ dependencies = [
 
 [[package]]
 name = "sa-dsp"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "criterion",
  "rayon",
@@ -3488,7 +3489,7 @@ dependencies = [
 
 [[package]]
 name = "sa-gen"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "num-complex",
  "sa-core",
@@ -3498,7 +3499,7 @@ dependencies = [
 
 [[package]]
 name = "sa-io"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "hound",
  "memmap2",
@@ -3513,11 +3514,11 @@ dependencies = [
 
 [[package]]
 name = "sa-jobs"
-version = "0.16.0"
+version = "0.16.1"
 
 [[package]]
 name = "sa-render"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "bytemuck",
  "egui",
@@ -3532,7 +3533,7 @@ dependencies = [
 
 [[package]]
 name = "sa-session"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "sa-analysis",
  "sa-core",
@@ -4009,6 +4010,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinyvec"
+version = "1.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
 name = "tokio"
 version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4164,6 +4171,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-properties"

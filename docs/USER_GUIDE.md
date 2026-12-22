@@ -69,6 +69,14 @@ last. The search and the Signals / All files filter work on the sorted list, the
 stays selected, the arrow keys follow the order shown, and the fast search selects the first
 match in that order (under Date ▼ the newest matching file). The order is remembered between
 runs (default: Name ascending). The **This PC** level lists the volumes in the system's order.
+Names sort ignoring case and accents (`äpfel`, `Ärger` and `été` sort with `a` and `e`, not
+after `Z`; the Cyrillic `й` and `ў` stay letters of their own, after `и` and `у`) and
+numbers inside names by their value (`file2` before `file10`); names that still
+compare equal (`file02` / `file2`, `A` / `a`) keep a fixed order. Besides the arrows, **Home**
+and **End** select the first and the last file of the list as shown, and **PageUp** /
+**PageDown** move the selection by the rows the list shows; the selected row is scrolled into
+view. While the search field (or another text field) has the keyboard, these keys edit the
+text instead.
 
 **Drives ▾** (next to ⬅ ⬆, GitHub #41) lists the drives and volumes of the computer — on
 Windows the drive letters, on macOS `/` (by its name, e.g. *Macintosh HD*) and the volumes in
@@ -1328,7 +1336,12 @@ the same graph and prints the BR or carrier a click on the line gives.
 
 **Displays.** Points (density heatmap), Transitions, Trajectory, Angles (with histogram and
 peak list), Eye (I and Q); Absolute or Relative; Start / Break, Points... (tail length),
-Contrast and Clear. The **Delay** slider is the sampling instant within the symbol (clock
+Contrast and Clear. **Point style** (right-click the constellation; not in SA): **Density (as
+SA)** — the default heatmap — or **Dots**, **Crosses**, **Circles**, **Squares** drawn one by
+one (at most the latest 20 000 symbols), with **Point size** 1…5 px and **Connect consecutive
+points** (a faint line through the symbols in order), as in the OFDM Channels boxes. It applies
+to Points and Angles (Transitions and Trajectory keep their own drawing), per window, and is
+kept in sessions. The **Delay** slider is the sampling instant within the symbol (clock
 phase, in symbols; the only timing with Synch BR off).
 
 **Run control and good segments.** As in SA, a Start run (with Life) can be slowed down,
