@@ -35,7 +35,10 @@
 //!    * pseudo-OFDM ([`crate::ofdm::pseudo_ofdm`], O-35) — for a comb of at least 3 lines in
 //!      the band, or a Gaussian-like band without a CP structure;
 //!    * Multitone grid ([`crate::multitone`], T-25, K-6) on the same fragment and under the
-//!      same condition — on/off-keyed tones on an orthogonal grid (OFDM without a CP).
+//!      same condition — on/off-keyed tones on an orthogonal grid (OFDM without a CP); its
+//!      band is the tool's own occupied band within the classifier's band
+//!      ([`crate::multitone::multitone_within`]: the keying sidelobes a high SNR adds to the
+//!      classifier's band would make the grid read weak).
 //! 4. **Rules** ([`rules`]): every class gets a *support* 0…1 from its defining evidence,
 //!    capped by how specific that evidence is (a class that rests on the absence of things —
 //!    noise-like, analog — never gets a high support).
@@ -251,6 +254,10 @@ pub struct XnSummary {
     pub confidence: Option<&'static str>,
     /// Probably QAM.
     pub qam_hint: bool,
+    /// The QAM evidence of a weak X⁴ line that is neither QAM nor a constant modulus
+    /// ([`crate::involution::QamEvidence::is_ambiguous`]: rings that are not the same in every
+    /// window, a QAM or a QPSK through slow fading): PSK or QAM is not settled.
+    pub qam_unsettled: Option<crate::involution::QamEvidence>,
     /// MSK / GMSK / OQPSK-like line pair: `(carrier, Br, tone 1, tone 2)`.
     pub msk_like: Option<(f64, f64, f64, f64)>,
     /// FSK-like tones of the plain spectrum.
@@ -1269,6 +1276,9 @@ pub fn classify(
                 carrier: a.carrier,
                 confidence: a.confidence.map(|c| c.label()),
                 qam_hint: a.qam_hint,
+                qam_unsettled: a
+                    .qam_evidence
+                    .filter(|e| a.qam_line && !a.qam_hint && e.is_ambiguous()),
                 msk_like: a.msk_like.map(|p| {
                     (
                         p.carrier,
@@ -1459,7 +1469,7 @@ pub fn classify(
         let m = tool(
             &mut tools.skipped,
             "Multitone grid",
-            crate::multitone::multitone(
+            crate::multitone::multitone_within(
                 &frag,
                 &psel,
                 &crate::multitone::MultitoneParams::default(),

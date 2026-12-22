@@ -176,6 +176,7 @@ fn msk_h_against_half_the_adp_rate() {
         carrier: Some(1800.0),
         confidence: None,
         qam_hint: false,
+        qam_unsettled: None,
         msk_like: Some((1800.0, br, 1800.0 + br / 2.0, 1800.0 + br)),
         fsk_like: None,
         plain_fsk: None,
@@ -276,6 +277,7 @@ fn confidence_model_invariants_on_random_inputs() {
                 confidence: [Some("high"), Some("medium"), Some("low"), None]
                     [(u(&mut rng) * 4.0) as usize % 4],
                 qam_hint: u(&mut rng) < 0.2,
+                qam_unsettled: None,
                 msk_like: (u(&mut rng) < 0.2).then_some((1800.0, br, 1800.0, 3600.0)),
                 fsk_like: (u(&mut rng) < 0.2).then_some((1700.0, 1900.0)),
                 plain_fsk: None,

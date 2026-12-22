@@ -423,6 +423,32 @@ pub fn multitone(
     p: &MultitoneParams,
     progress: Progress<'_>,
 ) -> Result<MultitoneResult, OpError> {
+    multitone_impl(sig, sel, p, false, progress)
+}
+
+/// [`multitone`] with the band of `sel` taken as a limit, not as the band: the occupied band
+/// is found as without H markers (module docs, step 1), but only among the frequencies of
+/// `sel`'s band (the result is `band_auto`). The classifier (K-6) uses it: its automatic band
+/// is the signal's extent at a fixed level under the peak, which at a high SNR takes in the
+/// keying sidelobes of a rect / smoothed on/off keying, far wider than the tones — the empty
+/// positions there dilute the boundary gain until the grid reads weak (T-25: the confidence
+/// must not collapse at a high SNR).
+pub fn multitone_within(
+    sig: &Signal,
+    sel: &Selection,
+    p: &MultitoneParams,
+    progress: Progress<'_>,
+) -> Result<MultitoneResult, OpError> {
+    multitone_impl(sig, sel, p, true, progress)
+}
+
+fn multitone_impl(
+    sig: &Signal,
+    sel: &Selection,
+    p: &MultitoneParams,
+    within: bool,
+    progress: Progress<'_>,
+) -> Result<MultitoneResult, OpError> {
     let sr = sig.info.sample_rate;
     if !(sr.is_finite() && sr > 0.0) {
         return Err(OpError::Invalid(
@@ -458,6 +484,12 @@ pub fn multitone(
             .iter()
             .all(|z| !finite(*z) || (z.re == 0.0 && z.im == 0.0)),
     };
+    // `within`: the H band only limits the automatic band.
+    let (h_band, limit) = if within {
+        (None, h_band)
+    } else {
+        (h_band, None)
+    };
     let band_auto = h_band.is_none();
     let mut warnings = Vec::new();
     if non_finite > 0 {
@@ -467,8 +499,12 @@ pub fn multitone(
         ));
     }
     if silent {
-        let mut r =
-            MultitoneResult::empty(Verdict::Silence, h_band.unwrap_or(full), band_auto, range);
+        let mut r = MultitoneResult::empty(
+            Verdict::Silence,
+            h_band.or(limit).unwrap_or(full),
+            band_auto,
+            range,
+        );
         r.non_finite = non_finite;
         r.warnings = warnings;
         return Ok(r);
@@ -478,7 +514,7 @@ pub fn multitone(
         None => auto_band(
             sig,
             range,
-            full,
+            limit.unwrap_or(full),
             non_finite > 0,
             &stage(progress, 0.0, 0.05),
         )?,
@@ -909,8 +945,9 @@ fn count_non_finite(s: &Samples, range: (usize, usize)) -> usize {
     }
 }
 
-/// Occupied band of the averaged spectrum (module docs, step 1). With `sanitise` the
-/// non-finite samples of the range are set to 0 first (on a copy of the range).
+/// Occupied band of the averaged spectrum (module docs, step 1) within `full` (the whole
+/// band, or the limit of [`multitone_within`]). With `sanitise` the non-finite samples of the
+/// range are set to 0 first (on a copy of the range).
 fn auto_band(
     sig: &Signal,
     range: (usize, usize),
@@ -959,10 +996,13 @@ fn auto_band(
         sa_dsp::spectrum::SpectrumError::Cancelled => OpError::Cancelled,
         other => OpError::Invalid(other.to_string()),
     })?;
-    let db = &spec.db;
-    if db.len() < 8 {
+    // The bins within `full`.
+    let k0 = (spec.bin_of(full.0) - 1e-6).ceil().max(0.0) as usize;
+    let k1 = ((spec.bin_of(full.1) + 1e-6).floor().max(0.0) as usize + 1).min(spec.db.len());
+    if k1 < k0 + 8 {
         return Ok(full);
     }
+    let db = &spec.db[k0..k1];
     // Light smoothing (5 bins) against the scatter of a short average.
     let sm: Vec<f32> = (0..db.len())
         .map(|i| {
@@ -997,7 +1037,7 @@ fn auto_band(
     let thr = ((floor + level) / 2.0).max(level - AUTO_BAND_DB as f32);
     let first = sm.iter().position(|&v| v > thr).unwrap_or(0);
     let last = sm.iter().rposition(|&v| v > thr).unwrap_or(sm.len() - 1);
-    let (lo, hi) = (spec.freq(first), spec.freq(last));
+    let (lo, hi) = (spec.freq(k0 + first), spec.freq(k0 + last));
     // Widened by 1 % and 4 bins, to at least AUTO_BAND_MIN_BINS bins (a lone line at DC
     // would leave too few baseband samples for any symbol length).
     let m = (0.01 * (hi - lo))

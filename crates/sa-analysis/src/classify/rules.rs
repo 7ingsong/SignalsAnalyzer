@@ -17,10 +17,10 @@
 //! | noise | in-band SNR < 4 dB and no tool found any structure | 0.8 | in-band SNR < 1 dB and the floor near the band within [`NOISE_FLOOR_RISE_DB`] of the record's floor (a raised floor is a signal filling the band) |
 //! | CW | one line holds ≥ 50 % of the power above the floor (full at 90 %) | 0.9 | X^N "only a tone", or one line with ≥ 90 % of the power and a residual SNR < 3 dB; a steady envelope (corrected kurtosis ≤ [`CW_KC_MAX`]: not one keyed tone of an FSK) and no second AOF tone with ≥ [`SECOND_TONE_SHARE`] of the blocks (an FSK idling on its mark) |
 //! | FSK-2 | AOF: exactly 2 tones (good blocks ≥ 25 %); ADP clock; constant envelope (× 0.3 when it varies); X^N FSK-like; tones ≥ Br/5 apart; ½ when within 1.5 Br of an X^N MSK pair | 0.95 | ADP clock, confidence ≥ 0.5; with an X^N PSK line also h a multiple of ½ (within 0.05), or AOF good in ≥ 90 % of the blocks with kurtosis ≤ 1.05, or two AOF tones ≥ 0.9 Br apart that each dwell ≥ [`TRANSITION_RUN_SYMBOLS`] of a symbol and each hold ≥ [`SECOND_TONE_SHARE`] of the blocks with the X^N carrier on one of them or halfway between (an FSK-2's line: X³ on an ITA-2's mark tone, X² between the tones of an FSK idling on mark); no tone at a PSK carrier dominating the AOF blocks (on the X^N carrier line with ≥ [`DWELL_RATIO`] × the blocks of any other tone, or a centred middle tone with ≥ 50 % of them); a −3 dB width ≤ 1.6 × the shift (h < 0.75); two tones that rest on dropped AOF tones ([`effective_aof`]) only when these are plain transitions ([`TRANSITION_RUN_CONFIRM_SYMBOLS`], [`TRANSITION_SHARE_CONFIRM`]) |
-//! | MFSK | AOF: ≥ 3 tones on a grid (½ when most grid positions are empty; three tones ≥ 0.9 Br apart with no dominant tone are not damped as a PSK hump), or a pseudo-OFDM comb with a near-constant envelope, or (a guess) a C4FM-like X⁴ comb Br/8 off the centre with a constant envelope; ADP clock; the same damping as FSK-2, and ½ for a sweeping carrier | 0.9 | ADP clock, confidence ≥ 0.5, on a regular grid; with an X^N PSK line also a spacing a multiple of Br/2, or AOF good in ≥ 90 % of the blocks with kurtosis ≤ 1.05; no tone at a PSK carrier dominating the AOF blocks (on the X^N carrier line with ≥ [`DWELL_RATIO`] × the blocks of any other tone, or a centred middle tone with ≥ 50 % of them); weak AOF tones between a balanced pair are a two-tone keying's transitions ([`effective_aof`]); not when X^N's integer-index FSK line pair is on the outer AOF tones and every inner tone is off their Br/2 lattice (the two tones mixed by an echo) |
+//! | MFSK | AOF: ≥ 3 tones on a grid (½ when most grid positions are empty; three tones ≥ 0.9 Br apart with no dominant tone are not damped as a PSK hump; a symmetric triple narrower than 0.4·Br is a hump with an X^N line or, without one, a non-constant envelope ≥ [`SHOULDER_KC`]), or a pseudo-OFDM comb with a near-constant envelope (not more than [`MFSK_COMB_MAX_TONES`] tones, nor many more and much closer tones than AOF resolved: a periodic keying's line spectrum, an idle RTTY), or (a guess) a C4FM-like X⁴ comb Br/8 off the centre with a constant envelope; ADP clock; the same damping as FSK-2, and ½ for a sweeping carrier | 0.9 | ADP clock, confidence ≥ 0.5, on a regular grid; with an X^N PSK line also a spacing a multiple of Br/2, or AOF good in ≥ 90 % of the blocks with kurtosis ≤ 1.05; no tone at a PSK carrier dominating the AOF blocks (on the X^N carrier line with ≥ [`DWELL_RATIO`] × the blocks of any other tone, or a centred middle tone with ≥ 50 % of them); weak AOF tones between a balanced pair are a two-tone keying's transitions ([`effective_aof`]); not when X^N's integer-index FSK line pair is on the outer AOF tones and every inner tone is off their Br/2 lattice (the two tones mixed by an echo) |
 //! | MSK/GMSK | X^N line pair without a centre line, or 2 AOF tones with shift = Br/2; constant envelope | 0.9 | ADP (≥ 0.5) at the pair's Br or Br/2, kurtosis < 1.08, AOF's two tones, if resolved (good blocks ≥ 50 %), not more than 0.65 Br apart, no AOF tone at the carrier with ≥ 2× the blocks of every other tone (≤ 3 tones) (or shift = Br/2 against an ADP Br of confidence ≥ 0.7: h within 0.1 of ½ with a clock other than Envelope (MFSK or Square), within 0.05 with an Envelope clock, no dominant AOF tone at a PSK carrier, and the two tones explain the −3 dB width; half of ADP's Br is never used); MSK/OQPSK-like: the pair with ADP, kurtosis ≥ 1.16 and SNR ≥ 10 dB; neither when the pair lies on the clock lines k·Br of z² at ≤ [`CLOCK_FEW_SPS`] samples per symbol with a rect pulse's sinc nulls at the carrier ± Br or AOF good in fewer than [`PAIR_AOF_GOOD_MIN`] of the blocks (a rect PSK at 4–5 samples per symbol) |
-//! | PSK | X^N n-Ary (high 0.85 / medium 0.65 / low 0.4; a π/4 line pair whose hump's channel-robust carrier is Br/8 from the line at least 0.65, labelled π/4-DQPSK — confirmed only from firm steep edges (quarter- and half-height midpoints within 0.01·Br) with kurtosis < 1.3, a guess from nulls or unfirm edges, a QPSK guess (carrier on the line) from firm edges with kurtosis ≥ 1.3; × 0.4 for a C4FM-like comb); MSK/OQPSK-like pair with a varying envelope | 0.9 | ADP's clock (≥ 0.5) agrees with the X^N Br (×1, ×2 or ×½, within 1 %; not ×½ when X^N's Br has at most [`CLOCK_FEW_SPS`] samples per symbol, where ADP at half of it is a subharmonic lock of a rect clock), the carrier is no tooth of an FM comb (sidelines within 4 dB of the line, a constant envelope) at least [`XN_OFF_CENTRE_BR`] off the band centre X^N measured nor half of a π/4 line pair the hump does not settle (π/4-DQPSK or a tilted QPSK), and the carrier is not on (or halfway between two) AOF tones of a grid ≥ 0.9 Br apart (≥ 3 tones, good blocks ≥ 50 %; X^N's Br when ADP is at twice it) that share the blocks (an MFSK), nor on (or halfway between) the two AOF tones of an FSK-2 ≥ 0.9 Br apart that both dwell half a symbol or longer; no weak envelope-only ADP clock (< [`ENVELOPE_CLOCK_MIN`]); and nothing else unsettles the line (`unsettled_line`: FSK tone lines in the plain spectrum, an X² line of an n-Ary ≥ 4, an X⁴ line of a PSK-8, an offset ≥ [`XN_OFF_UNSETTLED_BR`] from the centre with a ±Br sideline within [`OFF_SIDE_DB`], a hump carrier off the line, an n-Ary 4 sideline within [`PI4_OPEN_DB`] with a flat envelope (π/4-DQPSK)) |
-//! | QAM | X^N QAM hint (weak X⁴ line confirmed by the equalized constellation), neither an FM comb's tooth off the centre nor a π/4 line pair | 0.7 | as PSK |
+//! | PSK | X^N n-Ary (high 0.85 / medium 0.65 / low 0.4; a π/4 line pair whose hump's channel-robust carrier is Br/8 from the line at least 0.65, labelled π/4-DQPSK — confirmed only from firm steep edges (quarter- and half-height midpoints within 0.01·Br) with kurtosis < 1.3, a guess from nulls or unfirm edges, a QPSK guess (carrier on the line) from firm edges with kurtosis ≥ 1.3; × 0.4 for a C4FM-like comb); MSK/OQPSK-like pair with a varying envelope | 0.9 | ADP's clock (≥ 0.5) agrees with the X^N Br (×1, ×2 or ×½, within 1 %; not ×½ when X^N's Br has at most [`CLOCK_FEW_SPS`] samples per symbol, where ADP at half of it is a subharmonic lock of a rect clock), the carrier is no tooth of an FM comb (sidelines within 4 dB of the line, a constant envelope) at least [`XN_OFF_CENTRE_BR`] off the band centre X^N measured nor half of a π/4 line pair the hump does not settle (π/4-DQPSK or a tilted QPSK), and the carrier is not on (or halfway between two) AOF tones of a grid ≥ 0.9 Br apart (≥ 3 tones, good blocks ≥ 50 %; X^N's Br when ADP is at twice it) that share the blocks (an MFSK), nor on (or halfway between) the two AOF tones of an FSK-2 ≥ 0.9 Br apart that both dwell half a symbol or longer; no weak envelope-only ADP clock (< [`ENVELOPE_CLOCK_MIN`]); and nothing else unsettles the line (`unsettled_line`: FSK tone lines in the plain spectrum, an X² line of an n-Ary ≥ 4, an X⁴ line of a PSK-8 (a clear one, or [`X4_COMB_LINES`] distinct comb positions of [`X4_COMB_DB`] or more: read as QPSK), a chosen line not clear and under [`WEAK_LINE_DB`], an offset ≥ [`XN_OFF_UNSETTLED_BR`] from the centre with a ±Br sideline within [`OFF_SIDE_DB`], a hump carrier off the line, an n-Ary 4 sideline within [`PI4_OPEN_DB`] with a flat envelope (π/4-DQPSK)); X^N's own clock pair at twice the Br it took from ADP, stronger than its ±Br sidelines, at few samples per symbol (a subharmonic lock); a weak X⁴ line whose equalized symbols keep rings that are not the same in every window (`QamEvidence::is_ambiguous`: a QAM or a QPSK through fading); an order outside [`STANDARD_PSK_ORDERS`] (PSK-3 / 6 / 16) without a high-confidence line (a PSK-16 reads as PSK-8) |
+//! | QAM | X^N QAM hint (weak X⁴ line confirmed by the equalized constellation: `E|y|⁴`, the QAM fit, and the same rings in every window of 256 symbols unless the fit is strong), neither an FM comb's tooth off the centre nor a π/4 line pair | 0.7 | as PSK |
 //! | CP-OFDM | Find CT + ADP for OFDM: reliable triangle 0.85, weak 0.4, no clock 0 (0.5 with Am ≥ 0.6) | 0.9 | ADP for OFDM: Reliable (or Weak) |
 //! | multitone | pseudo-OFDM comb plausible (× 0.6 below 4 tones); or ≥ 4 steady lines with a varying envelope; × 0.4 when the comb spacing is a pulse / burst rate; × (1 − 0.8 · constant envelope); a confident Multitone grid (K-6, T-25): at least 0.6 + 0.3 · its confidence (× (1 − 0.8 · constant envelope) too unless it confirms) | 0.8 (0.9 with a confident grid) | the comb's keying rate clocked by ADP on the envelope (confidence ≥ 0.5, the same Br within 1 %), or a confident Multitone grid (on/off contrast, symbol boundaries, a median of ≥ 2 tones per symbol) with a corrected kurtosis above 1.40 (not one tone at a time: an MFSK, also through an echo; unequal parallel tones read lower than equal ones, 3 dB apart 1.44) |
 //! | pulsed | ADP pulse-train PRF (0.75 with a low duty or kurtosis ≥ 3, else 0.45); short bursts with a low duty (0.4); LFM chirps of the centroid | 0.9 | ADP PRF with our own gating evidence, or linear sweeps in ≥ 25 % of the frames |
@@ -176,6 +176,35 @@ const MSK_COMB_H: (f64, f64) = (0.4, 0.6);
 const MSK_COMB_H_TOL: f64 = 0.02;
 /// Tolerance (× Br) of a line of another X^N order at the comb position of the chosen line.
 const ORDER_LINE_TOL_BR: f64 = 0.02;
+/// K-1: least prominence (dB) of an unclear X⁴ line of [`X4_COMB_LINES`] (noise peaks of
+/// the X⁴ candidates of a PSK-8 through echoes and fading reach 13.6 dB).
+const X4_COMB_DB: f64 = 14.0;
+/// K-1: X⁴ lines (clear or not, each at least [`X4_COMB_DB`]) on distinct positions of the
+/// comb `4·Fc + k·Br/2` (|k| ≤ 8) that unsettle a PSK-8 reading: a PSK-8 has no X⁴ line through any linear
+/// channel, a QPSK through a strong echo leaves its comb there, its carrier line notched (a
+/// QPSK at 2400 Bd through a one-symbol echo of 0.7 read a confirmed PSK-8 with three
+/// 15–18 dB X⁴ lines, none clear).
+const X4_COMB_LINES: usize = 2;
+/// K-4: the support of the QAM guess listed next to the PSK guess when PSK or QAM is open
+/// (`QamEvidence::is_ambiguous`), as a share of the PSK support: just under it, so the PSK
+/// reading of the X^N line stays first.
+const QAM_OPEN_SHARE: f64 = 0.95;
+/// K-1: the PSK orders reported from an X^N line of medium (or low) confidence; another
+/// order (PSK-3, PSK-6, PSK-16 — a first line at X³, X⁶ or X^16 that multipath, fading, a
+/// line comb of periodic keying or the noise gave) needs a high-confidence line to be
+/// confirmed, and a PSK-16 reads as the standard PSK-8 (its X^16 line is also a PSK-8's).
+pub const STANDARD_PSK_ORDERS: [u32; 3] = [2, 4, 8];
+/// K-1: least corrected envelope kurtosis of a linear modulation's hump read by AOF as a
+/// centre and two shoulders when X^N has no line (an FSK's envelope is constant, ≈ 1.0).
+const SHOULDER_KC: f64 = 1.15;
+/// K-1: an X^N line that is not clear and under this prominence (dB) does not settle a PSK
+/// (a QPSK under 2 Hz flat fading read a confirmed PSK-8 from an 8.3 dB X⁸ noise peak: the
+/// fade spreads every line of `z^N` over ±N·fd).
+const WEAK_LINE_DB: f64 = 10.0;
+/// K-1: most tones of an MFSK alphabet read from a pseudo-OFDM comb with a constant envelope
+/// (MFSK-64 / Olivia 64; Olivia's rare 128 / 256 tones are left to AOF): a longer comb is the
+/// line spectrum of a periodic keying (an idling RTTY: lines at the character rate).
+pub const MFSK_COMB_MAX_TONES: usize = 64;
 /// Samples per symbol up to which a rect pulse puts unfolded clock lines `k·Br` into `z^N`
 /// ([`at_clock_line`]).
 const CLOCK_FEW_SPS: f64 = 6.0;
@@ -645,6 +674,22 @@ fn psk_label(n: u32) -> String {
         4 => "QPSK".into(),
         n => format!("PSK-{n}"),
     }
+}
+
+/// K-1: pseudo-OFDM's comb `p` is the line spectrum of a periodic keying, not an MFSK alphabet
+/// (an RTTY idling on a repeated character: a comb at the character rate, 118 tones 6.67 Hz
+/// apart at 50 Bd between and around its two tones): more tones than any MFSK alphabet
+/// ([`MFSK_COMB_MAX_TONES`]); or AOF (good blocks ≥ 50 %) on one tone most of the time (an
+/// idle LTRS on its mark tone: a 64-tone comb at 10 Hz with one AOF tone; an MFSK alphabet
+/// moves between its tones); or many more tones than AOF's, much closer.
+fn keying_comb(p: &super::PseudoSummary, aof: Option<&super::AofSummary>) -> bool {
+    p.tones > MFSK_COMB_MAX_TONES
+        || aof.filter(|a| a.good_fraction >= 0.5).is_some_and(|a| {
+            a.tones.len() == 1
+                || (a.tones.len() >= 2
+                    && p.tones >= 2 * a.tones.len()
+                    && a.spacing.is_some_and(|sp| sp >= 2.0 * p.spacing_hz))
+        })
 }
 
 /// Supports of the classes, the ranked list with confidences and the parameters.
@@ -1138,9 +1183,11 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             let (d1, d2) = (a.tones[1] - a.tones[0], a.tones[2] - a.tones[1]);
             // … or a symmetric triple narrower than Br (the shoulders of a PSK hump; FSK
             // tones are at least ~Br/2 apart and rarely three).
+            // Without an X^N line (a QPSK under fast flat fading) a non-constant envelope
+            // tells the hump too: an FSK's is constant (K-1).
             let symmetric = (d1 - d2).abs() <= 0.15 * d1.max(d2)
                 && adp_br.is_some_and(|b| d1.max(d2) < 0.4 * b)
-                && xn.is_some_and(|x| x.n_ary.is_some());
+                && (xn.is_some_and(|x| x.n_ary.is_some()) || kc >= SHOULDER_KC);
             let centred = xn_fc.is_some_and(|fc| (a.tones[1] - fc).abs() <= tol);
             // Tones ≥ 0.9 Br apart that share the blocks are an MFSK grid, not a hump and its
             // shoulders (an MFSK-3 with h ≥ 1 whose X^N line falls near its middle tone).
@@ -1452,7 +1499,10 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
         let qam = x.qam_hint && !off_centre && !pi4_linear && !pi4_ambiguous;
         // K-4: what else the tools saw must fit the chosen line; each misfit withholds the
         // PSK / QAM confirmation (its carrier or class is not settled) and is named.
-        let mut unsettled = unsettled_line(
+        let Unsettled {
+            reasons: mut unsettled,
+            x4_rules_out_psk8,
+        } = unsettled_line(
             f,
             x,
             raw_aof_tones,
@@ -1460,6 +1510,21 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             pi4,
             adp_br.filter(|_| adp_conf >= 0.5),
         );
+        // K-4: a weak X⁴ line whose equalized symbols keep rings, only not the same in every
+        // window (a QAM through slow fading — or a QPSK through it): PSK or QAM is open.
+        if let Some(e) = x.qam_unsettled.filter(|_| !qam) {
+            unsettled.push(format!(
+                "X^N: the equalized symbols keep rings (E|y|^4 {:.2}, lower decile over windows \
+                 of {} symbols {:.2}, spread {:.2}; QAM vs QPSK fit {:+.3}/symbol) that are not \
+                 the same in every window: a QAM or a QPSK through a fading channel — PSK or \
+                 QAM is not settled",
+                e.k4,
+                crate::involution::QAM_WINDOW_SYMBOLS,
+                e.k4_low,
+                e.k4_spread,
+                e.llr
+            ));
+        }
         // An integer-index FSK's tones in the plain spectrum are evidence for the FSK, not only
         // against this line: the PSK / QAM support is halved (an ITA-2 with h = 9, read at a
         // harmonic of its keying rate, kept a QAM guess from X^12 level with its FSK-2).
@@ -1469,6 +1534,41 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 .and_then(|b| fsk_tone_lines(f, x, raw_aof_tones, b))
                 .is_some();
         let tone_damp = if tone_lines { 0.5 } else { 1.0 };
+        // K-4: X^N took ADP's Br (as given), but its own clock pair sits at twice it with
+        // few samples per symbol at that rate: ADP's lock is then a subharmonic of a rect
+        // clock (a rect BPSK at 2400 Bd sampled at 12000 Hz read a confirmed BPSK at 1200 Bd:
+        // the ±1200 Hz lines of z² are unfolded clock lines k·2400 Hz, its pair at ±2400 Hz).
+        let pair_double = x.clock_pair.zip(x.br).filter(|&(p, xb)| {
+            adp_br.is_some_and(|b| rel_err(b, xb) <= 0.01)
+                && few_sps(2.0 * xb)
+                && rel_err(p.spacing, 2.0 * xb) <= 0.01
+                && x.sides_db
+                    .is_some_and(|(lo, hi)| lo.min(hi) < p.weaker_db())
+        });
+        if let Some((p, xb)) = pair_double {
+            unsettled.push(format!(
+                "X^N: its own clock sidelines at ±{:.3} Hz are twice its Br {xb:.3} Bd (taken \
+                 from ADP) and stronger than the ±Br ones, at {:.1} samples per symbol of the \
+                 double rate: a subharmonic lock of a rect clock — the Br is not settled",
+                p.spacing,
+                f.sample_rate / p.spacing.max(1e-9)
+            ));
+        }
+        // K-1: a Br at the spacing of a keying comb ([`keying_comb`]) is the rate of a periodic
+        // keying (an idle RTTY's character rate: ADP at 10 Bd on a 75 Bd ITA-2 idling on LTRS,
+        // X² on its mark tone read a confirmed BPSK), not a symbol clock.
+        if let Some((p, b)) = pseudo
+            .filter(|p| p.plausible && keying_comb(p, aof))
+            .zip(x.br.or(adp_br))
+            .filter(|(p, b)| p.spacing_hz > 0.0 && rel_err(*b, p.spacing_hz) <= 0.01)
+        {
+            unsettled.push(format!(
+                "pseudo-OFDM: Br {b:.3} Bd is the spacing of a comb of {} tones {:.1}–{:.1} Hz, \
+                 the line spectrum of a periodic keying (an idling RTTY's character rate), not \
+                 a symbol clock",
+                p.tones, p.tones_hz.0, p.tones_hz.1
+            ));
+        }
         if adp_half {
             unsettled.push(format!(
                 "ADP: Br {:.3} Bd is half of X^N's Br {:.3} Bd at {:.1} samples per symbol: a \
@@ -1569,6 +1669,44 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             }
         }
         if let (Some(n), false) = (x.n_ary, qam) {
+            // K-1: a standard order unless the line is strong (STANDARD_PSK_ORDERS).
+            let nonstandard = !STANDARD_PSK_ORDERS.contains(&n)
+                && x.confidence != Some("high")
+                && periodic.is_none()
+                && !pi4_linear;
+            // An X⁴ line on the carrier's comb rules a PSK-8 out (E[a⁴] = 0): the X⁸ line is a
+            // QPSK's whose X⁴ carrier line the channel notched (K-1).
+            let x4_notched = n == 8 && x4_rules_out_psk8 && periodic.is_none() && !pi4_linear;
+            let n_label = if x4_notched {
+                4
+            } else if nonstandard && n == 16 {
+                8
+            } else {
+                n
+            };
+            if x4_notched {
+                unsettled.push(
+                    "read as QPSK: its X⁸ line is also a QPSK's, and the X⁴ lines rule a PSK-8 out"
+                        .into(),
+                );
+            }
+            if nonstandard {
+                unsettled.push(format!(
+                    "X^{}: a first line at a non-standard order with {} confidence only: \
+                     multipath, fading or a line comb gives such lines{}",
+                    x.order.unwrap_or(n),
+                    x.confidence.unwrap_or("low"),
+                    if n_label != n {
+                        format!(
+                            "; read as the standard {} (its X^{n} line is also a {}'s)",
+                            psk_label(n_label),
+                            psk_label(n_label)
+                        )
+                    } else {
+                        String::new()
+                    }
+                ));
+            }
             let mut base: f64 = match x.confidence {
                 Some("high") => 0.85,
                 Some("medium") => 0.65,
@@ -1633,7 +1771,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 } else if pi4_linear {
                     "π/4-DQPSK".into()
                 } else {
-                    psk_label(n)
+                    psk_label(n_label)
                 },
                 support: s.min(0.9),
                 evidence: ev,
@@ -1646,6 +1784,34 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                     && !pi4_ambiguous
                     && unsettled.is_empty(),
             });
+            // K-4: with PSK or QAM open (the ambiguous QAM evidence) the QAM reading is listed
+            // next to the PSK guess, a guess itself, a little under it (no n-Ary).
+            if let Some(e) = x
+                .qam_unsettled
+                .filter(|_| periodic.is_none() && !pi4_linear)
+            {
+                let mut ev = vec![format!("X^N: {}", x.verdict)];
+                adp_ev(&mut ev);
+                ev.push(env_ev.clone());
+                ev.push(format!(
+                    "X^N: the equalized symbols keep rings (E|y|^4 {:.2}, lower decile {:.2}, \
+                     spread {:.2} over windows of {} symbols; QAM vs QPSK fit {:+.3}/symbol) \
+                     that are not the same in every window: a QAM through a fading channel, or \
+                     a QPSK — PSK or QAM is not settled",
+                    e.k4,
+                    e.k4_low,
+                    e.k4_spread,
+                    crate::involution::QAM_WINDOW_SYMBOLS,
+                    e.llr
+                ));
+                c.push(Cand {
+                    class: SignalClass::Qam,
+                    label: "QAM".into(),
+                    support: QAM_OPEN_SHARE * s.min(GUESS_CAP),
+                    evidence: ev,
+                    confirmed: false,
+                });
+            }
         }
         if qam {
             let s: f64 = 0.6 * if br_ok { 1.0 } else { 0.85 } * tone_damp;
@@ -1861,8 +2027,10 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
         }
     }
     // A comb of tones with a constant envelope: an MFSK alphabet seen by pseudo-OFDM (when AOF
-    // did not resolve it).
-    if let Some(p) = pseudo.filter(|p| p.plausible && p.tones >= 3 && one_tone >= 0.5) {
+    // did not resolve it), unless it is the line spectrum of a periodic keying ([`keying_comb`]).
+    if let Some(p) =
+        pseudo.filter(|p| p.plausible && p.tones >= 3 && one_tone >= 0.5 && !keying_comb(p, aof))
+    {
         let mut ev = vec![format!(
             "pseudo-OFDM: comb of {} tones {:.1}–{:.1} Hz, spacing {:.3} Hz, with a nearly constant envelope",
             p.tones, p.tones_hz.0, p.tones_hz.1, p.spacing_hz
@@ -2211,9 +2379,13 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
 /// * n-Ary ≥ 4 and a clear X² line at 2·Fc or 2·Fc ± Br/2 ([`ORDER_LINE_TOL_BR`]): a QPSK,
 ///   PSK-8, π/4-DQPSK or QAM has no X² line through any linear channel (E[a²] = 0), an MSK /
 ///   GMSK / OQPSK has its X² pair there (its X⁴ line is on its carrier) and a BPSK its line;
-/// * n-Ary 8 and a clear X⁴ line on the comb `4·Fc + k·Br/2` (|k| ≤ 8): a PSK-8 has no X⁴
-///   line through any linear channel (E[a⁴] = 0); a QPSK or π/4-DQPSK whose X⁴ line a channel
-///   notched leaves its comb there (and an X⁸ line that looks like a PSK-8's);
+/// * the chosen line not clear and under [`WEAK_LINE_DB`] over its floor: a noise peak (a fade
+///   spreads the lines of `z^N`);
+/// * n-Ary 8 and a clear X⁴ line on the comb `4·Fc + k·Br/2` (|k| ≤ 8), or
+///   [`X4_COMB_LINES`] distinct comb positions with lines of [`X4_COMB_DB`] or more, none
+///   clear: a PSK-8 has no X⁴ line through any linear channel (E[a⁴] = 0); a QPSK or
+///   π/4-DQPSK whose X⁴ line a channel notched leaves its comb there (and an X⁸ line that
+///   looks like a PSK-8's). Flagged in [`Unsettled::x4_rules_out_psk8`];
 /// * the line [`XN_OFF_UNSETTLED_BR`]…[`XN_OFF_MAX_BR`] × Br off the band centre (no π/4
 ///   line) with a ±Br sideline within [`OFF_SIDE_DB`] of it, unless the hump's carrier is on
 ///   the line: a tooth of the X^N comb (an MSK's X² pair, a notched carrier's neighbour);
@@ -2231,15 +2403,29 @@ fn unsettled_line(
     xn_off: Option<XnOffset>,
     pi4: Option<Pi4>,
     adp_br: Option<f64>,
-) -> Vec<String> {
+) -> Unsettled {
     let pi4_linear = matches!(pi4, Some(Pi4::Linear(_) | Pi4::Likely(_)));
     let mut out = Vec::new();
+    let mut x4_rules_out_psk8 = false;
     let (Some(n), Some(fc)) = (x.n_ary, x.carrier) else {
-        return out;
+        return Unsettled::default();
     };
     let Some(br) = x.br.or(adp_br).filter(|b| b.is_finite() && *b > 0.0) else {
-        return out;
+        return Unsettled::default();
     };
+    if let Some(l) = x
+        .order_lines
+        .iter()
+        .find(|l| Some(l.n) == x.order && (l.carrier - fc).abs() <= ORDER_LINE_TOL_BR * br)
+        && !l.clear
+        && l.prominence_db < WEAK_LINE_DB
+    {
+        out.push(format!(
+            "X^{}: the line is {:.1} dB over its floor and not clear: a noise peak can give it \
+             (a fade spreads the lines of z^N)",
+            l.n, l.prominence_db
+        ));
+    }
     if let Some((f1, f2, k)) = fsk_tone_lines(f, x, aof_tones, br) {
         out.push(format!(
             "plain spectrum: two switching lines at {f1:.1} / {f2:.1} Hz, {k}·Br/2 apart: the \
@@ -2274,12 +2460,48 @@ fn unsettled_line(
     if n == 8 {
         let comb: Vec<f64> = (-8..=8).map(|k| f64::from(k) * 0.125).collect();
         if let Some(l) = line_at(4, &comb) {
+            x4_rules_out_psk8 = true;
             out.push(format!(
                 "X⁴: a clear line at 4 × {:.1} Hz ({:+.3} × Br from the carrier): a PSK-8 has no \
                  X⁴ line — a QPSK / π/4-DQPSK whose X⁴ carrier line a channel notched",
                 l.carrier,
                 (l.carrier - fc) / br
             ));
+        } else {
+            // Several strong X⁴ lines on distinct comb positions, none clear (K-1; one
+            // smeared line found twice counts once). A rect pulse's clock lines are left out as
+            // above; an RRC signal has none there.
+            let mut on_comb: Vec<(i32, f64)> = x
+                .order_lines
+                .iter()
+                .filter_map(|l| {
+                    let off = (l.carrier - fc) / br;
+                    let k = (off * 8.0).round();
+                    (l.n == 4
+                        && l.prominence_db >= X4_COMB_DB
+                        && k.abs() <= 8.0
+                        && (off - k / 8.0).abs() <= ORDER_LINE_TOL_BR
+                        && !(rect && at_clock_line(4.0 * l.carrier, br, f.sample_rate, fc, rect)))
+                    .then_some((k as i32, off))
+                })
+                .collect();
+            on_comb.sort_by_key(|c| c.0);
+            on_comb.dedup_by_key(|c| c.0);
+            let on_comb: Vec<f64> = on_comb.into_iter().map(|c| c.1).collect();
+            if on_comb.len() >= X4_COMB_LINES {
+                x4_rules_out_psk8 = true;
+                out.push(format!(
+                    "X⁴: {} lines of {X4_COMB_DB} dB or more on the comb 4·Fc + k·Br/2 (at {} × Br \
+                     from the carrier): a PSK-8 has no X⁴ line — a QPSK whose X⁴ carrier line a \
+                     strong echo notched",
+                    on_comb.len(),
+                    on_comb
+                        .iter()
+                        .map(|o| format!("{o:+.3}"))
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                ));
+            }
         }
     }
     // A hump carrier on the line (from features no channel moves) settles it: the channel
@@ -2344,7 +2566,20 @@ fn unsettled_line(
             fc + k * br / 8.0
         ));
     }
-    out
+    Unsettled {
+        reasons: out,
+        x4_rules_out_psk8,
+    }
+}
+
+/// [`unsettled_line`]'s result.
+#[derive(Debug, Default)]
+struct Unsettled {
+    /// The reasons, each an evidence line (empty: the line settles the carrier).
+    reasons: Vec<String>,
+    /// n-Ary 8 and X⁴ lines on the carrier's comb (a clear one, or several strong ones): a
+    /// PSK-8 is ruled out, the X⁸ line is a QPSK's whose X⁴ carrier line a channel notched.
+    x4_rules_out_psk8: bool,
 }
 
 /// ADP's clock is a weak line of the envelope detector alone (below [`ENVELOPE_CLOCK_MIN`],
@@ -2807,6 +3042,15 @@ fn parameters(class: SignalClass, label: &str, f: &Features, t: &Tools) -> Param
             if let Some(x) = xn {
                 p.carrier = x.carrier;
                 p.n_ary = x.n_ary;
+                // The label's order where `decide` read another than X^N's (a medium X^16
+                // line as PSK-8, an X⁸ line over X⁴ comb lines as QPSK).
+                if let Some(m) = [2u32, 4, 8].into_iter().find(|&m| label == psk_label(m)) {
+                    p.n_ary = Some(m);
+                }
+                // The QAM guess of ambiguous QAM evidence has no order.
+                if class == SignalClass::Qam && x.qam_unsettled.is_some() && !x.qam_hint {
+                    p.n_ary = None;
+                }
                 if let Some((fc, br, _, _)) = x.msk_like {
                     p.carrier = Some(fc);
                     if p.br.is_none() {

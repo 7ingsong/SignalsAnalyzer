@@ -1677,19 +1677,26 @@ impl AutoHarmonics {
                     e.k4,
                     e.llr,
                     match (e.is_qam(), x12) {
-                        (true, _) => "QAM-like",
+                        (true, _) => "QAM-like".to_string(),
                         (false, false) if e.k4 > QAM_K4_MAX => {
-                            "no constellation (bursts with gaps, or noise?), no QAM hint"
+                            "no constellation (bursts with gaps, or noise?), no QAM hint".into()
                         }
+                        (false, false) if e.k4 >= QAM_K4_MIN && e.llr > 0.0 => format!(
+                            "rings that come and go over windows of {QAM_WINDOW_SYMBOLS} \
+                             symbols (lower decile of E|y|^4 {:.2}, spread {:.2}): residual \
+                             ISI of a fading channel (QPSK?), not QAM's rings, no QAM hint",
+                            e.k4_low, e.k4_spread
+                        ),
                         (false, false) => {
-                            "not QAM-like (QPSK through multipath / noise?), no QAM hint"
+                            "not QAM-like (QPSK through multipath / noise?), no QAM hint".into()
                         }
                         (false, true) if e.k4 < QAM_K4_MIN => {
                             "constant modulus after equalization: not QAM (PSK-12?); X^12 \
                              alone does not fix the n-Ary, confidence low"
+                                .into()
                         }
                         (false, true) => {
-                            "not QAM-like; X^12 alone does not fix the n-Ary, confidence low"
+                            "not QAM-like; X^12 alone does not fix the n-Ary, confidence low".into()
                         }
                     }
                 ),
@@ -4755,6 +4762,30 @@ const QAM_EVIDENCE_STEPS: usize = 8;
 /// 0.4 / 4 s): QAM-16 / QAM-64 ≥ 1.29; QPSK ≤ 1.19 from 12 dB, up to 1.31 at 6–8 dB (where
 /// the likelihood test decides).
 pub const QAM_K4_MIN: f64 = 1.25;
+/// Symbols of the local power that normalises each symbol for [`QamEvidence::k4_low`]
+/// (centred; 32 symbols are 27 ms at 1200 Bd, short against an HF fade of 0.1–2 Hz).
+pub const QAM_LOCAL_SYMBOLS: usize = 32;
+/// Symbols per window of [`QamEvidence::k4_low`].
+pub const QAM_WINDOW_SYMBOLS: usize = 256;
+/// Fewest windows for the lower decile of [`QamEvidence::k4_low`].
+pub const QAM_MIN_WINDOWS: usize = 4;
+/// Fewest windows for [`QamEvidence::k4_spread`] (with fewer, its deciles would be the
+/// extreme windows: 0, not tested).
+pub const QAM_SPREAD_MIN_WINDOWS: usize = 10;
+/// Least [`QamEvidence::k4_low`] of QAM ([`QamEvidence::is_qam`]). A noiseless QAM-16 window
+/// of 256 symbols scatters by ≈ 0.07 about 1.32 (two windows of 16 below 1.12 are rare);
+/// the measured lower deciles are ≥ 1.27 for QAM-16 / QAM-64 at 6–14 dB.
+pub const QAM_K4_LOW_MIN: f64 = 1.12;
+/// Largest [`QamEvidence::k4_spread`] of QAM ([`QamEvidence::is_qam`]): QAM-16 / 32 / 64 at
+/// 6–40 dB, clean and through an echo, 1.2–4 s: ≤ 0.11; QPSK through two-path Rayleigh
+/// fading (0.2–1 Hz, ½–1½ symbols, −3…0 dB, 10–30 dB): ≥ 0.27.
+pub const QAM_K4_SPREAD_MAX: f64 = 0.2;
+/// [`QamEvidence::llr`] from which the QAM model fits so much better than QPSK that the
+/// windowed tests ([`QAM_K4_LOW_MIN`], [`QAM_K4_SPREAD_MAX`]) are not needed
+/// ([`QamEvidence::is_qam`]). QPSK through two-path Rayleigh fading (K-1 sweep) ≤ 0.035; a
+/// rect QAM-16 at 40 samples per symbol, 16 dB, through a tilt: 0.44 (its windows spread by
+/// 0.29: the local power of 32 symbols scatters).
+pub const QAM_LLR_STRONG: f64 = 0.15;
 /// `E|y|⁴` above which the equalized symbols are no constellation at all: Gaussian noise gives
 /// 2, QAM-16 at an equalized SNR of 3 dB ≈ 1.70, symbols of bursts with gaps between them
 /// `1/duty` (bursts of 0.16 s every 0.5 s: 4.0, a "probably QAM" that was none).
@@ -4784,13 +4815,51 @@ pub struct QamEvidence {
     /// QPSK, each a mixture of circular Gaussian clusters around the unit-power points with
     /// the noise variance fitted (maximum likelihood); > 0 favours QAM.
     pub llr: f64,
+    /// The lower decile of `E|y|⁴` over windows of [`QAM_WINDOW_SYMBOLS`], each symbol
+    /// normalised by the mean power of the [`QAM_LOCAL_SYMBOLS`] around it ([`low_k4`]; with
+    /// fewer than [`QAM_MIN_WINDOWS`] windows the whole fragment normalised so). A QAM keeps
+    /// its rings in every window (≥ 1.24 at 6–14 dB through echoes); a QPSK through a fading
+    /// channel that the fixed equalizer does not follow (a flat fade, a Doppler-spread echo)
+    /// has rings of residual ISI that come and go, and stretches where its modulus is nearly
+    /// constant (≤ 1.11 in the K-1 sweep of two-path Rayleigh channels; its `k4` 1.4–2.1 and
+    /// its `llr` up to 0.035 read QAM).
+    pub k4_low: f64,
+    /// The spread of the windows' `E|y|⁴` of [`Self::k4_low`]: upper minus lower decile (0
+    /// with fewer than [`QAM_SPREAD_MIN_WINDOWS`] windows). A QAM's rings are the same in every
+    /// window (≤ 0.11 at 6–40 dB, the scatter of 256 symbols' fourth moment); the residual ISI
+    /// of a QPSK through a two-path fading channel comes and goes with the fades (≥ 0.27 in
+    /// the K-1 sweep, also where the channel never leaves a clean stretch).
+    pub k4_spread: f64,
 }
 
 impl QamEvidence {
-    /// The constellation is QAM-like: `E|y|⁴` from [`QAM_K4_MIN`] up to [`QAM_K4_MAX`] and a
-    /// QAM model fits better than QPSK.
+    /// The constellation is QAM-like: `E|y|⁴` from [`QAM_K4_MIN`] up to [`QAM_K4_MAX`], a
+    /// QAM model fits better than QPSK, and the rings stay in every window (lower decile
+    /// [`QAM_K4_LOW_MIN`], spread [`QAM_K4_SPREAD_MAX`]) unless the QAM model fits far better
+    /// ([`QAM_LLR_STRONG`]).
     pub fn is_qam(&self) -> bool {
-        (QAM_K4_MIN..=QAM_K4_MAX).contains(&self.k4) && self.llr > 0.0
+        (QAM_K4_MIN..=QAM_K4_MAX).contains(&self.k4)
+            && self.llr > 0.0
+            && (self.llr >= QAM_LLR_STRONG
+                || (self.k4_low >= QAM_K4_LOW_MIN && self.k4_spread <= QAM_K4_SPREAD_MAX))
+    }
+
+    /// Not [`Self::is_qam`], but neither a constant modulus: a QAM model fits better than
+    /// QPSK and the windows keep rings in their lower decile (≥ [`QAM_K4_LOW_MIN`], or ≥
+    /// [`QAM_K4_MIN`] where the whole fragment's `E|y|⁴` is above [`QAM_K4_MAX`]: fades
+    /// between the windows), only not the same rings in every window. A QAM through slow
+    /// fading (two-path Rayleigh 0.2–0.3 Hz: lower decile 1.28–1.41, spread 0.22–0.40) and a
+    /// QPSK through it (lower decile up to 1.26) both give this: PSK or QAM is open (K-4).
+    pub fn is_ambiguous(&self) -> bool {
+        let low_min = if self.k4 <= QAM_K4_MAX {
+            QAM_K4_LOW_MIN
+        } else {
+            QAM_K4_MIN
+        };
+        !self.is_qam()
+            && self.k4 >= QAM_K4_MIN
+            && self.llr > 0.0
+            && (low_min..=QAM_K4_MAX).contains(&self.k4_low)
     }
 }
 
@@ -4833,6 +4902,7 @@ pub fn qam_evidence(
         .map(|v| (v.0 * v.0 + v.1 * v.1).powi(2))
         .sum::<f64>()
         / n;
+    let (k4_low, k4_spread) = low_k4(&y);
     let points = |kind, m| -> Vec<(f64, f64)> {
         Constellation::new(kind, m)
             .points()
@@ -4853,7 +4923,64 @@ pub fn qam_evidence(
         symbols: y.len(),
         k4,
         llr: qam - psk4,
+        k4_low,
+        k4_spread,
     })
+}
+
+/// [`QamEvidence::k4_low`] and [`QamEvidence::k4_spread`] of the unit-power symbols `y`
+/// (time order).
+fn low_k4(y: &[(f64, f64)]) -> (f64, f64) {
+    let mut v: Vec<f64> = y
+        .as_chunks::<QAM_WINDOW_SYMBOLS>()
+        .0
+        .iter()
+        .map(|c| local_k4(c, QAM_LOCAL_SYMBOLS))
+        .collect();
+    if v.len() < QAM_MIN_WINDOWS {
+        return (local_k4(y, QAM_LOCAL_SYMBOLS), 0.0);
+    }
+    v.sort_by(f64::total_cmp);
+    // Interpolated quantile of the sorted windows.
+    let q = |p: f64| {
+        let x = p * (v.len() - 1) as f64;
+        let (i, t) = (x.floor() as usize, x.fract());
+        v[i] + t * (v[(i + 1).min(v.len() - 1)] - v[i])
+    };
+    let low = q(0.1);
+    let spread = if v.len() >= QAM_SPREAD_MIN_WINDOWS {
+        q(0.9) - low
+    } else {
+        0.0
+    };
+    (low, spread)
+}
+
+/// `E|y|⁴` of the symbols `y`, each normalised by the mean power of the `w` symbols around
+/// it (a centred window, clipped at the ends; [`QamEvidence::k4_low`]). 0 when empty.
+fn local_k4(y: &[(f64, f64)], w: usize) -> f64 {
+    let n = y.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let p: Vec<f64> = y.iter().map(|v| v.0 * v.0 + v.1 * v.1).collect();
+    let mut cum = vec![0.0f64; n + 1];
+    for (i, &v) in p.iter().enumerate() {
+        cum[i + 1] = cum[i] + v;
+    }
+    let h = w.max(2) / 2;
+    let mut acc = 0.0;
+    let mut used = 0usize;
+    for (i, &v) in p.iter().enumerate() {
+        let a = i.saturating_sub(h);
+        let b = (i + h).min(n);
+        let m = (cum[b] - cum[a]) / (b - a) as f64;
+        if m > 0.0 {
+            acc += (v / m).powi(2);
+            used += 1;
+        }
+    }
+    if used == 0 { 0.0 } else { acc / used as f64 }
 }
 
 /// Mean log-likelihood per symbol of unit-power symbols `y` under equiprobable circular
@@ -5129,6 +5256,67 @@ mod tests {
             ..plain
         };
         assert!(!br_fits(&none, 2400.0, 3011.0, Some(2400.0)));
+    }
+
+    /// [`local_k4`] / [`low_k4`]: a constant modulus is 1 under any slow gain; QAM-16's rings
+    /// stay; a slowly faded constant modulus loses the fade that the global `E|y|⁴` sees, and
+    /// rings that come and go leave the windows without them at the lower decile.
+    #[test]
+    fn local_and_low_k4_remove_a_fade_and_keep_rings() {
+        let n = 4000;
+        let fade = |i: usize| 0.2 + (std::f64::consts::TAU * i as f64 / 1500.0).sin().abs();
+        let psk: Vec<(f64, f64)> = (0..n)
+            .map(|i| {
+                let a = fade(i);
+                let ph =
+                    std::f64::consts::FRAC_PI_2 * (i * 7 % 4) as f64 + 0.25 * std::f64::consts::PI;
+                (a * ph.cos(), a * ph.sin())
+            })
+            .collect();
+        let global = {
+            let p = psk.iter().map(|v| v.0 * v.0 + v.1 * v.1).sum::<f64>() / n as f64;
+            psk.iter()
+                .map(|v| ((v.0 * v.0 + v.1 * v.1) / p).powi(2))
+                .sum::<f64>()
+                / n as f64
+        };
+        assert!(global > 1.3, "faded PSK global k4 {global}");
+        let l = local_k4(&psk, QAM_LOCAL_SYMBOLS);
+        assert!(l < 1.02, "faded PSK local k4 {l}");
+        let q = noisy(crate::phaseplane::ConstellationKind::Qam16, 16, 0.002);
+        let l = local_k4(&q, QAM_LOCAL_SYMBOLS);
+        assert!(l > 1.25, "QAM-16 local k4 {l}");
+        let (l, sp) = low_k4(&q);
+        assert!(l > QAM_K4_LOW_MIN + 0.1, "QAM-16 low k4 {l}");
+        assert!(sp < QAM_K4_SPREAD_MAX - 0.1, "QAM-16 k4 spread {sp}");
+        let (l, _) = low_k4(&psk);
+        assert!(l < 1.02, "faded PSK low k4 {l}");
+        // A constant modulus whose ring structure (residual ISI) comes and goes: in the
+        // first 3 of every 4 windows two rings, in the 4th none.
+        let isi: Vec<(f64, f64)> = (0..n)
+            .map(|i| {
+                let ring = (i / QAM_WINDOW_SYMBOLS) % 4 != 3 && i % 2 == 0;
+                let a = if ring { 2.0 } else { 1.0 };
+                let ph = std::f64::consts::FRAC_PI_2 * (i * 7 % 4) as f64;
+                (a * ph.cos(), a * ph.sin())
+            })
+            .collect();
+        assert!(local_k4(&isi, QAM_LOCAL_SYMBOLS) > 1.2);
+        let (l, sp) = low_k4(&isi);
+        assert!(l < QAM_K4_LOW_MIN, "ISI that comes and goes: low k4 {l}");
+        assert!(
+            sp > QAM_K4_SPREAD_MAX,
+            "ISI that comes and goes: k4 spread {sp}"
+        );
+        // 4–9 windows: the interpolated lower decile, no spread (it would be max − min).
+        let (l, sp) = low_k4(&isi[..QAM_WINDOW_SYMBOLS * (QAM_SPREAD_MIN_WINDOWS - 1)]);
+        assert_eq!(sp, 0.0);
+        assert!(l < QAM_K4_LOW_MIN, "9 windows: low k4 {l}");
+        // Fewer than QAM_MIN_WINDOWS windows: the whole fragment, no spread.
+        let short = &q[..QAM_WINDOW_SYMBOLS * QAM_MIN_WINDOWS - 1];
+        assert_eq!(low_k4(short), (local_k4(short, QAM_LOCAL_SYMBOLS), 0.0));
+        assert_eq!(local_k4(&[], QAM_LOCAL_SYMBOLS), 0.0);
+        assert_eq!(local_k4(&[(0.0, 0.0); 10], QAM_LOCAL_SYMBOLS), 0.0);
     }
 
     #[test]

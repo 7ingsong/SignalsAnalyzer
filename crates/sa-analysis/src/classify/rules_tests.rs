@@ -80,6 +80,7 @@ fn xn(n_ary: Option<u32>, msk: bool) -> XnSummary {
         carrier: Some(1800.0),
         confidence: Some("high"),
         qam_hint: false,
+        qam_unsettled: None,
         msk_like: msk.then_some((1800.0, 1200.0, 3000.0, 4200.0)),
         fsk_like: None,
         plain_fsk: None,
@@ -1049,6 +1050,7 @@ fn pi4_from_an_unfirm_hump_is_a_guess() {
         adp: Some(adp(Some(2400.0), 1.0)),
         harmonics: Some(XnSummary {
             qam_hint: true,
+            qam_unsettled: None,
             hump_carrier: Some(Hump {
                 carrier: 3005.0,
                 method,
@@ -1397,6 +1399,11 @@ fn x4_line_withholds_the_psk8_confirmation() {
     assert_psk_guess(&f, &psk8(vec![order_line(4, 1850.0)]), "X⁴: a clear line");
     assert_psk_guess(&f, &psk8(vec![order_line(4, 2000.0)]), "X⁴: a clear line");
     assert_psk_confirmed(&f, &psk8(vec![order_line(4, 1910.0)]), "X⁴ off the comb");
+    // The X⁸ line is a QPSK's: read as a QPSK guess.
+    let (ranked, params) = decide(&f, &psk8(vec![order_line(4, 1850.0)]));
+    assert_eq!(ranked[0].label, "QPSK", "{ranked:?}");
+    assert!(ranked[0].confidence <= GUESS_CAP, "{ranked:?}");
+    assert_eq!(params.n_ary, Some(4));
 }
 
 /// Aliasing: lines of z^N at k·Br, also folded at the sample rate, are clock lines.
@@ -2675,4 +2682,275 @@ fn leading_unknown_is_at_most_the_guess_cap() {
     assert_eq!(ranked[0].class, SignalClass::Unknown, "{ranked:?}");
     assert!(ranked[0].confidence <= GUESS_CAP + 1e-9, "{ranked:?}");
     assert!(ranked[0].confidence >= UNKNOWN_BELOW, "{ranked:?}");
+}
+
+/// K-1: several strong X⁴ lines on the Br/8 comb of a PSK-8 reading, none of them clear (a
+/// QPSK through a strong echo), withhold the confirmation; one such line, lines under
+/// X4_COMB_DB or off the comb do not.
+#[test]
+fn unclear_x4_comb_withholds_the_psk8_confirmation() {
+    let f = feats();
+    let line = |carrier: f64, db: f64| crate::classify::XnLine {
+        n: 4,
+        carrier,
+        prominence_db: db,
+        clear: false,
+    };
+    let psk8 = |lines| {
+        let mut t = qpsk_with(lines);
+        let x = t.harmonics.as_mut().unwrap();
+        x.n_ary = Some(8);
+        x.order = Some(8);
+        x.confidence = Some("medium");
+        t
+    };
+    // Br 1200, carrier 1850: the comb is 1850 + k·150 Hz.
+    assert_psk_guess(
+        &f,
+        &psk8(vec![line(2150.0, 17.7), line(1550.0, 16.3)]),
+        "X⁴: 2 lines of 14 dB or more on the comb",
+    );
+    // Read as QPSK: the X⁴ lines rule a PSK-8 out.
+    let (ranked, params) = decide(&f, &psk8(vec![line(2150.0, 17.7), line(1550.0, 16.3)]));
+    assert_eq!(ranked[0].label, "QPSK", "{ranked:?}");
+    assert_eq!(params.n_ary, Some(4));
+    assert_psk_confirmed(&f, &psk8(vec![line(2150.0, 17.7)]), "one line");
+    assert_eq!(top(&f, &psk8(vec![line(2150.0, 17.7)])).label, "PSK-8");
+    assert_psk_confirmed(
+        &f,
+        &psk8(vec![line(2150.0, 13.5), line(1550.0, 13.0)]),
+        "noise peaks",
+    );
+    assert_psk_confirmed(
+        &f,
+        &psk8(vec![line(2120.0, 17.7), line(1580.0, 16.3)]),
+        "off the comb",
+    );
+    // One smeared line found twice (two candidates on the same comb position) counts once.
+    assert_psk_confirmed(
+        &f,
+        &psk8(vec![line(2150.0, 17.7), line(2153.0, 16.3)]),
+        "one comb position",
+    );
+}
+
+/// K-4: a weak X⁴ line whose equalized symbols keep rings that are not the same in every
+/// window (`QamEvidence::is_ambiguous`: a QAM or a QPSK through slow fading) leaves PSK or QAM
+/// open: the QPSK is a guess.
+#[test]
+fn ambiguous_qam_evidence_withholds_the_psk_confirmation() {
+    let f = feats();
+    let mut t = qpsk_with(Vec::new());
+    assert_psk_confirmed(&f, &t, "no QAM evidence");
+    t.harmonics.as_mut().unwrap().qam_unsettled = Some(crate::involution::QamEvidence {
+        carrier: 1850.0,
+        br: 1200.0,
+        symbols: 4000,
+        k4: 1.64,
+        llr: 0.003,
+        k4_low: 1.33,
+        k4_spread: 0.3,
+    });
+    assert_psk_guess(&f, &t, "PSK or QAM is not settled");
+    // Both readings are listed: the QPSK guess first, a QAM guess just under it.
+    let (ranked, params) = decide(&f, &t);
+    assert_eq!(ranked[0].label, "QPSK", "{ranked:?}");
+    let q = ranked
+        .iter()
+        .find(|r| r.class == SignalClass::Qam)
+        .unwrap_or_else(|| panic!("no QAM alternative: {ranked:?}"));
+    assert!(q.support < ranked[0].support, "{ranked:?}");
+    assert!(q.confidence <= GUESS_CAP, "{ranked:?}");
+    assert_eq!(params.n_ary, Some(4));
+    // Applied as QAM: no order.
+    assert_eq!(parameters(SignalClass::Qam, "QAM", &f, &t).n_ary, None);
+}
+
+/// K-1: a first line at a non-standard order (PSK-3 / PSK-6 / PSK-16) of medium confidence is
+/// a guess, a PSK-16 reads as PSK-8 (with n-Ary 8); a high-confidence line keeps its order.
+#[test]
+fn non_standard_orders_need_a_high_confidence_line() {
+    let f = feats();
+    let order = |n: u32, conf: &'static str| {
+        let mut t = qpsk_with(Vec::new());
+        let x = t.harmonics.as_mut().unwrap();
+        x.n_ary = Some(n);
+        x.order = Some(n);
+        x.confidence = Some(conf);
+        t
+    };
+    for n in [3u32, 6, 16] {
+        assert_psk_guess(&f, &order(n, "medium"), "a non-standard order");
+        let r = top(&f, &order(n, "high"));
+        assert_eq!(r.label, format!("PSK-{n}"), "{r:?}");
+        assert!(r.confidence > GUESS_CAP, "{r:?}");
+    }
+    let (ranked, params) = decide(&f, &order(16, "medium"));
+    assert_eq!(ranked[0].label, "PSK-8", "{ranked:?}");
+    assert!(
+        ranked[0]
+            .evidence
+            .iter()
+            .any(|e| e.contains("read as the standard PSK-8")),
+        "{ranked:?}"
+    );
+    assert_eq!(params.n_ary, Some(8));
+    let r = top(&f, &order(3, "medium"));
+    assert_eq!(r.label, "PSK-3", "{r:?}");
+    for n in [2u32, 4, 8] {
+        assert_psk_confirmed(&f, &order(n, "medium"), "standard order");
+    }
+}
+
+/// K-1: a pseudo-OFDM comb with a constant envelope is an MFSK alphabet only up to
+/// MFSK_COMB_MAX_TONES tones and when AOF's own tones are not a few far wider apart (an idle
+/// RTTY's line spectrum at its character rate).
+#[test]
+fn keying_comb_is_no_mfsk_alphabet() {
+    let f = feats();
+    let comb = |tones: usize, spacing: f64| PseudoSummary {
+        spacing_hz: spacing,
+        br: Some(spacing),
+        tones,
+        tones_hz: (1000.0, 1000.0 + spacing * (tones - 1) as f64),
+        contrast_db: 30.0,
+        plausible: true,
+        seconds: 10.0,
+    };
+    let mfsk = |t: &Tools| {
+        decide(&f, t)
+            .0
+            .into_iter()
+            .find(|r| r.class == SignalClass::Mfsk)
+    };
+    let t = Tools {
+        adp: Some(adp(Some(31.25), 1.0)),
+        pseudo: Some(comb(16, 31.25)),
+        ..Tools::default()
+    };
+    assert_eq!(mfsk(&t).map(|r| r.label), Some("MFSK-16".to_string()));
+    let long = Tools {
+        adp: Some(adp(Some(6.667), 1.0)),
+        pseudo: Some(comb(MFSK_COMB_MAX_TONES + 1, 6.667)),
+        ..Tools::default()
+    };
+    assert!(mfsk(&long).is_none(), "{:?}", decide(&f, &long).0);
+    // AOF resolved two tones 450 Hz apart; the comb's 40 lines are 6.67 Hz apart.
+    let mut two = aof(&[1275.0, 1725.0]);
+    two.spacing = Some(450.0);
+    let rtty = Tools {
+        adp: Some(adp(Some(6.667), 1.0)),
+        aof: Some(two),
+        pseudo: Some(comb(40, 6.667)),
+        ..Tools::default()
+    };
+    let ranked = decide(&f, &rtty).0;
+    assert!(
+        ranked.iter().all(|r| !r.label.starts_with("MFSK-40")),
+        "{ranked:?}"
+    );
+    // An idle LTRS at 75 Bd: AOF on its mark tone, a comb of exactly 64 lines at the
+    // character rate (10 Hz).
+    let ltrs = Tools {
+        adp: Some(adp(Some(10.0), 1.0)),
+        aof: Some(aof(&[1712.5])),
+        pseudo: Some(comb(MFSK_COMB_MAX_TONES, 10.0)),
+        ..Tools::default()
+    };
+    assert!(mfsk(&ltrs).is_none(), "{:?}", decide(&f, &ltrs).0);
+    // A PSK reading at the comb's spacing is a periodic keying's rate, not a symbol clock.
+    let mut psk = qpsk_with(Vec::new());
+    let br = psk.harmonics.as_ref().unwrap().br.unwrap();
+    assert_psk_confirmed(&f, &psk, "no comb");
+    psk.pseudo = Some(comb(MFSK_COMB_MAX_TONES + 1, br));
+    assert_psk_guess(&f, &psk, "the line spectrum of a periodic keying");
+    psk.pseudo = Some(comb(MFSK_COMB_MAX_TONES + 1, 1.5 * br));
+    assert_psk_confirmed(&f, &psk, "a comb at another spacing");
+}
+
+/// K-4: X^N's Br taken from ADP with X^N's own clock pair at twice it, stronger than the ±Br
+/// sidelines, at few samples per symbol of the double rate: a subharmonic lock, no
+/// confirmation. At many samples per symbol, or with the ±Br sidelines stronger, nothing.
+#[test]
+fn clock_pair_at_twice_the_br_withholds_the_confirmation() {
+    let bpsk = |sr: f64, sides: (f64, f64)| {
+        let mut f = feats();
+        f.sample_rate = sr;
+        let mut t = qpsk_with(Vec::new());
+        let x = t.harmonics.as_mut().unwrap();
+        x.n_ary = Some(2);
+        x.order = Some(2);
+        x.carrier = Some(1800.0);
+        x.br = Some(1200.0);
+        x.sides_db = Some(sides);
+        x.clock_pair = Some(crate::classify::SidePair {
+            spacing: 2400.0,
+            lower_db: 31.7,
+            upper_db: 32.5,
+            line_db: 51.8,
+        });
+        (f, t)
+    };
+    let (f, t) = bpsk(12000.0, (28.2, 31.5));
+    assert_psk_guess(&f, &t, "twice its Br");
+    let (f, t) = bpsk(48000.0, (28.2, 31.5));
+    assert_psk_confirmed(&f, &t, "many samples per symbol");
+    let (f, t) = bpsk(12000.0, (33.0, 34.0));
+    assert_psk_confirmed(&f, &t, "the ±Br sidelines stronger");
+}
+
+/// K-1: the chosen X^N line itself weak (under WEAK_LINE_DB) and not clear withholds the
+/// confirmation; clear or stronger it does not.
+#[test]
+fn weak_unclear_chosen_line_is_no_confirmation() {
+    let f = feats();
+    let chosen = |db: f64, clear: bool| {
+        qpsk_with(vec![crate::classify::XnLine {
+            n: 4,
+            carrier: 1850.0,
+            prominence_db: db,
+            clear,
+        }])
+    };
+    assert_psk_guess(&f, &chosen(8.3, false), "not clear: a noise peak");
+    assert_psk_confirmed(&f, &chosen(8.3, true), "clear");
+    assert_psk_confirmed(&f, &chosen(14.0, false), "strong");
+}
+
+/// K-1: three symmetric AOF tones closer than 0.4·Br without any X^N line are a hump and its
+/// shoulders when the envelope is not constant (a QPSK under fast flat fading read a confirmed
+/// MFSK-3); with a constant envelope they stay an MFSK reading.
+#[test]
+fn shoulders_without_an_xn_line_need_a_constant_envelope_for_mfsk() {
+    let mut f = feats();
+    let mut a = aof(&[1470.0, 1800.0, 2130.0]);
+    a.spacing = Some(330.0);
+    let t = Tools {
+        adp: Some(adp(Some(1200.0), 1.0)),
+        aof: Some(a),
+        harmonics: Some(xn(None, false)),
+        ..Tools::default()
+    };
+    f.kurtosis_corrected = 1.2;
+    let m = decide(&f, &t)
+        .0
+        .into_iter()
+        .find(|r| r.class == SignalClass::Mfsk);
+    assert!(
+        m.as_ref().is_none_or(|m| m.confidence <= GUESS_CAP
+            && m.evidence
+                .iter()
+                .any(|e| e.contains("a centre and two shoulders"))),
+        "{m:?}"
+    );
+    f.kurtosis_corrected = 1.0;
+    let m = decide(&f, &t)
+        .0
+        .into_iter()
+        .find(|r| r.class == SignalClass::Mfsk);
+    assert!(m.is_some_and(|m| {
+        !m.evidence
+            .iter()
+            .any(|e| e.contains("a centre and two shoulders"))
+    }),);
 }
