@@ -319,6 +319,8 @@ pub struct Entry {
     pub name: String,
     /// Lower-case name (fast search).
     pub lower: String,
+    /// The name folded for the Name order ([`name_sort_key`]: lower case, accents dropped).
+    pub sort_key: String,
     pub path: PathBuf,
     pub is_dir: bool,
     pub size: u64,
@@ -397,6 +399,7 @@ pub fn list_dir(dir: &Path, cancel: &dyn Fn() -> bool) -> Result<Vec<Entry>, Str
         };
         out.push(Entry {
             lower: name.to_lowercase(),
+            sort_key: name_sort_key(&name),
             name,
             path,
             is_dir,
@@ -499,13 +502,88 @@ impl ListSort {
     }
 }
 
+/// The Name sort key of `name` (U-40): Unicode NFD with the combining marks dropped, then
+/// lower case, so a letter with a diacritic sorts with its base letter (`äpfel` and `Ärger`
+/// next to `apple`, `été` among the `e`, `ё` with `е`). A few letters without a decomposition
+/// fold to their base Latin letters too (`ø` → `o`, `ł` → `l`, `đ` → `d`, `ß` → `ss`,
+/// `æ` → `ae`, `œ` → `oe`). Other scripts keep their own letters (no transliteration).
+pub fn name_sort_key(name: &str) -> String {
+    use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+    let mut out = String::with_capacity(name.len());
+    for c in name.nfd().filter(|&c| !is_combining_mark(c)) {
+        for l in c.to_lowercase() {
+            match l {
+                'ø' => out.push('o'),
+                'ł' => out.push('l'),
+                'đ' | 'ð' => out.push('d'),
+                'ß' => out.push_str("ss"),
+                'æ' => out.push_str("ae"),
+                'œ' => out.push_str("oe"),
+                'ı' => out.push('i'),
+                _ => out.push(l),
+            }
+        }
+    }
+    out
+}
+
+/// Natural order of two folded names (U-40): runs of ASCII digits compare by their numeric
+/// value (`file2` < `file10`; leading zeros ignored at this level, any length — no overflow),
+/// everything else by code point of the folded text.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
+            let run = |s: &[u8], mut k: usize| {
+                while k < s.len() && s[k] == b'0' {
+                    k += 1;
+                }
+                let start = k;
+                while k < s.len() && s[k].is_ascii_digit() {
+                    k += 1;
+                }
+                (start, k)
+            };
+            let (sa, ea) = run(a, i);
+            let (sb, eb) = run(b, j);
+            let o = (ea - sa)
+                .cmp(&(eb - sb))
+                .then_with(|| a[sa..ea].cmp(&b[sb..eb]));
+            if o != Ordering::Equal {
+                return o;
+            }
+            (i, j) = (ea, eb);
+        } else {
+            // Byte order of UTF-8 is code point order; the digit runs start on char
+            // boundaries (ASCII), so comparing bytes outside them is safe.
+            if a[i] != b[j] {
+                return a[i].cmp(&b[j]);
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    (a.len() - i).cmp(&(b.len() - j))
+}
+
+/// Name order (U-40): natural order of the folded keys ([`name_sort_key`],
+/// [`natural_cmp`]), then the folded keys by code point (`a01` / `a1`), then the original
+/// names by code point (`A` before `a`, `e` before `é`), so the order is total.
+pub fn compare_names(ka: &str, a: &str, kb: &str, b: &str) -> std::cmp::Ordering {
+    natural_cmp(ka, kb)
+        .then_with(|| ka.cmp(kb))
+        .then_with(|| a.cmp(b))
+}
+
 /// Order of two rows under `sort` (U-40): folders always above files; within each group by
 /// the column in the chosen direction, ties by name (A → Z, whatever the direction, so the
 /// order is total and stable). Entries without a modified time go last when sorted by Date,
 /// in both directions; folders are sorted by name under Size (their size is not shown).
 pub fn compare_entries(a: &Entry, b: &Entry, sort: ListSort) -> std::cmp::Ordering {
     use std::cmp::Ordering;
-    let by_name = |a: &Entry, b: &Entry| a.lower.cmp(&b.lower).then_with(|| a.name.cmp(&b.name));
+    let by_name = |a: &Entry, b: &Entry| compare_names(&a.sort_key, &a.name, &b.sort_key, &b.name);
     let dir = |o: Ordering| if sort.descending { o.reverse() } else { o };
     b.is_dir.cmp(&a.is_dir).then_with(|| match sort.key {
         SortKey::Name => dir(by_name(a, b)),
@@ -533,6 +611,39 @@ pub fn compare_entries(a: &Entry, b: &Entry, sort: ListSort) -> std::cmp::Orderi
 /// themselves are not touched nor re-read.
 pub fn sort_indices(entries: &[Entry], idx: &mut [usize], sort: ListSort) {
     idx.sort_by(|&i, &j| compare_entries(&entries[i], &entries[j], sort));
+}
+
+/// A keyboard move in the file list (U-40 follow-up: Home / End / PageUp / PageDown next to
+/// the arrows of U-37).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListNav {
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+}
+
+impl ListNav {
+    /// The index this key selects among `len` selectable rows from `cur` (none selected: the
+    /// first row for Up / Down / Home / PageDown / PageUp, the last for End), `page` rows a
+    /// page; clamped at the ends. `None`: no row, or an arrow at the end of the list.
+    pub fn target(self, cur: Option<usize>, len: usize, page: usize) -> Option<usize> {
+        if len == 0 {
+            return None;
+        }
+        let last = len - 1;
+        match (self, cur) {
+            (ListNav::Home, _) => Some(0),
+            (ListNav::End, _) => Some(last),
+            (_, None) => Some(0),
+            (ListNav::Up, Some(i)) => i.checked_sub(1),
+            (ListNav::Down, Some(i)) => (i < last).then_some(i + 1),
+            (ListNav::PageUp, Some(i)) => Some(i.saturating_sub(page.max(1))),
+            (ListNav::PageDown, Some(i)) => Some(i.saturating_add(page.max(1)).min(last)),
+        }
+    }
 }
 
 /// The text of a folder in the path field and on the status line: `This PC` for the empty
@@ -568,6 +679,7 @@ pub fn volume_entries(v: &[Volume]) -> Vec<Entry> {
     v.iter()
         .map(|x| Entry {
             lower: x.name.to_lowercase(),
+            sort_key: name_sort_key(&x.name),
             name: x.name.clone(),
             path: x.path.clone(),
             is_dir: true,
@@ -1543,28 +1655,40 @@ impl Explorer {
             (Some(p), _) => self.hover = Some((p.clone(), Instant::now())),
             (None, _) => self.hover = None,
         }
-        // Keyboard: arrows move the selection, Enter opens.
-        let (up, down, enter) = ui.input(|i| {
-            (
-                i.key_pressed(egui::Key::ArrowUp),
-                i.key_pressed(egui::Key::ArrowDown),
-                i.key_pressed(egui::Key::Enter),
-            )
+        // Keyboard: arrows, Home / End and PageUp / PageDown move the selection, Enter opens.
+        let (nav, enter) = ui.input(|i| {
+            let k = |key| i.key_pressed(key);
+            let nav = if k(egui::Key::ArrowUp) {
+                Some(ListNav::Up)
+            } else if k(egui::Key::ArrowDown) {
+                Some(ListNav::Down)
+            } else if k(egui::Key::Home) {
+                Some(ListNav::Home)
+            } else if k(egui::Key::End) {
+                Some(ListNav::End)
+            } else if k(egui::Key::PageUp) {
+                Some(ListNav::PageUp)
+            } else if k(egui::Key::PageDown) {
+                Some(ListNav::PageDown)
+            } else {
+                None
+            };
+            (nav, k(egui::Key::Enter))
         });
+        // A page: the rows the list area shows in full (at least one).
+        let page = {
+            let stride = row_h + ui.spacing().item_spacing.y;
+            (((height - row_h - 8.0) / stride).floor() as usize).max(1)
+        };
         if self.at_this_pc() {
-            // U-37: the arrows move among the volumes, Enter opens the highlighted one.
+            // U-37: the keys move among the volumes, Enter opens the highlighted one.
             if ui.ctx().egui_wants_keyboard_input() {
                 return action;
             }
             let cur = rows
                 .iter()
                 .position(|e| Some(&e.path) == self.pc_selected.as_ref());
-            let next = match (cur, up, down) {
-                (_, false, false) => None,
-                (None, _, _) => Some(0),
-                (Some(i), true, _) => i.checked_sub(1),
-                (Some(i), false, true) => (i + 1 < rows.len()).then_some(i + 1),
-            };
+            let next = nav.and_then(|n| n.target(cur, rows.len(), page));
             if let Some(n) = next.and_then(|n| rows.get(n)) {
                 self.pc_selected = Some(n.path.clone());
             }
@@ -1577,7 +1701,9 @@ impl Explorer {
             }
             return action;
         }
-        if (up || down) && !ui.ctx().egui_wants_keyboard_input() {
+        if let Some(nav) = nav.filter(|_| !ui.ctx().egui_wants_keyboard_input()) {
+            // Only files are selectable; folders are listed above them, so a move by a page
+            // over the files is a move by a page over the shown rows.
             let files: Vec<&Entry> = rows
                 .iter()
                 .copied()
@@ -1586,11 +1712,7 @@ impl Explorer {
             let cur = files
                 .iter()
                 .position(|e| Some(&e.path) == self.selected.as_ref());
-            let next = match (cur, up) {
-                (None, _) => Some(0),
-                (Some(i), true) => i.checked_sub(1),
-                (Some(i), false) => (i + 1 < files.len()).then_some(i + 1),
-            };
+            let next = nav.target(cur, files.len(), page);
             if let Some(n) = next.and_then(|n| files.get(n)) {
                 self.select(n.path.clone());
                 self.scroll_to_selected = true;
@@ -2904,6 +3026,7 @@ mod tests {
         Entry {
             name: name.into(),
             lower: name.to_lowercase(),
+            sort_key: name_sort_key(name),
             path: PathBuf::from("/x").join(name),
             is_dir,
             size,
@@ -3200,6 +3323,95 @@ mod tests {
         let want: Vec<String> = ex.entries.iter().map(|e| e.name.clone()).collect();
         assert_eq!(ex.shown_names(), want);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// U-40 follow-up: the keys' targets (Home / End / pages clamped, arrows stop at the
+    /// ends, nothing selected: the first row, End: the last; no rows: nothing).
+    #[test]
+    fn u40_list_nav_targets() {
+        use ListNav::*;
+        assert_eq!(Home.target(Some(7), 10, 4), Some(0));
+        assert_eq!(End.target(None, 10, 4), Some(9));
+        assert_eq!(Home.target(None, 10, 4), Some(0));
+        assert_eq!(PageDown.target(None, 10, 4), Some(0));
+        assert_eq!(PageDown.target(Some(2), 10, 4), Some(6));
+        assert_eq!(PageDown.target(Some(7), 10, 4), Some(9));
+        assert_eq!(PageUp.target(Some(6), 10, 4), Some(2));
+        assert_eq!(PageUp.target(Some(2), 10, 4), Some(0));
+        assert_eq!(
+            PageUp.target(Some(5), 10, 0),
+            Some(4),
+            "a page is at least a row"
+        );
+        assert_eq!(PageDown.target(Some(5), 10, usize::MAX), Some(9));
+        assert_eq!(Up.target(Some(0), 10, 4), None);
+        assert_eq!(Down.target(Some(9), 10, 4), None);
+        assert_eq!(Down.target(Some(3), 10, 4), Some(4));
+        for k in [Up, Down, Home, End, PageUp, PageDown] {
+            assert_eq!(k.target(None, 0, 4), None, "{k:?} with no rows");
+        }
+    }
+
+    /// U-40 follow-up: the Name collation — accents and case folded to the base letter,
+    /// natural number order, and ties broken so the order stays total.
+    #[test]
+    fn u40_name_collation() {
+        assert_eq!(name_sort_key("Ärger"), "arger");
+        assert_eq!(name_sort_key("ÉTÉ_ñ"), "ete_n");
+        assert_eq!(name_sort_key("Ørsted Łódź straße"), "orsted lodz strasse");
+        assert_eq!(name_sort_key("Ёлка"), "елка");
+        assert_eq!(name_sort_key("日本"), "日本");
+        let v: Vec<Entry> = [
+            "Zebra.wav",
+            "file10.wav",
+            "été.wav",
+            "file2.wav",
+            "äpfel.wav",
+            "apple.wav",
+            "file02.wav",
+            "Apfel.wav",
+            "file1.wav",
+            "e.wav",
+            "日本.wav",
+            "file.wav",
+        ]
+        .iter()
+        .map(|n| row(n, false, 0, None, "wav"))
+        .collect();
+        assert_eq!(
+            sorted(&v, SortKey::Name, false),
+            [
+                "Apfel.wav",
+                "äpfel.wav",
+                "apple.wav",
+                "e.wav",
+                "été.wav",
+                "file.wav",
+                "file1.wav",
+                "file02.wav",
+                "file2.wav",
+                "file10.wav",
+                "Zebra.wav",
+                "日本.wav"
+            ]
+        );
+        // Long digit runs: no overflow, compared by value.
+        let big = "9".repeat(40);
+        assert_eq!(
+            natural_cmp(&format!("a{big}"), &format!("a1{big}")),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(natural_cmp("a007b", "a7b"), std::cmp::Ordering::Equal);
+        assert_eq!(
+            compare_names("a007b", "a007b", "a7b", "a7b"),
+            std::cmp::Ordering::Less,
+            "folded text breaks the tie"
+        );
+        assert_eq!(
+            compare_names("e", "E", "e", "e"),
+            std::cmp::Ordering::Less,
+            "then the original name"
+        );
     }
 
     #[test]
