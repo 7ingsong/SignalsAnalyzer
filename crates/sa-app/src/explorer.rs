@@ -502,16 +502,34 @@ impl ListSort {
     }
 }
 
-/// The Name sort key of `name` (U-40): Unicode NFD with the combining marks dropped, then
-/// lower case, so a letter with a diacritic sorts with its base letter (`äpfel` and `Ärger`
-/// next to `apple`, `été` among the `e`, `ё` with `е`). A few letters without a decomposition
-/// fold to their base Latin letters too (`ø` → `o`, `ł` → `l`, `đ` → `d`, `ß` → `ss`,
-/// `æ` → `ae`, `œ` → `oe`). Other scripts keep their own letters (no transliteration).
+/// The Name sort key of `name` (U-40): each character of the NFC form decomposed (NFD) with
+/// its combining marks dropped, then lower case, so a letter with a diacritic sorts with its
+/// base letter (`äpfel` and `Ärger` next to `apple`, `été` among the `e`, `ё` with `е`).
+/// Exception: the Cyrillic letters `й` and `ў` are letters of their own (Russian, Ukrainian,
+/// Belarusian alphabets), so they are kept (`Индия` < `Иран` < `Йемен`), also when the name
+/// is stored decomposed (`и` + U+0306, as macOS file systems may give it: NFC recomposes it
+/// first). A few letters without a decomposition fold to their base Latin letters too
+/// (`ø` → `o`, `ł` → `l`, `đ` → `d`, `ß` → `ss`, `æ` → `ae`, `œ` → `oe`). Other scripts keep
+/// their own letters (no transliteration).
 pub fn name_sort_key(name: &str) -> String {
     use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
     let mut out = String::with_capacity(name.len());
-    for c in name.nfd().filter(|&c| !is_combining_mark(c)) {
-        for l in c.to_lowercase() {
+    let mut base = String::new();
+    for c in name.nfc() {
+        match c {
+            'й' | 'Й' => {
+                out.push('й');
+                continue;
+            }
+            'ў' | 'Ў' => {
+                out.push('ў');
+                continue;
+            }
+            _ => {}
+        }
+        base.clear();
+        base.extend(std::iter::once(c).nfd().filter(|&d| !is_combining_mark(d)));
+        for l in base.chars().flat_map(char::to_lowercase) {
             match l {
                 'ø' => out.push('o'),
                 'ł' => out.push('l'),
@@ -1677,8 +1695,10 @@ impl Explorer {
         });
         // A page: the rows the list area shows in full (at least one).
         let page = {
-            let stride = row_h + ui.spacing().item_spacing.y;
-            (((height - row_h - 8.0) / stride).floor() as usize).max(1)
+            let spacing = ui.spacing().item_spacing.y;
+            let stride = row_h + spacing;
+            // n rows take n·row_h + (n−1)·spacing of the list area's height.
+            (((height - row_h - 8.0 + spacing) / stride).floor() as usize).max(1)
         };
         if self.at_this_pc() {
             // U-37: the keys move among the volumes, Enter opens the highlighted one.
@@ -3360,6 +3380,35 @@ mod tests {
         assert_eq!(name_sort_key("ÉTÉ_ñ"), "ete_n");
         assert_eq!(name_sort_key("Ørsted Łódź straße"), "orsted lodz strasse");
         assert_eq!(name_sort_key("Ёлка"), "елка");
+        // й / ў are letters of their own, precomposed or decomposed (macOS).
+        assert_eq!(name_sort_key("Йемен"), "йемен");
+        assert_eq!(name_sort_key("И\u{306}емен"), "йемен");
+        assert_eq!(name_sort_key("и\u{306}"), "й");
+        assert_eq!(name_sort_key("Ўладзімір"), "ўладзімір");
+        assert_eq!(name_sort_key("у\u{306}"), "ў");
+        assert_eq!(name_sort_key("Е\u{308}лка"), "елка");
+        let cy: Vec<Entry> = [
+            "Йемен",
+            "Иран",
+            "И\u{306}ордания",
+            "Индия",
+            "Узбекистан",
+            "Ўзбекістан",
+        ]
+        .iter()
+        .map(|n| row(n, false, 0, None, "wav"))
+        .collect();
+        assert_eq!(
+            sorted(&cy, SortKey::Name, false),
+            [
+                "Индия",
+                "Иран",
+                "Йемен",
+                "И\u{306}ордания",
+                "Узбекистан",
+                "Ўзбекістан"
+            ]
+        );
         assert_eq!(name_sort_key("日本"), "日本");
         let v: Vec<Entry> = [
             "Zebra.wav",

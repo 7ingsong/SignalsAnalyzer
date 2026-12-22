@@ -2530,7 +2530,8 @@ impl PhasePlaneWin {
                     &shown,
                     self.point_style,
                     Color32::from_rgb(200, 255, 120),
-                    MAX_POINT_SHAPES,
+                    // Already the latest MAX_POINT_SHAPES.
+                    usize::MAX,
                 );
             }
             Display::Points | Display::Angles => {

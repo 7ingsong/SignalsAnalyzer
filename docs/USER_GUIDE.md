@@ -70,7 +70,8 @@ stays selected, the arrow keys follow the order shown, and the fast search selec
 match in that order (under Date ▼ the newest matching file). The order is remembered between
 runs (default: Name ascending). The **This PC** level lists the volumes in the system's order.
 Names sort ignoring case and accents (`äpfel`, `Ärger` and `été` sort with `a` and `e`, not
-after `Z`) and numbers inside names by their value (`file2` before `file10`); names that still
+after `Z`; the Cyrillic `й` and `ў` stay letters of their own, after `и` and `у`) and
+numbers inside names by their value (`file2` before `file10`); names that still
 compare equal (`file02` / `file2`, `A` / `a`) keep a fixed order. Besides the arrows, **Home**
 and **End** select the first and the last file of the list as shown, and **PageUp** /
 **PageDown** move the selection by the rows the list shows; the selected row is scrolled into
