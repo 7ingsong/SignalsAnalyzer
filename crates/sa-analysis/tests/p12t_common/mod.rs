@@ -518,13 +518,16 @@ pub fn data_mean_runs(
 /// seed, Hz off, PLL speed, equalizer)`.
 pub type DominatedRun = (Mod, f64, f64, u64, f64, PllSpeed, bool);
 
+/// The record of a [`DominatedRun`]: modulation, carrier share, Es/N0, seed, offset (bits).
+type DominatedKey = (usize, u64, u64, u64, u64);
+
 /// Carrier-dominated PSKs (8 s; `gap`: no signal over `gap.0…gap.0 + gap.1` s): one line per
 /// run that reports a residual carrier removed (P-12 follow-up: a carrier-dominated PSK is
 /// not cleaned; the release of the carrier-dominated state after a preamble must not clean
 /// one either).
 pub fn dominated_removals(runs: &[DominatedRun], gap: Option<(f64, f64)>) -> Vec<String> {
     let mut out = Vec::new();
-    let mut cache: Option<((usize, u64, u64, u64, u64), Signal)> = None;
+    let mut cache: Option<(DominatedKey, Signal)> = None;
     for &(m, resid, esn0, seed, off, pll, eq) in runs {
         let key = (
             m as usize,
