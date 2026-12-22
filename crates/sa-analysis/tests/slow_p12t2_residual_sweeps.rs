@@ -3,8 +3,8 @@
 //! - drifting residual carriers at rates the developer's sweep does not use (±1 / ±2 / ±8
 //!   Hz/s) on BPSK / QPSK / 8-PSK with 5 / 10 % in the carrier, seeds 47…51;
 //! - unmodulated preambles of 500…4000 symbols (around the running mean's 512 and the
-//!   release's 1024) before data with a residual carrier; 256 / 384 symbols: BUG, ignored;
-//! - carrier-dominated PSKs (50 / 60 %) after a preamble: BUG (22 of 576 cleaned), ignored.
+//!   release's 1024) before data with a residual carrier, also 256 / 384 symbols;
+//! - carrier-dominated PSKs (50 / 60 %) after a preamble: none cleaned (as on main).
 
 mod ht_common;
 mod p12t2_common;
@@ -135,17 +135,12 @@ fn slow_preamble_lengths() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
-/// BUG (P-12 follow-up: the release of the carrier-dominated state after an unmodulated
-/// preamble; the same on main, where every preamble latches): preambles shorter than the
-/// running mean's 512 symbols but long enough to put its share over 0.4 (256 and 384 symbols:
-/// at symbol 512 the mean of the preamble and the first data reads ≈ 0.45…0.7) set the
-/// carrier-dominated state with a peak under the 0.8 that marks a preamble, so it is never
-/// released: 44 of the 48 runs of `preamble_length_cases(&[256, 384])` lose the removal that
-/// the same record without the preamble has (8-PSK: MER ≈ 8 dB instead of 13.4, carrier not
-/// locked). A preamble from ≈ 430 symbols reads over 0.8 and is released. Expected: as without
-/// the preamble.
+/// Preambles shorter than the running mean's 512 symbols but long enough to put its share
+/// over 0.4 (256 and 384 symbols, `preamble_length_cases(&[256, 384])`): as without the
+/// preamble. 44 of the 48 runs lost the removal before the preamble was marked by a
+/// 128-symbol mean (the long mean read 0.45…0.7 at symbol 512, under the 0.8 that marks a
+/// preamble, so the carrier-dominated state was never released; also on main).
 #[test]
-#[ignore = "BUG: a 256…430-symbol preamble latches the carrier-dominated state for good (peak share < 0.8)"]
 fn slow_short_preamble_lengths() {
     let (fails, lines) = preamble_cases(&preamble_length_cases(&[256, 384]));
     lines.iter().for_each(|l| println!("{l}"));
@@ -158,17 +153,12 @@ fn slow_short_preamble_lengths() {
 /// 105, every speed, with and without the equalizer (576 runs): no removal that the
 /// same record without the preamble does not have (`dominated_after_preamble`).
 ///
-/// BUG (a regression of the release; main baada8f: 0 of 576): 22 runs are cleaned — 20 of
-/// the 288 with 50 % in the carrier (QPSK at 8 / 10 dB without the equalizer, 8-PSK at 8 / 10 /
-/// 14 dB with it, Fast / Hard, once Medium) and 2 QPSK 60 % at 8 dB (Fast / Hard) — mostly with
-/// a removed share of 0.399, just under the 0.4 of the carrier-dominated test (a few 0.06…0.19):
-/// the preamble's peak over 0.8 lets the state go when the share stays under 0.15 for 1024
-/// symbols (the loop wandering after the preamble), the new mean is never over 0.4 again, and
-/// the removal stays on. Without the preamble the same records are carrier-dominated (never
-/// cleaned). Reproduced in the fast suite by
-/// `p12t2_tester::a_preamble_then_a_50_percent_carrier_is_cleaned`.
+/// 22 runs were cleaned before the fix (a regression of the release; main baada8f: 0) — 20
+/// with 50 % in the carrier, 2 QPSK 60 % at 8 dB, mostly reported with 0.399: the new mean
+/// after the release dipped into the turn-on window while the loop wandered and never read
+/// over 0.4 again. Now: re-latch from 0.35 after a release, turn-on only after 512 symbols
+/// settled in the window, a removal ending in the latched state withdrawn from the report.
 #[test]
-#[ignore = "BUG: carrier-dominated PSKs (50 / 60 %) after a preamble are cleaned (22 of 576; main 0)"]
 fn slow_dominated_after_a_preamble() {
     let mut cases = Vec::new();
     for m in [Mod::Qpsk, Mod::Psk8] {

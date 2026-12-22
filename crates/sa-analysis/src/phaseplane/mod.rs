@@ -121,8 +121,10 @@
 //! too little to matter and its loop follows the carrier as a pilot) while it holds
 //! [`RESIDUAL_ON_SHARE`]…[`RESIDUAL_ON_MAX_SHARE`] of their power (stays
 //! on up to [`RESIDUAL_MAX_SHARE`]; not while the signal is carrier-dominated, a state left
-//! only when it looked like an unmodulated preamble, over [`RESIDUAL_PREAMBLE_SHARE`], and
-//! then stayed [`RESIDUAL_RELEASE_SYMBOLS`] under [`RESIDUAL_RELEASE_SHARE`]) and is
+//! only when it looked like an unmodulated preamble, a 128-symbol mean over
+//! [`RESIDUAL_PREAMBLE_SHARE`], and then stayed [`RESIDUAL_RELEASE_SYMBOLS`] under
+//! [`RESIDUAL_RELEASE_SHARE`]; after such a release it latches again from
+//! [`RESIDUAL_RELATCH_SHARE`]) and is
 //! confirmed as a carrier, not a mean of the data (by the decisions, [`RESIDUAL_DD_SHARE`],
 //! with the modulus test as a veto, [`RESIDUAL_VAR_VETO`]; with the equalizer by the modulus
 //! test, [`RESIDUAL_VAR_ON`]) (`ResidualMean`). The stored symbols and the trajectory stay as
@@ -1744,13 +1746,25 @@ pub const RESIDUAL_ON_MAX_SHARE: f64 = 0.3;
 /// more than the window) is over. Half of [`RESIDUAL_ON_MAX_SHARE`]; a residual carrier up to
 /// ≈ 15 % of the signal's power reads under it.
 pub const RESIDUAL_RELEASE_SHARE: f64 = 0.15;
-/// The share of the symbols' power in their mean over which a carrier-dominated state is an
-/// unmodulated preamble's, which [`RESIDUAL_RELEASE_SHARE`] may release: a preamble of
-/// symbol 0 reads 1/(1 + N/S) (0.96 at Es/N0 14 dB, 0.8 at 6 dB), a PSK with a carrier of a
-/// share `c` of its power at most `c` (60 %: 0.6). Without it a carrier-dominated PSK, whose
-/// share dips under 0.15 while its loop wanders, was released and cleaned (QPSK / 8-PSK with
-/// 50…60 % at 6…14 dB, 24 of 1280 runs).
+/// The share of the symbols' power in the mean of [`RESIDUAL_PREAMBLE_SYMBOLS`] symbols over
+/// which a carrier-dominated state is an unmodulated preamble's, which
+/// [`RESIDUAL_RELEASE_SHARE`] may release: a preamble of symbol 0 reads 1/(1 + N/S) (0.96 at
+/// Es/N0 14 dB, 0.8 at 6 dB), a PSK with a carrier of a share `c` of its power at most `c`
+/// (60 %: 0.6). Without it a carrier-dominated PSK, whose share dips under 0.15 while its loop
+/// wanders, was released and cleaned (QPSK / 8-PSK with 50…60 % at 6…14 dB, 24 of 1280 runs).
 pub const RESIDUAL_PREAMBLE_SHARE: f64 = 0.8;
+/// Symbols of the short running mean whose share marks a preamble
+/// ([`RESIDUAL_PREAMBLE_SHARE`]): a preamble shorter than the 512-symbol window still fills
+/// it (one of 256…430 symbols puts the long mean's share at 0.45…0.7 only, which latched the
+/// carrier-dominated state for good). Its noise share is ≈ 1/128 of the power.
+pub const RESIDUAL_PREAMBLE_SYMBOLS: f64 = 128.0;
+/// After a preamble's release the carrier-dominated state latches again from this share
+/// (instead of [`RESIDUAL_MAX_SHARE`]): a 50…60 % carrier after a preamble read 0.399 with its
+/// new mean and stayed cleaned (22 of 576 runs) where without the preamble it latched on a
+/// fluctuation over 0.4. Between [`RESIDUAL_ON_MAX_SHARE`] and [`RESIDUAL_MAX_SHARE`]; a
+/// residual carrier up to ≈ 30 % of the power reads under it. The removal also waits for the
+/// share to settle in its turn-on window (`ResidualMean::released`).
+pub const RESIDUAL_RELATCH_SHARE: f64 = 0.35;
 /// See [`RESIDUAL_RELEASE_SHARE`]: twice the running mean's window, so the mean holds only
 /// the symbols after the preamble.
 pub const RESIDUAL_RELEASE_SYMBOLS: usize = 1024;
@@ -1806,8 +1820,24 @@ struct ResidualMean {
     dominated: bool,
     /// Symbols in a row under [`RESIDUAL_RELEASE_SHARE`] while `dominated`.
     below: usize,
-    /// The largest share since `dominated` was set (see [`RESIDUAL_PREAMBLE_SHARE`]).
+    /// Running mean over [`RESIDUAL_PREAMBLE_SYMBOLS`] (the plain mean until then).
+    fast: C64,
+    /// The largest share of the symbols' power in `fast` (from [`RESIDUAL_PREAMBLE_SYMBOLS`]
+    /// symbols on) since the last reset or release (see [`RESIDUAL_PREAMBLE_SHARE`]).
     peak: f64,
+    /// A preamble's carrier-dominated state was released since the last reset of the loops:
+    /// the state latches again from [`RESIDUAL_RELATCH_SHARE`], and the removal turns on only
+    /// once the share has stayed in its turn-on window ([`RESIDUAL_ON_SHARE`] …
+    /// [`RESIDUAL_ON_MAX_SHARE`]) for [`RESIDUAL_SYMBOLS`] symbols in a row (`settled`): a
+    /// 50…60 % carrier's new mean dips into it while its loop wanders, turned the removal on
+    /// and was reported removed (0.35…0.4) before it latched again.
+    released: bool,
+    /// Symbols in a row with the share in the turn-on window (see `released`).
+    settled: usize,
+    /// `(seen, share_on)` at the preamble's release: a removal after it that ends in the
+    /// carrier-dominated state again (a 50…60 % carrier whose loop wandered, so its new mean
+    /// read in the turn-on window for a while) is withdrawn from the report.
+    before_release: (bool, Option<f64>),
     /// The carrier's share of the symbols' power the last time the removal was on.
     share_on: Option<f64>,
     /// Symbols of the mean before the removal may turn on: [`RESIDUAL_SYMBOLS`], or
@@ -1842,6 +1872,7 @@ impl ResidualMean {
         let k = self.k();
         let v = C64::new(f64::from(z.re), f64::from(z.im));
         self.mean += (v - self.mean) * k;
+        self.fast += (v - self.fast) / ((self.n + 1) as f64).min(RESIDUAL_PREAMBLE_SYMBOLS);
         let (r2, d2) = (v.norm_sqr(), (v - self.mean).norm_sqr());
         self.m2 += (r2 - self.m2) * k;
         self.m4 += (r2 * r2 - self.m4) * k;
@@ -1863,14 +1894,30 @@ impl ResidualMean {
                 0.0
             }
         };
-        let (sm, sd) = (share(self.mean), share(self.dd));
+        let (sm, sd, sf) = (share(self.mean), share(self.dd), share(self.fast));
         let (var_z, var_d) = (self.m4 - self.m2 * self.m2, self.c4 - self.c2 * self.c2);
         let modulus = |max: f64| var_z > 0.0 && var_d < max * var_z;
         let warm = self.n >= self.warm_at();
-        if warm && sm > RESIDUAL_MAX_SHARE {
+        if self.n as f64 >= RESIDUAL_PREAMBLE_SYMBOLS {
+            self.peak = self.peak.max(sf);
+        }
+        // After a preamble's release: symbols in a row with the share in the turn-on window.
+        self.settled = if (self.on_share..=RESIDUAL_ON_MAX_SHARE).contains(&sm) {
+            self.settled + 1
+        } else {
+            0
+        };
+        let latch = if self.released {
+            RESIDUAL_RELATCH_SHARE
+        } else {
+            RESIDUAL_MAX_SHARE
+        };
+        if warm && sm > latch {
+            if self.released && !self.dominated {
+                (self.seen, self.share_on) = self.before_release;
+            }
             self.dominated = true;
             self.below = 0;
-            self.peak = self.peak.max(sm);
         } else if self.dominated && warm && self.peak > RESIDUAL_PREAMBLE_SHARE {
             // An unmodulated preamble longer than the window is no carrier-dominated
             // signal: once its mean has gone for good, the data after it are judged again,
@@ -1883,6 +1930,8 @@ impl ResidualMean {
             if self.below >= RESIDUAL_RELEASE_SYMBOLS {
                 *self = ResidualMean {
                     seen: self.seen,
+                    released: true,
+                    before_release: (self.seen, self.share_on),
                     share_on: self.share_on,
                     on_share: self.on_share,
                     warm_at: self.warm_at,
@@ -1907,6 +1956,7 @@ impl ResidualMean {
             } else {
                 sm >= self.on_share
                     && sm <= RESIDUAL_ON_MAX_SHARE
+                    && (!self.released || self.settled >= RESIDUAL_SYMBOLS as usize)
                     && if self.modulus {
                         modulus(RESIDUAL_VAR_ON)
                     } else {
@@ -1950,6 +2000,8 @@ impl ResidualMean {
             seen: self.seen,
             dominated: self.dominated,
             peak: self.peak,
+            released: self.released,
+            before_release: self.before_release,
             share_on: self.share_on,
             on_share: self.on_share,
             ..ResidualMean::new(self.modulus, 2)
