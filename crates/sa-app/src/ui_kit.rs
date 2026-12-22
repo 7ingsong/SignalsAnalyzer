@@ -10,7 +10,7 @@ mod num_drag;
 /// Tester's U-39 tests of the numeric controls (digit goldens, wheel, keys, num_field).
 #[cfg(test)]
 mod u39t_tester_tests;
-pub use num_drag::{NumDrag, drag_values, set_drag_values};
+pub use num_drag::{NumDrag, drag_values, set_drag_values, stepped};
 
 /// Thickness of the scroll bars, points.
 pub const BAR: f32 = 14.0;

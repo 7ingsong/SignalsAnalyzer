@@ -419,6 +419,12 @@ pub struct OfdmWin {
     shown: Option<(PlayKey, usize)>,
     /// `play_to` screenshot key: show the state after playing up to this symbol.
     play_to: Option<usize>,
+    /// O-45: a committed change of the virtual shift during a Loop playback waits for the
+    /// running channel analysis to end (at most one pending rerun, at the latest shift).
+    loop_rerun: bool,
+    /// Heights of the Channels tab's wrapped rows (GitHub #49): they never shrink while the
+    /// width stays, so a row that wraps on some symbols does not move the graphs.
+    row_h: [StableRow; ROWS],
     /// Points of every symbol of the selected channel (generation, bin, Equalised).
     chan_pts: Option<ChanPts>,
     /// Equalised absolute constellation (O-42): the values divided by a running per-channel
@@ -934,6 +940,8 @@ impl OfdmWin {
             ch_yview: None,
             spec_scale: SpecScale::default(),
             ch_rects: ChRects::default(),
+            loop_rerun: false,
+            row_h: [StableRow::default(); ROWS],
             restore_cand: None,
             restore_marker: None,
             ch_range: None,
@@ -1391,6 +1399,41 @@ impl OfdmWin {
         self.ref_layout = None;
     }
 
+    /// A Loop playback is running (O-45).
+    fn loop_playing(&self) -> bool {
+        self.play_loop && self.playing.is_some()
+    }
+
+    /// O-45: the virtual shift was changed (a committed edit) during a Loop playback: analyse
+    /// the channels again at it (the other parameters kept: LU, LG, LS, timing, backoff, the
+    /// start of O-41; nothing estimated again) now, or — while an analysis runs — once it
+    /// ends (at most one pending rerun, at the latest shift). The playback goes on: the old
+    /// result keeps playing until the new one is ready, then it starts again at First.
+    fn request_loop_rerun(&mut self) {
+        if self.ch_job.is_some() {
+            self.loop_rerun = true;
+        } else {
+            self.start_loop_rerun();
+        }
+    }
+
+    /// The pending rerun of O-45: only while the Loop playback still runs and the shift
+    /// differs from the analysed one.
+    fn start_loop_rerun(&mut self) {
+        self.loop_rerun = false;
+        let (Some(p), Some(a)) = (self.chp, self.ch.as_ref()) else {
+            return;
+        };
+        if !self.loop_playing() || p.offset_hz == a.params.offset_hz {
+            return;
+        }
+        self.status = Some(format!(
+            "Loop: analysing again at the virtual shift {:+.4} Hz",
+            p.offset_hz
+        ));
+        self.start_channels();
+    }
+
     /// Reset to ADP shift (O-33): the virtual shift, LS, fractional LU and known symbol
     /// rotation back to the current ADP result's, the rotation to 0, ADP the reference again
     /// (a typed reference dropped), and analyse again (then Auto once with `then_auto`). The
@@ -1710,6 +1753,16 @@ impl OfdmWin {
             .filter(|_| self.ch_prep == Some(self.ch_job_prep))
             .and_then(|o| grid_shift(o, &a))
             .unwrap_or(0);
+        // Another preparation, LU or formation model: the rows of the tab start from their
+        // own heights again (GitHub #49); a rerun on the same grid (O-45) keeps them.
+        let same_kind = self.ch.as_ref().is_some_and(|o| {
+            self.ch_prep == Some(self.ch_job_prep)
+                && o.params.lu == a.params.lu
+                && o.formation == a.formation
+        });
+        if !same_kind {
+            self.row_h = [StableRow::default(); ROWS];
+        }
         self.ch_prep = Some(self.ch_job_prep);
         if d != 0 {
             let mv = |k: usize| (k as i64 + d).max(0) as usize;
@@ -1876,13 +1929,33 @@ impl OfdmWin {
             Taken::Cancelled => self.auto = Auto::None,
             Taken::Pending => {}
         }
+        // A pending rerun of O-45 lives only while the Loop playback runs (stopped at Last,
+        // Break, Loop unticked, a failed analysis): Show again does not revive it.
+        if !self.loop_playing() {
+            self.loop_rerun = false;
+        }
+        // Stop pressed (window or busy panel), also when the job ended before it noticed.
+        let stop_asked = self
+            .ch_job
+            .as_ref()
+            .is_some_and(|j| j.is_cancel_requested());
         match take(&mut self.ch_job, &mut self.ended) {
-            Taken::Done(Ok(a)) => self.set_channels(Arc::unwrap_or_clone(a)),
+            Taken::Done(Ok(a)) => {
+                self.set_channels(Arc::unwrap_or_clone(a));
+                // A shift committed during the analysis (O-45); not while a re-analysis of
+                // Auto runs, nor after a Stop.
+                if stop_asked {
+                    self.loop_rerun = false;
+                } else if self.loop_rerun && self.ch_job.is_none() {
+                    self.start_loop_rerun();
+                }
+            }
             // A failed or cancelled analysis (also Auto's restart, stopped from the window or
             // the busy panel) leaves no Auto pending for the next, unrelated analysis.
             Taken::Done(Err(e)) => {
                 self.error = Some(e);
                 self.clear_channels();
+                self.loop_rerun = false;
                 self.auto = Auto::None;
                 self.auto_correct_once = false;
                 if let Some(p) = self.blind_retry_from.take() {
@@ -1892,6 +1965,8 @@ impl OfdmWin {
             Taken::Cancelled => {
                 self.auto = Auto::None;
                 self.auto_correct_once = false;
+                // Stopped: no pending rerun of O-45 starts behind the user's back.
+                self.loop_rerun = false;
                 // A stopped blind retry: the parameters shown go back to the user's shift
                 // (the analysis there is still the current one).
                 if let Some(p) = self.blind_retry_from.take() {
@@ -3320,7 +3395,8 @@ impl OfdmWin {
             reliability_banner(ui, &r);
             assumed_banner(ui, &r);
         }
-        ui.horizontal_wrapped(|ui| {
+        let mut slot = self.row_h[ROW_PARAMS];
+        stable_wrapped(ui, &mut slot, |ui| {
             ui.label(format!("LU {}  LG {}", p.lu, p.lg));
             ui.label("LS");
             precise_value(
@@ -3357,7 +3433,11 @@ impl OfdmWin {
                 "The signal is multiplied by e^(−j2π·f·t) before the FFT; not moved \
                      physically (O-33). Adjust until the constellation stops rotating. A typed \
                      shift becomes the reference of Sync to pilot / Auto instead of ADP's (when \
-                     ADP's offset is on a wrong branch) until Reset to ADP shift or a new ADP",
+                     ADP's offset is on a wrong branch) until Reset to ADP shift or a new ADP. \
+                     While Show plays with Loop on, a committed change (the end of a drag, \
+                     Enter, a keyboard or wheel step) analyses the channels again at the new \
+                     shift by itself (LU, LG, LS and timing kept) and the playback goes on from \
+                     First with the new result (O-45)",
             );
             // A committed edit (end of a drag, Enter / focus loss after typing, a step by
             // keyboard or wheel) to a value other than the analysed shift: the reference.
@@ -3367,6 +3447,14 @@ impl OfdmWin {
             let analysed = self.ch.as_ref().map(|a| a.params.offset_hz);
             if committed && analysed != Some(p.offset_hz) && self.typed_ref != Some(p.offset_hz) {
                 self.note_typed_shift(p.offset_hz);
+            }
+            // Loop playback (O-45): the new shift applies to the playback by itself — after
+            // a committed edit, or a step (Up / Down, the wheel) while the field is being
+            // edited (not a typed character: typing commits on Enter / focus loss).
+            let step = crate::ui_kit::stepped(ui, &r);
+            if (committed || step) && self.loop_playing() {
+                self.chp = Some(p);
+                self.request_loop_rerun();
             }
             if ui
                 .checkbox(&mut self.ch_from_sel, "From the start of the selection")
@@ -3381,16 +3469,28 @@ impl OfdmWin {
                 self.chp = Some(p);
                 self.start_channels();
             }
-            if let Some(j) = &self.ch_job {
-                if ui.button("Stop").clicked() {
-                    j.cancel();
-                }
-                ui.add(egui::ProgressBar::new(j.progress()).desired_width(100.0));
-            } else if ui.button(RichText::new("Analyze").strong()).clicked() {
-                self.chp = Some(p);
-                self.start_channels();
-            }
+            // Analyze, or Stop and the progress while the analysis runs, in a slot of one
+            // width: the row does not wrap differently while a job runs (GitHub #49).
+            let slot_h = ui.spacing().interact_size.y;
+            ui.allocate_ui_with_layout(
+                Vec2::new(ANALYZE_SLOT_W, slot_h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(ANALYZE_SLOT_W);
+                    if let Some(j) = &self.ch_job {
+                        if ui.button("Stop").clicked() {
+                            j.cancel();
+                        }
+                        let w = ui.available_width().max(30.0);
+                        ui.add(egui::ProgressBar::new(j.progress()).desired_width(w));
+                    } else if ui.button(RichText::new("Analyze").strong()).clicked() {
+                        self.chp = Some(p);
+                        self.start_channels();
+                    }
+                },
+            );
         });
+        self.row_h[ROW_PARAMS] = slot;
         if p != before {
             self.chp = Some(p);
         }
@@ -3411,7 +3511,8 @@ impl OfdmWin {
         if over_tab && (focus.is_none() || focus == self.ch_rects.slider) {
             self.symbol_keys(ui, &a);
         }
-        ui.horizontal_wrapped(|ui| {
+        let mut slot = self.row_h[ROW_SYMBOL];
+        stable_wrapped(ui, &mut slot, |ui| {
             // Symbol stepping (O-37): ◀ ▶ by exactly one symbol, the slider (←/→ when it has
             // the focus), the wheel over this group.
             let mut num_hover = false;
@@ -3448,13 +3549,17 @@ impl OfdmWin {
                 {
                     self.step_symbol(&a, 1);
                 }
-                let t = a.symbol_starts.get(self.cur_symbol).map_or(f64::NAN, |&u| {
-                    (self.prep.as_ref().map_or(0, |p| p.start) as f64 + u) / a.sr
-                });
+                let time = |k: usize| {
+                    a.symbol_starts.get(k).map_or(f64::NAN, |&u| {
+                        (self.prep.as_ref().map_or(0, |p| p.start) as f64 + u) / a.sr
+                    })
+                };
                 ui.label(
-                    RichText::new(format!(
-                        "symbol {} / {}  t = {t:.4} s",
-                        self.cur_symbol, a.nsym
+                    RichText::new(symbol_readout(
+                        self.cur_symbol,
+                        a.nsym,
+                        time(self.cur_symbol),
+                        time(last),
                     ))
                     .monospace(),
                 )
@@ -3603,8 +3708,36 @@ impl OfdmWin {
                 a.formation.describe()
             ));
         });
-        if let Some(text) = scattered_text(&a) {
-            ui.label(text);
+        self.row_h[ROW_SYMBOL] = slot;
+        // The lines that come and go with the result or the reference (the scattered pilots,
+        // the typed reference, the shift warning) keep their tallest height while the width
+        // stays (GitHub #49): a Loop rerun (O-45) that drops or brings one does not move the
+        // graphs; each is one line, cut to the width with the whole text on hover.
+        let mut slot = self.row_h[ROW_NOTES];
+        stable_vertical(ui, &mut slot, |ui| self.channel_notes(ui, &a));
+        self.row_h[ROW_NOTES] = slot;
+        let h = ui.available_height();
+        let w = ui.available_width();
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width((w * 0.62).max(300.0));
+                self.spectrum(ui, &a, (h * 0.36).max(120.0));
+                self.matrix(ui, &a, (h * 0.52).max(100.0));
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                self.constellation(ui, &a, (h * 0.5).clamp(160.0, 420.0));
+                self.mod_table(ui, &a);
+            });
+        });
+    }
+
+    /// The note lines between the Channels controls and the graphs: the scattered pilots'
+    /// pattern (O-43), the typed reference (O-33) and the warning of a shift off the grid.
+    fn channel_notes(&mut self, ui: &mut egui::Ui, a: &ChannelAnalysis) {
+        if let Some(text) = scattered_text(a) {
+            ui.add(egui::Label::new(&text).truncate())
+                .on_hover_text(&text);
         }
         // A typed reference (O-33): shown while it is active, with a way back to ADP's.
         if let Some(t) = self.typed_ref {
@@ -3621,35 +3754,29 @@ impl OfdmWin {
                     .on_hover_text("Reset to ADP shift: ADP's shift, LS and reference again")
                     .clicked();
             });
-            if reset && self.reset_to_adp_shift(&a, false) {
+            if reset && self.reset_to_adp_shift(a, false) {
                 self.status = Some(format!(
                     "Reset to ADP shift {:+.4} Hz",
                     self.adp_current().map_or(0.0, |r| r.offset_hz)
                 ));
             }
+        } else if self.play_loop {
+            // Its line reserved while Loop is on: the first committed shift of a Loop playback
+            // (O-45) makes a typed reference without moving the graphs (GitHub #49); ticking
+            // Loop, before Show, moves them once.
+            ui.horizontal(|ui| {
+                ui.label(" ");
+                ui.add_visible(false, egui::Button::new("Use ADP's").small());
+            });
         }
         // A shift off ADP's grid (O-33): the channels and pilots may be misdetected.
-        if let Some(r) = self.shift_ref(&a)
+        if let Some(r) = self.shift_ref(a)
             && let Some(d) = r.off_by(a.params.offset_hz)
         {
-            let text = off_grid_text(&a, r, d, self.ref_layout);
+            let text = off_grid_text(a, r, d, self.ref_layout);
             ui.add(egui::Label::new(RichText::new(&text).color(AMBER)).truncate())
                 .on_hover_text(&text);
         }
-        let h = ui.available_height();
-        let w = ui.available_width();
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width((w * 0.62).max(300.0));
-                self.spectrum(ui, &a, (h * 0.36).max(120.0));
-                self.matrix(ui, &a, (h * 0.52).max(100.0));
-            });
-            ui.separator();
-            ui.vertical(|ui| {
-                self.constellation(ui, &a, (h * 0.5).clamp(160.0, 420.0));
-                self.mod_table(ui, &a);
-            });
-        });
     }
 
     /// ←/→: previous / next channel, Home/End: lowest / highest channel (U-11); called only
@@ -3786,16 +3913,53 @@ impl OfdmWin {
         let full = spectrum_full(a);
         let mut reset = false;
         let own_grid = self.spec_cache.as_ref().and_then(|(_, s)| s.own_grid);
-        // Wrapped: with the scale toggle the row must not widen a narrow column.
-        ui.horizontal_wrapped(|ui| {
+        // Wrapped: with the scale toggle the row must not widen a narrow column. Its height
+        // is kept (GitHub #49): a symbol number gaining a digit must not move the plot and
+        // the matrix during playback.
+        let mut slot = self.row_h[ROW_SPECTRUM];
+        stable_wrapped(ui, &mut slot, |ui| {
             reset = crate::plot_util::zoom_reset_button(ui, true);
             self.ch_rects.reset = ui.min_rect();
-            ui.label(
-                RichText::new(format!(
-                    "FFT spectrum of symbol {} (FFT Size = LU = {lu}, bin {:.4} Hz)",
-                    self.cur_symbol, a.shift
-                ))
-                .strong(),
+            // At the width of its widest symbol number (GitHub #49): a number gaining a digit
+            // during playback must not wrap the row for the first time and move the graphs.
+            let title = |k: &str| {
+                format!(
+                    "FFT spectrum of symbol {k} (FFT Size = LU = {lu}, bin {:.4} Hz)",
+                    a.shift
+                )
+            };
+            let digits = a
+                .nsym
+                .saturating_sub(1)
+                .max(self.cur_symbol)
+                .to_string()
+                .len();
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let widest = ('0'..='9')
+                .map(|c| {
+                    let t = title(&c.to_string().repeat(digits));
+                    ui.painter()
+                        .layout_no_wrap(t, font.clone(), Color32::WHITE)
+                        .size()
+                        .x
+                })
+                .fold(0.0f32, f32::max)
+                // A column narrower than the title: cut, the whole text on hover (a point
+                // inside the row, so that it never widens the column).
+                .min((ui.available_width() - 1.0).floor().max(0.0));
+            let label_h = ui.spacing().interact_size.y;
+            ui.allocate_ui_with_layout(
+                Vec2::new(widest, label_h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(widest);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(title(&self.cur_symbol.to_string())).strong(),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Truncate),
+                    );
+                },
             );
             // Level scale (O-30): Linear (SA's look) | dB.
             let mut scale = self.spec_scale;
@@ -3814,11 +3978,21 @@ impl OfdmWin {
             ui.spacing_mut().item_spacing.x = gap;
             self.ch_rects.scale_btns = [lin.rect, db.rect];
             self.set_spec_scale(scale);
-            if let Some(g) = own_grid {
-                ui.label(RichText::new(own_grid_text(&g)).color(YELLOW))
-                    .on_hover_text(OWN_GRID_HOVER);
-            }
         });
+        self.row_h[ROW_SPECTRUM] = slot;
+        // The `own grid` note of O-30 on a line of its own, reserved on every symbol (empty
+        // on the channel grid) and cut to the width (the whole text on hover): it shows on
+        // some symbols only, and wrapping the title with it moved the plot and the matrix up
+        // and down from symbol to symbol during playback (GitHub #49).
+        let note = own_grid.map(|g| own_grid_text(&g));
+        let line = ui.add(
+            egui::Label::new(RichText::new(note.as_deref().unwrap_or(" ")).color(YELLOW))
+                .truncate(),
+        );
+        let note_h = line.rect.height() + ui.spacing().item_spacing.y;
+        if let Some(n) = &note {
+            line.on_hover_text(format!("{n}\n\n{OWN_GRID_HOVER}"));
+        }
         if reset {
             self.ch_view = None;
             self.ch_yview = None;
@@ -3829,7 +4003,7 @@ impl OfdmWin {
         let label_h = 13.0;
         let bar = crate::ui_kit::BAR;
         let width = ui.available_width();
-        let plot_h = (h - strip - label_h - bar - 4.0).max(40.0);
+        let plot_h = (h - strip - label_h - bar - 4.0 - note_h).max(40.0);
         // The level scale (Y) takes the left edge; the plot, the channel strip and the scroll
         // bar share the channel axis to its right.
         let right_of_axis =
@@ -4187,6 +4361,8 @@ impl OfdmWin {
     /// Break (O-39): stop; the points shown so far stay.
     pub fn press_break(&mut self) {
         self.playing = None;
+        // A pending rerun of O-45 belongs to the Loop playback that stopped.
+        self.loop_rerun = false;
     }
 
     /// Advance the playback by `dt` seconds at the playback speed (at most
@@ -4353,7 +4529,13 @@ impl OfdmWin {
         };
         let nsym = a.nsym;
         let last_i = nsym.saturating_sub(1);
-        ui.horizontal_wrapped(|ui| {
+        // The rows above the boxes keep their heights (GitHub #49).
+        let mut slots = [
+            self.row_h[ROW_CONST_TITLE],
+            self.row_h[ROW_CONST_RANGE],
+            self.row_h[ROW_CONST_PLAY],
+        ];
+        stable_wrapped(ui, &mut slots[0], |ui| {
             let title = if a.channel_bins.binary_search(&b).is_ok() {
                 format!("Channel {b}")
             } else {
@@ -4380,7 +4562,7 @@ impl OfdmWin {
         let (f0, l0) = self.const_range(nsym);
         let (mut f, mut l) = (f0, l0);
         let mut follow = false;
-        ui.horizontal_wrapped(|ui| {
+        stable_wrapped(ui, &mut slots[1], |ui| {
             ui.label("First");
             if ui.small_button("◀").clicked() {
                 f = f.saturating_sub(1);
@@ -4423,22 +4605,46 @@ impl OfdmWin {
             self.const_last = self.const_last.map(|l| l.max(self.cur_symbol.min(last_i)));
         }
         // Show / Break (O-39).
-        ui.horizontal_wrapped(|ui| {
-            if self.playing.is_some() {
-                if ui
-                    .button(RichText::new("Break").strong())
-                    .on_hover_text("Stop; the points shown stay")
-                    .clicked()
-                {
-                    self.press_break();
-                }
-            } else if ui
-                .button(RichText::new("Show").strong())
-                .on_hover_text("Play the channel symbol by symbol from First to Last (O-39)")
-                .clicked()
-            {
-                self.press_show();
-            }
+        stable_wrapped(ui, &mut slots[2], |ui| {
+            // Show and Break in one slot of the wider one's width (GitHub #49): pressing Show
+            // must not wrap the row and move the boxes.
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let slot_w = ["Show", "Break"]
+                .map(|t| {
+                    ui.painter()
+                        .layout_no_wrap(t.into(), font.clone(), Color32::WHITE)
+                        .size()
+                        .x
+                })
+                .into_iter()
+                .fold(0.0f32, f32::max)
+                + 2.0 * ui.spacing().button_padding.x;
+            let slot_h = ui.spacing().interact_size.y;
+            ui.allocate_ui_with_layout(
+                Vec2::new(slot_w, slot_h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(slot_w);
+                    let size = Vec2::new(slot_w, 0.0);
+                    if self.playing.is_some() {
+                        if ui
+                            .add(egui::Button::new(RichText::new("Break").strong()).min_size(size))
+                            .on_hover_text("Stop; the points shown stay")
+                            .clicked()
+                        {
+                            self.press_break();
+                        }
+                    } else if ui
+                        .add(egui::Button::new(RichText::new("Show").strong()).min_size(size))
+                        .on_hover_text(
+                            "Play the channel symbol by symbol from First to Last (O-39)",
+                        )
+                        .clicked()
+                    {
+                        self.press_show();
+                    }
+                },
+            );
             // Drag speed proportional to the value: 1…5000 stays usable by dragging.
             let drag = (self.play_speed * 0.02).max(0.05);
             ui.add(
@@ -4449,9 +4655,17 @@ impl OfdmWin {
                     .suffix(" sym/s"),
             )
             .on_hover_text("Playback speed, symbols shown per second (1…5000; SA plays about 300)");
-            ui.checkbox(&mut self.play_loop, "Loop")
-                .on_hover_text("Start again at First after Last");
+            ui.checkbox(&mut self.play_loop, "Loop").on_hover_text(
+                "Start again at First after Last. While it loops, a committed change of the \
+                 virtual shift analyses the channels again and the playback goes on from First \
+                 with the new shift (O-45)",
+            );
         });
+        [
+            self.row_h[ROW_CONST_TITLE],
+            self.row_h[ROW_CONST_RANGE],
+            self.row_h[ROW_CONST_PLAY],
+        ] = slots;
         // A stopped playback of other settings: the whole range again.
         let key = self.play_key(a, b);
         if self.playing.is_none() && self.shown.is_some_and(|(k, _)| k != key) {
@@ -4974,6 +5188,94 @@ impl OfdmWin {
             a.nsym.saturating_sub(1)
         ));
     }
+}
+
+/// Width of the Analyze / Stop + progress slot of the Channels parameters (GitHub #49).
+const ANALYZE_SLOT_W: f32 = 150.0;
+
+/// The wrapped rows of the Channels tab whose heights are kept ([`OfdmWin::row_h`]).
+const ROW_PARAMS: usize = 0;
+const ROW_SYMBOL: usize = 1;
+const ROW_SPECTRUM: usize = 2;
+const ROW_CONST_TITLE: usize = 3;
+const ROW_CONST_RANGE: usize = 4;
+const ROW_CONST_PLAY: usize = 5;
+const ROW_NOTES: usize = 6;
+const ROWS: usize = 7;
+
+/// Height of a wrapped row for the width it was laid out at (GitHub #49).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct StableRow {
+    width: f32,
+    /// Height of the body text when it was laid out (another zoom / font size starts again).
+    font: f32,
+    height: f32,
+}
+
+/// The [`StableRow`] of `slot` for the current width and text size: kept, or empty when
+/// either changed.
+fn stable_key(ui: &egui::Ui, slot: &mut StableRow) {
+    let width = ui.available_width();
+    let font = ui.text_style_height(&egui::TextStyle::Body);
+    if (width - slot.width).abs() > 0.5 || (font - slot.font).abs() > 0.01 {
+        *slot = StableRow {
+            width,
+            font,
+            height: 0.0,
+        };
+    }
+}
+
+/// `ui.horizontal_wrapped` whose height never shrinks while the available width stays the
+/// same (GitHub #49): a row whose content wraps on some frames only (a note shown on some
+/// symbols, a number gaining a digit, Analyze ↔ Stop + progress) keeps the height of its
+/// tallest layout, so the graphs under it (sized from the remaining height) do not jump up
+/// and down during playback. Another width (the window resized) starts again.
+fn stable_wrapped<R>(
+    ui: &mut egui::Ui,
+    slot: &mut StableRow,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    stable_key(ui, slot);
+    let r = ui.horizontal_wrapped(add);
+    let h = r.response.rect.height();
+    // The rest of the tallest layout as space under the row (the parent is vertical).
+    if h < slot.height {
+        ui.add_space(slot.height - h);
+    }
+    slot.height = slot.height.max(h);
+    r.inner
+}
+
+/// `ui.vertical` whose height never shrinks while the available width stays the same, as
+/// [`stable_wrapped`] (GitHub #49): lines that come and go leave their space.
+fn stable_vertical<R>(
+    ui: &mut egui::Ui,
+    slot: &mut StableRow,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    stable_key(ui, slot);
+    let r = ui.vertical(add);
+    let h = r.response.rect.height();
+    if h < slot.height {
+        ui.add_space(slot.height - h);
+    }
+    slot.height = slot.height.max(h);
+    r.inner
+}
+
+/// The read-out `symbol k / N  t = … s` of the Channels tab (O-37) in a fixed width: padded
+/// with trailing spaces to the length it has at the last symbol (`nsym − 1`, its time
+/// `t_last`), so that the monospace label keeps its width (and the row its wrapping) during
+/// playback (GitHub #49).
+fn symbol_readout(k: usize, nsym: usize, t: f64, t_last: f64) -> String {
+    let text = |k: usize, t: f64| format!("symbol {k} / {nsym}  t = {t:.4} s");
+    let s = text(k, t);
+    let widest = text(nsym.saturating_sub(1).max(k), t_last.max(t))
+        .chars()
+        .count();
+    let n = s.chars().count();
+    format!("{s}{}", " ".repeat(widest.saturating_sub(n)))
 }
 
 fn adp_min() -> usize {
@@ -5790,6 +6092,12 @@ mod o44p61t_tester_tests;
 /// Tester's O-44 point-style menu and the window's busy jobs.
 #[cfg(test)]
 mod o44t_tester_tests;
+/// No flicker during playback / analysis (GitHub #49) and the Loop virtual shift (O-45).
+#[cfg(test)]
+mod o45_tests;
+/// Tester's GitHub #49 layout stability and O-45 workflow tests.
+#[cfg(test)]
+mod o45t_tester_tests;
 /// Level (Y) zoom of the Channels spectrum (O-30, U-10).
 #[cfg(test)]
 mod yzoom_tests;

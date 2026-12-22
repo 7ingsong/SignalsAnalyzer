@@ -696,6 +696,7 @@ impl egui::Widget for NumDrag<'_> {
                 if v != get() {
                     set(v);
                 }
+                mark_stepped(&ctx, id);
                 let nt = fmt(get());
                 caret_to = digit_with_step(&nt, step, &parse).map(|k| k + 1);
                 ui.data_mut(|d| d.remove::<bool>(dirty_id));
@@ -751,6 +752,7 @@ impl egui::Widget for NumDrag<'_> {
                     if v != get() {
                         set(v);
                     }
+                    mark_stepped(&ctx, id);
                     ui.ctx().request_repaint();
                     if editing {
                         let nt = fmt(get());
@@ -785,6 +787,20 @@ impl egui::Widget for NumDrag<'_> {
         }
         r
     }
+}
+
+/// A [`NumDrag`] was stepped (Up / Down while editing, or the wheel on a digit) in this frame.
+fn mark_stepped(ctx: &egui::Context, id: egui::Id) {
+    let nr = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(id.with("nd_stepped"), nr));
+}
+
+/// The [`NumDrag`] of response `r` was stepped in this frame (Up / Down while editing, the
+/// wheel on a digit; not typing, not a drag): a deliberate one-step change, committed even
+/// while the field keeps the keyboard focus (O-45).
+pub fn stepped(ui: &egui::Ui, r: &egui::Response) -> bool {
+    let nr = ui.ctx().cumulative_frame_nr();
+    ui.data(|d| d.get_temp::<u64>(r.id.with("nd_stepped"))) == Some(nr)
 }
 
 /// Left / Right presses (no modifier) on the active digit `k` of `text`: the digit they move
