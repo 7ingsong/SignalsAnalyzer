@@ -160,6 +160,9 @@ mod u39_tests;
 /// Tester's U-39 tests: numeric controls in real windows (drag option, wheel, keys).
 #[cfg(test)]
 mod u39t_tester_tests;
+/// U-40: the explorer's list order is taken from and written back to the settings.
+#[cfg(test)]
+mod u40_tests;
 #[cfg(all(test, unix))]
 mod u7_tests;
 #[cfg(test)]
@@ -832,6 +835,8 @@ impl SaApp {
         crate::tooltips::set_show_tooltips(&app.ctx, settings.show_tooltips);
         // Options ▸ Drag to change values (U-39; on by default, GitHub #47).
         crate::ui_kit::set_drag_values(&app.ctx, settings.drag_values);
+        // The order of the Open file list (U-40, GitHub #48).
+        app.explorer.sort = settings.explorer_sort;
         app.settings = settings;
         // The last used filter rows of the WF window and the FSK dem (U-32).
         app.apply_remembered_filters();
@@ -6562,6 +6567,13 @@ impl eframe::App for SaApp {
                     channel,
                 } => self.start_load_with(path, LoadSource::Sigmf { recording, channel }, opts),
                 crate::explorer::ExplorerAction::Recent(a) => self.recent_action(a),
+            }
+        }
+        // A click on a column header of the explorer (U-40): remember the order.
+        if self.explorer.sort != self.settings.explorer_sort {
+            self.settings.explorer_sort = self.explorer.sort;
+            if self.persist_settings {
+                self.settings.save();
             }
         }
         // The explorer's Recent ▾ shows the same list (copied only when it changed).

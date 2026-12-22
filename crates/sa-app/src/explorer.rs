@@ -4,6 +4,10 @@
 //! * Directory navigation (Back, Up, Update, editable path), a file list with Name / Type /
 //!   Size / Date, fast search in the file name and a `Signals` / `All files` filter. The last
 //!   directory is remembered between sessions.
+//! * U-40 (GitHub #48): a click on a column header sorts the list by that column (again:
+//!   the other direction; ▲ / ▼ on the active one). Date and Size start newest / largest
+//!   first, Name and Type A → Z; folders stay above files; the order is remembered in
+//!   `settings.json`. The `This PC` level keeps the volumes in the system's order.
 //! * U-37 (GitHub #41): a `Drives ▾` menu next to ⬅ ⬆ with the volumes of the computer
 //!   (drive letters; `/` and `/Volumes/…`; `/` and `/media/$USER/…`, `/run/media/$USER/…`,
 //!   `/mnt/…`) and the home folder; ⬆ at a root goes to the `This PC` level, which lists the
@@ -403,7 +407,7 @@ pub fn list_dir(dir: &Path, cancel: &dyn Fn() -> bool) -> Result<Vec<Entry>, Str
             special,
         });
     }
-    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.lower.cmp(&b.lower)));
+    out.sort_by(|a, b| compare_entries(a, b, ListSort::default()));
     Ok(out)
 }
 
@@ -427,6 +431,103 @@ pub fn filter_indices(entries: &[Entry], query: &str, signals_only: bool) -> Vec
         .filter(|(_, e)| q.is_empty() || e.lower.contains(&q))
         .map(|(i, _)| i)
         .collect()
+}
+
+/// A column of the file list the rows can be sorted by (U-40, GitHub #48).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum SortKey {
+    /// File name, case-insensitive (the default).
+    #[default]
+    Name,
+    /// The Type/Ext column.
+    Type,
+    /// File size in bytes (folders by name: their size is not shown).
+    Size,
+    /// Modification time; entries without one go last in both directions.
+    Date,
+}
+
+impl SortKey {
+    /// The four columns in header order with their titles.
+    pub const ALL: [(SortKey, &'static str); 4] = [
+        (SortKey::Name, "Name"),
+        (SortKey::Type, "Type/Ext"),
+        (SortKey::Size, "Size"),
+        (SortKey::Date, "Date"),
+    ];
+
+    /// The direction of the first click on this column: newest / largest first for Date and
+    /// Size (what one looks for: the latest record), A → Z for Name and Type.
+    pub fn first_descending(self) -> bool {
+        matches!(self, SortKey::Size | SortKey::Date)
+    }
+}
+
+/// The order of the file list (U-40): a column and a direction. Remembered in
+/// `settings.json`; the default is Name ascending (SA's order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ListSort {
+    pub key: SortKey,
+    pub descending: bool,
+}
+
+impl ListSort {
+    /// The order after a click on the header of `key`: the active column flips its
+    /// direction, another column starts in its first direction
+    /// ([`SortKey::first_descending`]).
+    pub fn clicked(self, key: SortKey) -> ListSort {
+        if self.key == key {
+            ListSort {
+                key,
+                descending: !self.descending,
+            }
+        } else {
+            ListSort {
+                key,
+                descending: key.first_descending(),
+            }
+        }
+    }
+
+    /// The ▲ / ▼ shown after the title of the active column.
+    pub fn arrow(self) -> &'static str {
+        if self.descending { "▼" } else { "▲" }
+    }
+}
+
+/// Order of two rows under `sort` (U-40): folders always above files; within each group by
+/// the column in the chosen direction, ties by name (A → Z, whatever the direction, so the
+/// order is total and stable). Entries without a modified time go last when sorted by Date,
+/// in both directions; folders are sorted by name under Size (their size is not shown).
+pub fn compare_entries(a: &Entry, b: &Entry, sort: ListSort) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let by_name = |a: &Entry, b: &Entry| a.lower.cmp(&b.lower).then_with(|| a.name.cmp(&b.name));
+    let dir = |o: Ordering| if sort.descending { o.reverse() } else { o };
+    b.is_dir.cmp(&a.is_dir).then_with(|| match sort.key {
+        SortKey::Name => dir(by_name(a, b)),
+        SortKey::Type => {
+            dir(a.kind.to_lowercase().cmp(&b.kind.to_lowercase())).then_with(|| by_name(a, b))
+        }
+        SortKey::Size if a.is_dir => by_name(a, b),
+        SortKey::Size => dir(a.size.cmp(&b.size)).then_with(|| by_name(a, b)),
+        SortKey::Date => match (a.modified, b.modified) {
+            (Some(x), Some(y)) => dir(x.cmp(&y)),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        }
+        .then_with(|| by_name(a, b)),
+    })
+}
+
+/// Sort row indices into `entries` (the filtered rows) by [`compare_entries`]; the entries
+/// themselves are not touched nor re-read.
+pub fn sort_indices(entries: &[Entry], idx: &mut [usize], sort: ListSort) {
+    idx.sort_by(|&i, &j| compare_entries(&entries[i], &entries[j], sort));
 }
 
 /// The text of a folder in the path field and on the status line: `This PC` for the empty
@@ -472,6 +573,16 @@ pub fn volume_entries(v: &[Volume]) -> Vec<Entry> {
             special: false,
         })
         .collect()
+}
+
+/// The tour / test anchor of a column header (U-40).
+fn header_anchor(key: SortKey) -> &'static str {
+    match key {
+        SortKey::Name => "explorer:sort-name",
+        SortKey::Type => "explorer:sort-type",
+        SortKey::Size => "explorer:sort-size",
+        SortKey::Date => "explorer:sort-date",
+    }
 }
 
 /// File where the last directory is remembered.
@@ -546,10 +657,13 @@ pub struct Explorer {
     path_text: String,
     back: Vec<PathBuf>,
     entries: Arc<Vec<Entry>>,
-    /// Filtered rows (indices into `entries`) and what they were computed for (search,
-    /// filter, listing generation).
+    /// Filtered and sorted rows (indices into `entries`) and what they were computed for
+    /// (search, filter, listing generation, order).
     filtered: Arc<Vec<usize>>,
-    filtered_for: Option<(String, bool, u64)>,
+    filtered_for: Option<(String, bool, u64, Option<ListSort>)>,
+    /// U-40 (GitHub #48): the order of the file list, chosen by a click on a column header
+    /// (the app remembers it in `settings.json`).
+    pub sort: ListSort,
     list_gen: u64,
     listing: Option<JobHandle<Result<Vec<Entry>, String>>>,
     list_error: Option<String>,
@@ -621,6 +735,7 @@ impl Explorer {
             entries: Arc::new(Vec::new()),
             filtered: Arc::new(Vec::new()),
             filtered_for: None,
+            sort: ListSort::default(),
             list_gen: 0,
             listing: None,
             list_error: None,
@@ -1224,16 +1339,7 @@ impl Explorer {
 
     fn file_list(&mut self, ui: &mut egui::Ui, height: f32) -> Option<ExplorerAction> {
         let mut action = None;
-        // Filtered rows are recomputed only when the listing, the search or the filter change.
-        let key = (self.search.clone(), self.signals_only, self.list_gen);
-        if self.filtered_for.as_ref() != Some(&key) {
-            self.filtered = Arc::new(filter_indices(
-                &self.entries,
-                &self.search,
-                self.signals_only,
-            ));
-            self.filtered_for = Some(key);
-        }
+        self.update_rows();
         let entries = Arc::clone(&self.entries);
         let idx = Arc::clone(&self.filtered);
         let rows: Vec<&Entry> = idx.iter().map(|&i| &entries[i]).collect();
@@ -1249,17 +1355,55 @@ impl Explorer {
         let cols = [w - 300.0, 90.0, 90.0, 110.0];
         // Header painted in exactly the list width (widgets with spacing would widen the
         // window a little on every frame).
+        // U-40: a click on a title sorts by that column (again: the other direction); the
+        // `This PC` level keeps the volumes in the system's order, without arrows.
         let (hr, _) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
-        let mut x = hr.left() + 4.0;
-        for (t, cw) in ["Name", "Type/Ext", "Size", "Date"].iter().zip(cols) {
-            ui.painter().text(
-                egui::pos2(x, hr.center().y),
-                egui::Align2::LEFT_CENTER,
-                *t,
-                egui::FontId::proportional(13.0),
-                ui.visuals().strong_text_color(),
+        let at_pc = self.at_this_pc();
+        let mut x = hr.left();
+        let mut clicked = None;
+        for ((key, t), cw) in SortKey::ALL.into_iter().zip(cols) {
+            let r = egui::Rect::from_min_size(egui::pos2(x, hr.top()), Vec2::new(cw, row_h));
+            let resp = ui.interact(
+                r,
+                ui.scope_id().with(("explorer-sort", key)),
+                Sense::click(),
             );
+            crate::tour::anchor(ui, header_anchor(key), r);
+            let v = ui.visuals();
+            if !at_pc && resp.hovered() {
+                ui.painter()
+                    .rect_filled(r, 4.0, v.widgets.hovered.weak_bg_fill);
+            }
+            let text = if !at_pc && self.sort.key == key {
+                format!("{t} {}", self.sort.arrow())
+            } else {
+                t.to_string()
+            };
+            ui.painter().with_clip_rect(r).text(
+                egui::pos2(x + 4.0, hr.center().y),
+                egui::Align2::LEFT_CENTER,
+                text,
+                egui::FontId::proportional(13.0),
+                v.strong_text_color(),
+            );
+            if !at_pc {
+                let resp = resp.on_hover_text(match key {
+                    SortKey::Name | SortKey::Type => {
+                        "Sort by this column (click again: the other direction)"
+                    }
+                    SortKey::Size | SortKey::Date => {
+                        "Sort by this column, largest / newest first (click again: the other \
+                         direction)"
+                    }
+                });
+                if resp.clicked() {
+                    clicked = Some(key);
+                }
+            }
             x += cw;
+        }
+        if let Some(k) = clicked {
+            self.click_header(k);
         }
         let mut hovered_now = None;
         let mut enter_dir = None;
@@ -1281,7 +1425,6 @@ impl Explorer {
                 sa = sa.vertical_scroll_offset((i as f32 * row_h - 3.0 * row_h).max(0.0));
                 self.scroll_to_selected = false;
             }
-            let at_pc = self.at_this_pc();
             sa.show_rows(ui, row_h, rows.len(), |ui, range| {
                 for e in &rows[range] {
                     let sel = if at_pc {
@@ -1444,6 +1587,40 @@ impl Explorer {
             action = self.choice();
         }
         action
+    }
+
+    /// Recompute the shown rows (filter, then order) when the listing, the search, the filter
+    /// or the order changed; the directory is not re-read. The `This PC` level keeps the
+    /// volumes in the order the system lists them (U-40 sorts folders' contents only).
+    fn update_rows(&mut self) {
+        let sort = (!self.at_this_pc()).then_some(self.sort);
+        let key = (self.search.clone(), self.signals_only, self.list_gen, sort);
+        if self.filtered_for.as_ref() != Some(&key) {
+            let mut idx = filter_indices(&self.entries, &self.search, self.signals_only);
+            if let Some(s) = sort {
+                sort_indices(&self.entries, &mut idx, s);
+            }
+            self.filtered = Arc::new(idx);
+            self.filtered_for = Some(key);
+        }
+    }
+
+    /// A click on the header of `key` (U-40): sort by it, or flip the direction of the active
+    /// column. The selection stays on the same file (rows are matched by path) and is
+    /// scrolled into view.
+    fn click_header(&mut self, key: SortKey) {
+        self.sort = self.sort.clicked(key);
+        self.scroll_to_selected = self.selected.is_some();
+    }
+
+    /// The shown rows in order (tests).
+    #[cfg(test)]
+    fn shown_names(&mut self) -> Vec<String> {
+        self.update_rows();
+        self.filtered
+            .iter()
+            .map(|&i| self.entries[i].name.clone())
+            .collect()
     }
 
     /// SigMF picker under the info box: the recording of an archive with several and the
@@ -2704,6 +2881,253 @@ mod tests {
         ex.select(cwd.join("x.wav"));
         ex.go(PathBuf::new());
         assert_eq!(ex.selected, None, "This PC: no file selected");
+    }
+
+    /// A row with the given fields (U-40 sort tests).
+    fn row(name: &str, is_dir: bool, size: u64, mtime: Option<u64>, kind: &str) -> Entry {
+        Entry {
+            name: name.into(),
+            lower: name.to_lowercase(),
+            path: PathBuf::from("/x").join(name),
+            is_dir,
+            size,
+            modified: mtime.map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s)),
+            kind: kind.into(),
+            signal: !is_dir,
+            special: false,
+        }
+    }
+
+    fn sorted(v: &[Entry], key: SortKey, descending: bool) -> Vec<&str> {
+        let mut idx: Vec<usize> = (0..v.len()).collect();
+        sort_indices(v, &mut idx, ListSort { key, descending });
+        idx.iter().map(|&i| v[i].name.as_str()).collect()
+    }
+
+    /// U-40 (GitHub #48): every column in both directions; folders above files; entries
+    /// without a modified time last in both directions; ties by name A → Z.
+    #[test]
+    fn u40_sort_by_each_column() {
+        let v = vec![
+            row("b.wav", false, 300, Some(20), "wav"),
+            row("Zeta", true, 4096, Some(50), "Folder"),
+            row("a.cf32", false, 100, Some(30), "cf32 I/Q"),
+            row("C.wav", false, 300, None, "wav"),
+            row("alpha", true, 64, None, "Folder"),
+            row("d.cu8", false, 200, Some(30), "u8 I/Q"),
+            row("Beta", true, 128, Some(10), "Folder"),
+        ];
+        use SortKey::*;
+        let dirs_asc = ["alpha", "Beta", "Zeta"];
+        let cat = |d: &[&'static str], f: &[&'static str]| [d, f].concat();
+        assert_eq!(
+            sorted(&v, Name, false),
+            cat(&dirs_asc, &["a.cf32", "b.wav", "C.wav", "d.cu8"])
+        );
+        assert_eq!(
+            sorted(&v, Name, true),
+            cat(
+                &["Zeta", "Beta", "alpha"],
+                &["d.cu8", "C.wav", "b.wav", "a.cf32"]
+            )
+        );
+        // Type: cf32 I/Q < u8 I/Q < wav; the wav tie by name.
+        assert_eq!(
+            sorted(&v, Type, false),
+            cat(&dirs_asc, &["a.cf32", "d.cu8", "b.wav", "C.wav"])
+        );
+        assert_eq!(
+            sorted(&v, Type, true),
+            cat(&dirs_asc, &["b.wav", "C.wav", "d.cu8", "a.cf32"])
+        );
+        // Size: folders by name (their size is not shown); the 300 tie by name.
+        assert_eq!(
+            sorted(&v, Size, true),
+            cat(&dirs_asc, &["b.wav", "C.wav", "d.cu8", "a.cf32"])
+        );
+        assert_eq!(
+            sorted(&v, Size, false),
+            cat(&dirs_asc, &["a.cf32", "d.cu8", "b.wav", "C.wav"])
+        );
+        // Date: newest first; the tie at 30 by name; no time last in both directions.
+        assert_eq!(
+            sorted(&v, Date, true),
+            cat(
+                &["Zeta", "Beta", "alpha"],
+                &["a.cf32", "d.cu8", "b.wav", "C.wav"]
+            )
+        );
+        assert_eq!(
+            sorted(&v, Date, false),
+            cat(
+                &["Beta", "Zeta", "alpha"],
+                &["b.wav", "a.cf32", "d.cu8", "C.wav"]
+            )
+        );
+        // The listing itself stays folders first, then A → Z.
+        assert_eq!(
+            ListSort::default(),
+            ListSort {
+                key: Name,
+                descending: false
+            }
+        );
+        assert_eq!(sorted(&[], Date, true), Vec::<&str>::new());
+    }
+
+    /// U-40: a click on another column starts descending for Date / Size and ascending for
+    /// Name / Type; a click on the active column flips it.
+    #[test]
+    fn u40_header_click_toggles() {
+        use SortKey::*;
+        let s = ListSort::default();
+        assert_eq!(s.arrow(), "▲");
+        let d = s.clicked(Date);
+        assert_eq!((d.key, d.descending, d.arrow()), (Date, true, "▼"));
+        let d2 = d.clicked(Date);
+        assert_eq!((d2.key, d2.descending), (Date, false));
+        assert!(d2.clicked(Date).descending);
+        let z = d2.clicked(Size);
+        assert_eq!((z.key, z.descending), (Size, true));
+        let t = z.clicked(Type);
+        assert_eq!((t.key, t.descending), (Type, false));
+        let n = t.clicked(Name);
+        assert_eq!((n.key, n.descending), (Name, false));
+        assert_eq!(
+            n.clicked(Name),
+            ListSort {
+                key: Name,
+                descending: true
+            }
+        );
+        // Name descending then Date: Date's own first direction, not the previous one.
+        assert!(n.clicked(Name).clicked(Date).descending);
+    }
+
+    /// U-40 on a real folder through the window: clicks on the headers re-sort the rows (the
+    /// folder is not re-read), the selection stays on the same file, the arrows follow the
+    /// shown order, the search filters the sorted rows, and the `This PC` level is not sorted.
+    #[test]
+    fn u40_header_clicks_sort_keep_selection_and_filter() {
+        let d = tmp("u40");
+        std::fs::create_dir(d.join("Sub")).unwrap();
+        let now = SystemTime::now();
+        // Sizes and times not in name order: c newest / smallest, a oldest / largest.
+        for (name, n, age) in [
+            ("a.wav", 4000, 300),
+            ("b.wav", 2000, 200),
+            ("c.wav", 100, 100),
+        ] {
+            let p = d.join(name);
+            sa_io::write_wav_file(
+                &p,
+                &sa_gen::tone(8000.0, n, 100.0, 0.5, 0.0),
+                8000.0,
+                sa_io::WavSampleFormat::Pcm16,
+            )
+            .unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(now - Duration::from_secs(age)).unwrap();
+        }
+        std::fs::write(d.join("x_signal.cu8"), vec![0u8; 50_000]).unwrap();
+        let mut ex = Explorer::new(false);
+        let mut h = crate::ui_kit::harness::Harness::new();
+        crate::tour::set_active(&h.ctx, true);
+        ex.show();
+        ex.go(d.clone());
+        let settle = |h: &mut crate::ui_kit::harness::Harness, ex: &mut Explorer| {
+            let t0 = Instant::now();
+            loop {
+                h.frame(Vec::new(), &mut |ui| {
+                    let _ = ex.ui(ui.ctx());
+                });
+                if !ex.busy() {
+                    break;
+                }
+                assert!(t0.elapsed() < Duration::from_secs(20), "listing");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        settle(&mut h, &mut ex);
+        assert_eq!(
+            ex.shown_names(),
+            ["Sub", "a.wav", "b.wav", "c.wav", "x_signal.cu8"]
+        );
+        ex.select(d.join("b.wav"));
+        let gen0 = ex.list_gen;
+        let click = |h: &mut crate::ui_kit::harness::Harness, ex: &mut Explorer, key| {
+            let r = crate::tour::find_anchor(&h.ctx, header_anchor(key), None).expect("header");
+            h.click(r.center(), egui::PointerButton::Primary, &mut |ui| {
+                let _ = ex.ui(ui.ctx());
+            });
+        };
+        // Date: newest first.
+        click(&mut h, &mut ex, SortKey::Date);
+        assert_eq!(
+            ex.sort,
+            ListSort {
+                key: SortKey::Date,
+                descending: true
+            }
+        );
+        let names = ex.shown_names();
+        assert_eq!(names[0], "Sub");
+        assert_eq!(&names[2..], ["c.wav", "b.wav", "a.wav"]);
+        assert_eq!(ex.selected.as_deref(), Some(d.join("b.wav").as_path()));
+        // Again: oldest first.
+        click(&mut h, &mut ex, SortKey::Date);
+        assert!(!ex.sort.descending);
+        assert_eq!(&ex.shown_names()[1..4], ["a.wav", "b.wav", "c.wav"]);
+        // Size: largest first.
+        click(&mut h, &mut ex, SortKey::Size);
+        assert_eq!(
+            ex.shown_names(),
+            ["Sub", "x_signal.cu8", "a.wav", "b.wav", "c.wav"]
+        );
+        assert_eq!(ex.selected.as_deref(), Some(d.join("b.wav").as_path()));
+        // The arrows move in the shown order.
+        h.key(egui::Key::ArrowUp, &mut |ui| {
+            let _ = ex.ui(ui.ctx());
+        });
+        assert_eq!(ex.selected.as_deref(), Some(d.join("a.wav").as_path()));
+        h.key(egui::Key::ArrowUp, &mut |ui| {
+            let _ = ex.ui(ui.ctx());
+        });
+        assert_eq!(
+            ex.selected.as_deref(),
+            Some(d.join("x_signal.cu8").as_path())
+        );
+        // Search + order: the matches in the chosen order, the selection kept when it matches.
+        ex.select(d.join("b.wav"));
+        ex.search = ".wav".into();
+        assert_eq!(ex.shown_names(), ["a.wav", "b.wav", "c.wav"]);
+        click(&mut h, &mut ex, SortKey::Size);
+        assert!(!ex.sort.descending);
+        assert_eq!(ex.shown_names(), ["c.wav", "b.wav", "a.wav"]);
+        assert_eq!(ex.selected.as_deref(), Some(d.join("b.wav").as_path()));
+        // The Signals filter with the order.
+        ex.search.clear();
+        std::fs::write(d.join("notes.md"), b"hello").unwrap();
+        assert_eq!(
+            ex.list_gen, gen0,
+            "the header clicks did not re-read the folder"
+        );
+        ex.refresh();
+        settle(&mut h, &mut ex);
+        assert!(ex.signals_only);
+        assert!(!ex.shown_names().contains(&"notes.md".to_string()));
+        ex.signals_only = false;
+        assert_eq!(ex.shown_names()[1], "notes.md", "the smallest file first");
+        // This PC: the volumes keep the system's order whatever the order chosen.
+        ex.sort = ListSort {
+            key: SortKey::Name,
+            descending: true,
+        };
+        ex.go(PathBuf::new());
+        settle(&mut h, &mut ex);
+        let want: Vec<String> = ex.entries.iter().map(|e| e.name.clone()).collect();
+        assert_eq!(ex.shown_names(), want);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

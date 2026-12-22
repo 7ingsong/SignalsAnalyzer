@@ -4,7 +4,8 @@
 //! default, Show scales (U-21), Cursor marks (U-34), Default palette (U-35),
 //! Help ▸ Show tooltips (U-36), the busy indicator and its sound (U-38), Drag to change values
 //! (U-39), the last used filter rows of the WF window
-//! and of the FSK dem (U-32), the Open Recent list (U-31). Unknown or missing fields take their defaults, so
+//! and of the FSK dem (U-32), the Open Recent list (U-31), the order of the Open file list
+//! (U-40). Unknown or missing fields take their defaults, so
 //! older and newer files both load.
 
 use std::path::{Path, PathBuf};
@@ -109,6 +110,11 @@ pub struct Settings {
     /// File ▸ Open Recent (U-31): the last files and sessions opened, most recent first.
     #[serde(deserialize_with = "lenient")]
     pub recent: crate::recent::RecentFiles,
+    /// The order of the Open file list (U-40, GitHub #48): the column and direction last
+    /// chosen by a click on a header. Name ascending by default, also for a file written
+    /// before this option or with a broken value.
+    #[serde(deserialize_with = "lenient")]
+    pub explorer_sort: crate::explorer::ListSort,
 }
 
 /// A field that falls back to its default when its value does not parse (a hand-edited or
@@ -151,6 +157,7 @@ impl Default for Settings {
             fsk_filter: None,
             wf_sum: false,
             recent: crate::recent::RecentFiles::default(),
+            explorer_sort: crate::explorer::ListSort::default(),
         }
     }
 }
@@ -287,6 +294,10 @@ mod tests {
                 indicator: false,
                 sound: false,
                 collapsed: true,
+            },
+            explorer_sort: crate::explorer::ListSort {
+                key: crate::explorer::SortKey::Date,
+                descending: true,
             },
             drag_values: false,
             wf_filter: Some(crate::wave_view::WfFilterMemory {
@@ -656,6 +667,59 @@ mod tests {
         let bad = Settings::load_from(&f);
         assert_eq!(bad.busy, d);
         assert!(!bad.show_scales);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// U-40 (GitHub #48): the order of the Open file list round-trips; Name ascending for a
+    /// fresh install, a file written before it, or a broken value (the other options kept).
+    #[test]
+    fn explorer_sort_round_trip_and_defaults() {
+        use crate::explorer::{ListSort, SortKey};
+        let dir = std::env::temp_dir().join(format!("sa-settings-u40-{}", std::process::id()));
+        let f = dir.join("settings.json");
+        let d = Settings::default().explorer_sort;
+        assert_eq!(
+            d,
+            ListSort {
+                key: SortKey::Name,
+                descending: false
+            }
+        );
+        for (key, descending) in [
+            (SortKey::Date, true),
+            (SortKey::Date, false),
+            (SortKey::Size, true),
+            (SortKey::Type, false),
+            (SortKey::Name, true),
+        ] {
+            let s = Settings {
+                explorer_sort: ListSort { key, descending },
+                show_scales: false,
+                ..Settings::default()
+            };
+            s.save_to(&f).unwrap();
+            assert_eq!(Settings::load_from(&f), s, "{key:?} {descending}");
+        }
+        for text in [
+            r#"{"show_scales": false}"#,
+            r#"{"show_scales": false, "explorer_sort": "date"}"#,
+            r#"{"show_scales": false, "explorer_sort": {"key": "colour", "descending": true}}"#,
+            r#"{"show_scales": false, "explorer_sort": {"key": "date", "descending": "yes"}}"#,
+        ] {
+            std::fs::write(&f, text).unwrap();
+            let s = Settings::load_from(&f);
+            assert_eq!(s.explorer_sort, d, "{text}");
+            assert!(!s.show_scales, "{text}: the other options are kept");
+        }
+        // A partial value keeps the field given.
+        std::fs::write(&f, r#"{"explorer_sort": {"key": "size"}}"#).unwrap();
+        assert_eq!(
+            Settings::load_from(&f).explorer_sort,
+            ListSort {
+                key: SortKey::Size,
+                descending: false
+            }
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

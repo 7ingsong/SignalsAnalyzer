@@ -60,6 +60,15 @@ Shortcuts are written for macOS. On Linux and Windows, ⌘ is Ctrl and ⌥ is Al
 The preview runs in a cancellable job and reads at most 16 MiB in strided chunks, so
 multi-gigabyte recordings preview at once. The last folder is remembered.
 
+**Sorting the list** (GitHub #48): click a column title — **Name**, **Type/Ext**, **Size** or
+**Date** — to sort by it; click it again for the other direction. The active column shows ▲
+(ascending) or ▼ (descending). **Date** and **Size** start newest / largest first, so the
+latest recording is at the top after one click on Date; Name and Type start A → Z. Folders
+always stay above the files; equal values are ordered by name, and files without a date go
+last. The search and the Signals / All files filter work on the sorted list, the selected file
+stays selected, and the arrow keys follow the order shown. The order is remembered between
+runs (default: Name ascending). The **This PC** level lists the volumes in the system's order.
+
 **Drives ▾** (next to ⬅ ⬆, GitHub #41) lists the drives and volumes of the computer — on
 Windows the drive letters, on macOS `/` (by its name, e.g. *Macintosh HD*) and the volumes in
 `/Volumes` (external SSDs, pen drives, disk images, network shares), on Linux `/` and the
