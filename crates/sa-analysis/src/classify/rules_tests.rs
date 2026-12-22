@@ -2752,6 +2752,18 @@ fn ambiguous_qam_evidence_withholds_the_psk_confirmation() {
         k4_spread: 0.3,
     });
     assert_psk_guess(&f, &t, "PSK or QAM is not settled");
+    // Both readings are listed: the QPSK guess first, a QAM guess just under it.
+    let (ranked, params) = decide(&f, &t);
+    assert_eq!(ranked[0].label, "QPSK", "{ranked:?}");
+    let q = ranked
+        .iter()
+        .find(|r| r.class == SignalClass::Qam)
+        .unwrap_or_else(|| panic!("no QAM alternative: {ranked:?}"));
+    assert!(q.support < ranked[0].support, "{ranked:?}");
+    assert!(q.confidence <= GUESS_CAP, "{ranked:?}");
+    assert_eq!(params.n_ary, Some(4));
+    // Applied as QAM: no order.
+    assert_eq!(parameters(SignalClass::Qam, "QAM", &f, &t).n_ary, None);
 }
 
 /// K-1: a first line at a non-standard order (PSK-3 / PSK-6 / PSK-16) of medium confidence is

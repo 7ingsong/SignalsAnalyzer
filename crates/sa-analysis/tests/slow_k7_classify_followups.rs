@@ -205,6 +205,45 @@ fn c4fm_through_fading_is_never_confidently_wrong() {
     );
 }
 
+/// C4FM at 48 kHz under 0.5–2 Hz flat Rayleigh fading is a confirmed MFSK-4, but AOF reads
+/// its tone spacing (what Apply writes as the shift) 1068–1094 Hz instead of 1200 (also on
+/// main): the spacing must be within 3 %.
+#[test]
+#[ignore = "known issue (AOF): C4FM at 48 kHz under 0.5–2 Hz flat fading reads a tone \
+            spacing of 1068–1094 Hz instead of 1200"]
+fn c4fm_48k_tone_spacing_under_flat_fading() {
+    let mut fails = Vec::new();
+    let mut seed = 900u64;
+    for fd in [0.5f64, 1.0, 2.0] {
+        for snr in [15.0, 25.0] {
+            seed += 1;
+            let spec = format!("c4fm --sr 48000 --dur 5 --freq 6000 --seed {seed}");
+            let a: Vec<&str> = spec.split_whitespace().collect();
+            let y = noisy(&two_path_fading(&make(&a), fd, 0, 0.0, seed + 3), snr, seed);
+            let r = auto(&y);
+            let w = format!("{spec} flat fading {fd} Hz, {snr} dB");
+            println!("{w}: {}", summary(&r));
+            let ok = r.class == SignalClass::Mfsk
+                && r.params
+                    .spacing_hz
+                    .is_some_and(|d| (d - 1200.0).abs() <= 0.03 * 1200.0);
+            if !ok {
+                fails.push(format!(
+                    "{w}: spacing {:?}: {}",
+                    r.params.spacing_hz,
+                    summary(&r)
+                ));
+            }
+        }
+    }
+    assert!(
+        fails.is_empty(),
+        "{} failures:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+}
+
 /// QAM-16 / QAM-64 still read QAM (the windowed `E|y|⁴` keeps their rings): clean and
 /// through a static echo at 14 dB, never a confident PSK.
 #[test]

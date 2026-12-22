@@ -185,6 +185,10 @@ const X4_COMB_DB: f64 = 14.0;
 /// QPSK at 2400 Bd through a one-symbol echo of 0.7 read a confirmed PSK-8 with three
 /// 15–18 dB X⁴ lines, none clear).
 const X4_COMB_LINES: usize = 2;
+/// K-4: the support of the QAM guess listed next to the PSK guess when PSK or QAM is open
+/// (`QamEvidence::is_ambiguous`), as a share of the PSK support: just under it, so the PSK
+/// reading of the X^N line stays first.
+const QAM_OPEN_SHARE: f64 = 0.95;
 /// K-1: the PSK orders reported from an X^N line of medium (or low) confidence; another
 /// order (PSK-3, PSK-6, PSK-16 — a first line at X³, X⁶ or X^16 that multipath, fading, a
 /// line comb of periodic keying or the noise gave) needs a high-confidence line to be
@@ -1749,6 +1753,34 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                     && !pi4_ambiguous
                     && unsettled.is_empty(),
             });
+            // K-4: with PSK or QAM open (the ambiguous QAM evidence) the QAM reading is listed
+            // next to the PSK guess, a guess itself, a little under it (no n-Ary).
+            if let Some(e) = x
+                .qam_unsettled
+                .filter(|_| periodic.is_none() && !pi4_linear)
+            {
+                let mut ev = vec![format!("X^N: {}", x.verdict)];
+                adp_ev(&mut ev);
+                ev.push(env_ev.clone());
+                ev.push(format!(
+                    "X^N: the equalized symbols keep rings (E|y|^4 {:.2}, lower decile {:.2}, \
+                     spread {:.2} over windows of {} symbols; QAM vs QPSK fit {:+.3}/symbol) \
+                     that are not the same in every window: a QAM through a fading channel, or \
+                     a QPSK — PSK or QAM is not settled",
+                    e.k4,
+                    e.k4_low,
+                    e.k4_spread,
+                    crate::involution::QAM_WINDOW_SYMBOLS,
+                    e.llr
+                ));
+                c.push(Cand {
+                    class: SignalClass::Qam,
+                    label: "QAM".into(),
+                    support: QAM_OPEN_SHARE * s.min(GUESS_CAP),
+                    evidence: ev,
+                    confirmed: false,
+                });
+            }
         }
         if qam {
             let s: f64 = 0.6 * if br_ok { 1.0 } else { 0.85 } * tone_damp;
@@ -2994,6 +3026,10 @@ fn parameters(class: SignalClass, label: &str, f: &Features, t: &Tools) -> Param
                 // line as PSK-8, an X⁸ line over X⁴ comb lines as QPSK).
                 if let Some(m) = [2u32, 4, 8].into_iter().find(|&m| label == psk_label(m)) {
                     p.n_ary = Some(m);
+                }
+                // The QAM guess of ambiguous QAM evidence has no order.
+                if class == SignalClass::Qam && x.qam_unsettled.is_some() && !x.qam_hint {
+                    p.n_ary = None;
                 }
                 if let Some((fc, br, _, _)) = x.msk_like {
                     p.carrier = Some(fc);
