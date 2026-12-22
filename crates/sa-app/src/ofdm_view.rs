@@ -6034,6 +6034,9 @@ mod o44t_tester_tests;
 /// No flicker during playback / analysis (GitHub #49) and the Loop virtual shift (O-45).
 #[cfg(test)]
 mod o45_tests;
+/// Tester's GitHub #49 layout stability and O-45 workflow tests.
+#[cfg(test)]
+mod o45t_tester_tests;
 /// Level (Y) zoom of the Channels spectrum (O-30, U-10).
 #[cfg(test)]
 mod yzoom_tests;
