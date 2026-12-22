@@ -733,7 +733,8 @@ pub const AFC_GAP_RATIO: f64 = 5.0;
 /// block (0.85 s at 2400 Bd). A shorter one is a fade, whose two-path Rayleigh block often
 /// shows no X^M line while the loop still holds the carrier (8-PSK at 1200 Bd, a second path
 /// at −6 dB, 2 Hz Doppler, Hard with the equalizer: such a restart let p90 of the carrier
-/// error go 1.9 → 10.9 Hz).
+/// error go 1.9 → 10.9 Hz). The threshold is in strobes, so it is 2048·T: 0.85 s at 2400 Bd
+/// but 6.8 s at 300 Bd (at a low Br a shorter gap without a line keeps the tracked carrier).
 pub const AFC_GAP_LONG: usize = AFC_COARSE_SYMBOLS;
 /// Symbols demodulated each way by the OQPSK detection.
 pub const OFFSET_DETECT_SYMBOLS: usize = 4000;
@@ -2814,11 +2815,12 @@ impl SymbolSync {
     /// than [`AFC_RECHECK_NEAR_BINS`] of its resolution off the tracked carrier (after the
     /// burst check, [`Self::validate_afc`]) starts a new carrier acquisition from it
     /// ([`Self::reacquire`]); without a line, after a drop of [`AFC_GAP_LONG`] strobes or
-    /// more, the acquisition starts again from the tracked carrier. Otherwise (a line near the tracked carrier: a fade of a carrier the loop
-    /// kept; one the burst's check rejects) nothing changes; before, every such drop
-    /// restarted the acquisition, which in continuous Rayleigh or QSB fading cost lock and
-    /// MER (QAM-16 at 20 dB, 1 Hz Doppler, Medium with the equalizer: MER 12.7 → 6.5 dB)
-    /// and let the carrier wander (8-PSK, Hard: 2 → 20 Hz).
+    /// more, the acquisition starts again from the tracked carrier. Otherwise (a line near
+    /// the tracked carrier: a fade of a carrier the loop kept; one the burst's check
+    /// rejects) nothing changes; before, every such drop restarted the acquisition, which in
+    /// continuous Rayleigh or QSB fading cost lock and MER (QAM-16 at 20 dB, 1 Hz Doppler,
+    /// Medium with the equalizer: MER 12.7 → 6.5 dB) and let the carrier wander (8-PSK,
+    /// Hard: 2 → 20 Hz).
     fn gap_afc(&mut self, abs0: usize) {
         let saved = (
             self.omega,
