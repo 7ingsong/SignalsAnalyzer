@@ -550,14 +550,10 @@ fn u40f_page_step_equals_fully_visible_rows() {
 }
 
 /// Resizing the Open file window by its corner with real pointer events (then PageDown
-/// steps by the new number of rows). In the headless harness the first frame of the drag
-/// trips egui's `debug_assert` "Negative desired size: [-30.9 373.0]" from
-/// `Explorer::body` (explorer.rs, the list column's
-/// `ui.allocate_ui(Vec2::new(ui.available_width() - side_w - 2·spacing, top_h), …)` inside
-/// `horizontal_top`): that width goes negative while the window is being resized.
+/// steps by the new number of rows). The first frame of the drag used to trip egui's
+/// `debug_assert` "Negative desired size" in `Explorer::body` (the list column's width went
+/// negative while resizing); the sizes are now clamped and the window has a minimum size.
 #[test]
-#[ignore = "BUG (suspected, debug builds): resizing the Open file window panics with egui's \
-            'Negative desired size' debug_assert in Explorer::body (pre-existing layout code)"]
 fn u40f_page_step_after_resizing_the_window_by_drag() {
     let d = page_folder("resize");
     let mut h = H::new(1600.0, 1000.0);

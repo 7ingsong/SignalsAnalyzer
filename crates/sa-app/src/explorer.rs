@@ -595,6 +595,11 @@ pub fn compare_names(ka: &str, a: &str, kb: &str, b: &str) -> std::cmp::Ordering
         .then_with(|| a.cmp(b))
 }
 
+/// Smallest size of the Open file window (points): the list column with its four columns,
+/// the side panel and the preview stay usable.
+const MIN_WIN_W: f32 = 720.0;
+const MIN_WIN_H: f32 = 480.0;
+
 /// Order of two rows under `sort` (U-40): folders always above files; within each group by
 /// the column in the chosen direction, ties by name (A → Z, whatever the direction, so the
 /// order is total and stable). Entries without a modified time go last when sorted by Date,
@@ -829,6 +834,9 @@ pub struct Explorer {
     scroll_to_selected: bool,
     /// The rows (indices into the shown rows) painted in the last frame (tests).
     painted_rows: std::ops::Range<usize>,
+    /// Height of the side panel's content (last frame): the list row is made at least this
+    /// tall while the preview can give way, so the side panel scrolls only in a low window.
+    side_content_h: f32,
     /// SigMF picker of the selected file: (recording of an archive, channel), 0-based.
     pub sigmf_pick: (usize, u16),
     /// The last choice came from Segment… (U-7).
@@ -893,6 +901,7 @@ impl Explorer {
             recent: crate::recent::RecentFiles::default(),
             scroll_to_selected: false,
             painted_rows: 0..0,
+            side_content_h: 0.0,
             sigmf_pick: (0, 0),
             segment_requested: false,
             options_message: None,
@@ -1174,6 +1183,9 @@ impl Explorer {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
+            // The list column (four columns, 290 px of fixed ones), the 250 px side panel and
+            // the preview stay usable; `body` clamps its sizes for the frames of a resize.
+            .min_size(Vec2::new(MIN_WIN_W, MIN_WIN_H))
             .default_size(size)
             .default_pos(screen.center() - size / 2.0)
             .show(ctx, |ui| action = self.body(ui));
@@ -1370,50 +1382,64 @@ impl Explorer {
         });
         ui.separator();
         let total_h = ui.available_height();
-        let graph_h = (total_h * 0.38).clamp(150.0, 300.0);
-        let top_h = (total_h - graph_h - 58.0).max(160.0);
+        // The preview takes 30 % (150…300 px): at the default size the side panel fits above
+        // it without scrolling, and a taller window gives the list most of the extra height.
+        let mut graph_h = (total_h * 0.30).clamp(150.0, 300.0);
+        let mut top_h = (total_h - graph_h - 58.0).max(160.0);
+        // The preview gives way (down to 150) before the side panel has to scroll.
+        let want = self.side_content_h.min(total_h - 150.0 - 58.0);
+        if want > top_h {
+            top_h = want;
+            graph_h = (total_h - top_h - 58.0).max(150.0);
+        }
         let side_w = 250.0;
         ui.horizontal_top(|ui| {
-            ui.allocate_ui(
-                Vec2::new(
-                    ui.available_width() - side_w - 2.0 * ui.spacing().item_spacing.x,
-                    top_h,
-                ),
-                |ui| {
-                    ui.set_min_height(top_h);
-                    ui.vertical(|ui| {
-                        let list_h = top_h - 30.0;
-                        action = self.file_list(ui, list_h).or(action.take());
-                        ui.horizontal(|ui| {
-                            ui.set_max_width(ui.available_width());
-                            ui.label("Search");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.search)
-                                    .desired_width((ui.available_width() - 130.0).max(60.0))
-                                    .hint_text("part of the file name"),
-                            );
-                            egui::ComboBox::from_id_salt("explorer_filter")
-                                .width(100.0)
-                                .selected_text(if self.signals_only {
-                                    "wav & data"
-                                } else {
-                                    "All files"
-                                })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.signals_only, true, "wav & data");
-                                    ui.selectable_value(&mut self.signals_only, false, "All files");
-                                });
-                        });
+            // Never negative (egui's debug assertion), also in the frames of a resize.
+            let list_w =
+                (ui.available_width() - side_w - 2.0 * ui.spacing().item_spacing.x).max(0.0);
+            ui.allocate_ui(Vec2::new(list_w, top_h), |ui| {
+                ui.set_min_height(top_h);
+                ui.vertical(|ui| {
+                    let list_h = top_h - 30.0;
+                    action = self.file_list(ui, list_h).or(action.take());
+                    ui.horizontal(|ui| {
+                        ui.set_max_width(ui.available_width());
+                        ui.label("Search");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.search)
+                                .desired_width((ui.available_width() - 130.0).max(60.0))
+                                .hint_text("part of the file name"),
+                        );
+                        egui::ComboBox::from_id_salt("explorer_filter")
+                            .width(100.0)
+                            .selected_text(if self.signals_only {
+                                "wav & data"
+                            } else {
+                                "All files"
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.signals_only, true, "wav & data");
+                                ui.selectable_value(&mut self.signals_only, false, "All files");
+                            });
                     });
-                },
-            );
+                });
+            });
             ui.allocate_ui(Vec2::new(side_w, top_h), |ui| {
                 ui.set_width(side_w);
-                ui.vertical(|ui| {
-                    if let Some(a) = self.side_panel(ui) {
-                        action = Some(a);
-                    }
-                });
+                // The side panel scrolls when the window is made lower than it, instead of
+                // holding the window at its height (the list and preview then shrink).
+                let out = egui::ScrollArea::vertical()
+                    .id_salt("explorer-side")
+                    .max_height(top_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            if let Some(a) = self.side_panel(ui) {
+                                action = Some(a);
+                            }
+                        });
+                    });
+                self.side_content_h = out.content_size.y;
             });
         });
         ui.separator();
@@ -1478,8 +1504,8 @@ impl Explorer {
     fn file_list(&mut self, ui: &mut egui::Ui, height: f32) -> Option<ExplorerAction> {
         let mut action = None;
         let row_h = 18.0;
-        let w = ui.available_width();
-        let cols = [w - 300.0, 90.0, 90.0, 110.0];
+        let w = ui.available_width().max(0.0);
+        let cols = [(w - 300.0).max(0.0), 90.0, 90.0, 110.0];
         // Header painted in exactly the list width (widgets with spacing would widen the
         // window a little on every frame).
         // U-40: a click on a title sorts by that column (again: the other direction); the
@@ -2065,8 +2091,10 @@ impl Explorer {
         let w = ui.available_width();
         let env_h = (height * 0.42).max(50.0);
         let (env_rect, _) = ui.allocate_exact_size(Vec2::new(w, env_h), Sense::hover());
-        let (sono_rect, sono_resp) =
-            ui.allocate_exact_size(Vec2::new(w, height - env_h - 4.0), Sense::hover());
+        let (sono_rect, sono_resp) = ui.allocate_exact_size(
+            Vec2::new(w, (height - env_h - 4.0).max(0.0)),
+            Sense::hover(),
+        );
         let p = ui.painter();
         p.rect_filled(env_rect, RADIUS, GRAPH_BG);
         // Faint zero line on the envelope panel.
