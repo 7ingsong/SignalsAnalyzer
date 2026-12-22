@@ -4,6 +4,8 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-22
+
 ### Fixed
 - **PhasePlane: residual carrier follow-ups** (P-12). An 8-PSK whose residual carrier drifts fast got no AFC line: the AFC removed the carrier from its block as one tone over 2048 symbols, which a drift of 5 Hz/s (4.3 Hz over the block) left nearly as strong over the X^8 block, so the loop never pulled in (10 %, 10 Hz off, 5 Hz/s, Hard: ≈ 60 Hz off, not locked). The AFC now tries again with the tone followed piecewise (256-symbol chunks) and takes the line at the tone's carrier over its first symbols; from such a line the removal may turn on after 128 symbols, a blind equalizer's convergence keeps the capped gain, and after a loss the AFC re-check takes such a line again: at ±5 Hz/s within 1.1 Hz on five seeds with and without the equalizer (one run 5.0 Hz). Over 8-PSK at 14 dB with 5…15 % drifting −5…+6 Hz/s (160 runs, Hard) 11 runs end more than 6 Hz off instead of 80, none that followed before. An unmodulated preamble longer than the 512-symbol running mean (share ≈ 1) marked the signal carrier-dominated until the loops reset, so the residual carrier of the data after it was never removed; a state whose 128-symbol mean once held over 80 % of the power (a preamble, also one of 256…430 symbols; not a PSK with a carrier of at most 60 %) is now left once the share stays under 15 % for 1024 symbols, with a new mean; after such a release the state latches again from 25 %, the removal waits until the share has stayed in its turn-on window for 512 symbols (also after a drop-out or a restart), and a removal that ends in the latched state is not reported unless that state is a preamble again (50 / 60 % carriers after a preamble: none cleaned, as on main; a late second preamble keeps the report, with the carrier's share, not the preamble's rising mean). A residual carrier over about 15 % of the power after a long preamble stays uncleaned, by design, as on main. Carrier-dominated PSKs (50 / 60 % in the carrier, 6…14 dB, 1024 runs, and runs with a gap) are cleaned exactly as before. With the equalizer, the displayed constellation now keeps the residual carrier at its share of the received power (its output plus the removed carrier scaled by the gain the equalizer gives the data); it was the taps applied to the raw strobes, which had notched the carrier before the removal turned on (8-PSK 10 % at Hard: 2…7 % shown over its first 4000 symbols instead of 10 %).
 - **PhasePlane: the status bar's details also show over its texts** (U-36). Hovering the `F = …` field or the file name showed nothing (the selectable labels took the hover); the details show anywhere on the status bar.
@@ -402,6 +404,7 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 See the [GitHub releases](https://github.com/7ingsong/SignalsAnalyzer/releases).
 
+[0.16.1]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.16.0...v0.16.1
 [0.16.0]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.13.1...v0.14.0
