@@ -1753,6 +1753,16 @@ impl OfdmWin {
             .filter(|_| self.ch_prep == Some(self.ch_job_prep))
             .and_then(|o| grid_shift(o, &a))
             .unwrap_or(0);
+        // Another preparation, LU or formation model: the rows of the tab start from their
+        // own heights again (GitHub #49); a rerun on the same grid (O-45) keeps them.
+        let same_kind = self.ch.as_ref().is_some_and(|o| {
+            self.ch_prep == Some(self.ch_job_prep)
+                && o.params.lu == a.params.lu
+                && o.formation == a.formation
+        });
+        if !same_kind {
+            self.row_h = [StableRow::default(); ROWS];
+        }
         self.ch_prep = Some(self.ch_job_prep);
         if d != 0 {
             let mv = |k: usize| (k as i64 + d).max(0) as usize;
@@ -1918,6 +1928,11 @@ impl OfdmWin {
             }
             Taken::Cancelled => self.auto = Auto::None,
             Taken::Pending => {}
+        }
+        // A pending rerun of O-45 lives only while the Loop playback runs (stopped at Last,
+        // Break, Loop unticked, a failed analysis): Show again does not revive it.
+        if !self.loop_playing() {
+            self.loop_rerun = false;
         }
         // Stop pressed (window or busy panel), also when the job ended before it noticed.
         let stop_asked = self
@@ -3742,6 +3757,14 @@ impl OfdmWin {
                     self.adp_current().map_or(0.0, |r| r.offset_hz)
                 ));
             }
+        } else if self.play_loop {
+            // Its line reserved while Loop is on: the first committed shift of a Loop playback
+            // (O-45) makes a typed reference without moving the graphs (GitHub #49); ticking
+            // Loop, before Show, moves them once.
+            ui.horizontal(|ui| {
+                ui.label(" ");
+                ui.add_visible(false, egui::Button::new("Use ADP's").small());
+            });
         }
         // A shift off ADP's grid (O-33): the channels and pilots may be misdetected.
         if let Some(r) = self.shift_ref(a)
@@ -4301,6 +4324,8 @@ impl OfdmWin {
     /// Break (O-39): stop; the points shown so far stay.
     pub fn press_break(&mut self) {
         self.playing = None;
+        // A pending rerun of O-45 belongs to the Loop playback that stopped.
+        self.loop_rerun = false;
     }
 
     /// Advance the playback by `dt` seconds at the playback speed (at most
@@ -5121,7 +5146,23 @@ const ROWS: usize = 7;
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct StableRow {
     width: f32,
+    /// Height of the body text when it was laid out (another zoom / font size starts again).
+    font: f32,
     height: f32,
+}
+
+/// The [`StableRow`] of `slot` for the current width and text size: kept, or empty when
+/// either changed.
+fn stable_key(ui: &egui::Ui, slot: &mut StableRow) {
+    let width = ui.available_width();
+    let font = ui.text_style_height(&egui::TextStyle::Body);
+    if (width - slot.width).abs() > 0.5 || (font - slot.font).abs() > 0.01 {
+        *slot = StableRow {
+            width,
+            font,
+            height: 0.0,
+        };
+    }
 }
 
 /// `ui.horizontal_wrapped` whose height never shrinks while the available width stays the
@@ -5134,10 +5175,7 @@ fn stable_wrapped<R>(
     slot: &mut StableRow,
     add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    let width = ui.available_width();
-    if (width - slot.width).abs() > 0.5 {
-        *slot = StableRow { width, height: 0.0 };
-    }
+    stable_key(ui, slot);
     let r = ui.horizontal_wrapped(add);
     let h = r.response.rect.height();
     // The rest of the tallest layout as space under the row (the parent is vertical).
@@ -5155,10 +5193,7 @@ fn stable_vertical<R>(
     slot: &mut StableRow,
     add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    let width = ui.available_width();
-    if (width - slot.width).abs() > 0.5 {
-        *slot = StableRow { width, height: 0.0 };
-    }
+    stable_key(ui, slot);
     let r = ui.vertical(add);
     let h = r.response.rect.height();
     if h < slot.height {

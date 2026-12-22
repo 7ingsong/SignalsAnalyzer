@@ -6,6 +6,7 @@
 use super::*;
 use egui::{Event, Modifiers};
 use sa_core::Samples;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const SR: f64 = 9600.0;
@@ -116,6 +117,12 @@ impl H {
         out.drop_without_applying_deltas();
     }
 
+    fn has_button(&self, label: &str) -> bool {
+        self.nodes
+            .iter()
+            .any(|(r, l, _)| *r == egui::Role::Button && l.as_deref() == Some(label))
+    }
+
     fn frames(&mut self, n: usize) {
         for _ in 0..n {
             self.frame(Vec::new());
@@ -193,6 +200,39 @@ fn play(h: &mut H, speed: f64, frames: usize) -> Vec<(usize, Layout)> {
     seen
 }
 
+/// The window's channel analysis at virtual shift `offset` (the other parameters the
+/// window's), run as a job that ends only once `gate` is set: a running analysis that the
+/// test controls. The window's shown parameters (`chp`) are left alone.
+fn gated_job(h: &mut H, offset: f64, gate: &Arc<AtomicBool>) {
+    let pr = h.w.prep.clone().unwrap();
+    let mut p = h.w.chp.unwrap();
+    p.offset_hz = offset;
+    p.phase_origin = h.w.ct_start.min(pr.z.len()) as f64;
+    let from = h.w.channels_from_sample(pr.z.len());
+    let a = channels_from(&pr.z, pr.sr, pr.real, &p, from, &sa_dsp::no_progress).unwrap();
+    a.prepare_equalisation();
+    let a = Arc::new(a);
+    let gate = gate.clone();
+    h.w.set_ch_job(sa_jobs::spawn("gated channels", move |ctx| {
+        while !gate.load(Ordering::SeqCst) {
+            ctx.check()?;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(Ok(a))
+    }));
+}
+
+/// Frames until the window's channel job is gone (then a few more).
+fn drain(h: &mut H, what: &str) {
+    let t0 = Instant::now();
+    while h.w.ch_job.is_some() {
+        assert!(t0.elapsed() < Duration::from_secs(120), "{what}");
+        std::thread::sleep(Duration::from_millis(2));
+        h.frame(Vec::new());
+    }
+    h.frames(3);
+}
+
 /// GitHub #49 / O-39: playing a record with an end section on its own grid, in windows of
 /// several widths (ANgazu's video: about 1294 px, where the spectrum title wrapped on the
 /// symbols with the `own grid` note; the "symbol k / N  t = …" read-out changes its digits),
@@ -204,6 +244,9 @@ fn playback_keeps_the_graphs_in_place() {
     for width in [900.0, 1000.0, 1120.0, 1294.0, 1400.0] {
         let mut h = H::new(record(), Vec2::new(width, 760.0));
         h.analyze(0.0);
+        // Loop ticked (it reserves the line of a typed reference), not yet playing.
+        h.w.play_loop = true;
+        h.frames(2);
         let want = h.layout();
         let seen = play(&mut h, 120.0, 70);
         let wrapped = seen.windows(2).any(|w| w[1].0 < w[0].0);
@@ -226,35 +269,28 @@ fn playback_keeps_the_graphs_in_place() {
     }
 }
 
-/// GitHub #49: a channel analysis started during playback (the Analyze button becomes Stop
-/// and a progress bar) and its result keep the graphs in place; the previous result stays
-/// drawn until the new one is ready.
+/// GitHub #49: a channel analysis running during playback (the Analyze button becomes Stop
+/// and a progress bar, drawn over several frames) and its result keep the graphs in place;
+/// the previous result stays drawn until the new one is ready.
 #[test]
 fn analysis_during_playback_keeps_the_graphs_in_place() {
-    for width in [900.0, 1000.0, 1400.0] {
+    for width in [900.0, 1000.0, 1294.0, 1400.0] {
         let mut h = H::new(record(), Vec2::new(width, 760.0));
         h.analyze(0.0);
         play(&mut h, 120.0, 25);
         let want = h.layout();
-        let mut q = h.w.chp.unwrap();
-        q.offset_hz = 0.5;
-        h.w.chp = Some(q);
-        h.w.start_channels();
-        let t0 = Instant::now();
-        let mut running = 0;
-        while h.w.ch_job.is_some() || running == 0 {
-            assert!(t0.elapsed() < Duration::from_secs(120), "{width}: job");
+        let gate = Arc::new(AtomicBool::new(false));
+        gated_job(&mut h, 0.5, &gate);
+        for i in 0..20 {
             h.frame(Vec::new());
-            if h.w.ch_job.is_some() {
-                running += 1;
-            }
-            assert!(h.w.ch.is_some(), "{width}: the old result stays drawn");
-            assert_eq!(h.layout(), want, "{width}: during the analysis");
-            if running == 0 {
-                break;
-            }
+            assert!(h.w.ch_job.is_some(), "{width}: running in frame {i}");
+            assert!(h.has_button("Stop"), "{width}: the running state drawn");
+            assert_eq!(h.w.ch.as_ref().unwrap().params.offset_hz, 0.0);
+            assert_eq!(h.layout(), want, "{width}: during the analysis, frame {i}");
         }
-        h.frames(5);
+        gate.store(true, Ordering::SeqCst);
+        drain(&mut h, "analysis");
+        assert!(h.has_button("Analyze"));
         assert_eq!(h.w.ch.as_ref().unwrap().params.offset_hz, 0.5);
         assert_eq!(h.layout(), want, "{width}: after the analysis");
         assert!(h.w.playing.is_some(), "{width}: still playing");
@@ -282,6 +318,26 @@ fn symbol_readout_has_a_fixed_width() {
         symbol_readout(0, 1, f64::NAN, f64::NAN),
         "symbol 0 / 1  t = NaN s"
     );
+}
+
+/// The trailing spaces really keep the drawn width: the monospace galleys of the read-out
+/// have one width over the symbols.
+#[test]
+fn symbol_readout_galley_width_is_fixed() {
+    let ctx = egui::Context::default();
+    ctx.run_ui(egui::RawInput::default(), |_| {})
+        .drop_without_applying_deltas();
+    for size in [11.0, 13.0, 16.0] {
+        let font = egui::FontId::monospace(size);
+        let w = |k: usize| {
+            let t = symbol_readout(k, 1234, 0.5 + k as f64 * 0.01, 12.83);
+            ctx.fonts_mut(|f| f.layout_no_wrap(t, font.clone(), Color32::WHITE).size().x)
+        };
+        let w0 = w(1233);
+        for k in [0, 7, 42, 999, 1000] {
+            assert!((w(k) - w0).abs() < 0.01, "{size}: {k}: {} vs {w0}", w(k));
+        }
+    }
 }
 
 // ------------------------------------------------------------------ O-45
@@ -434,4 +490,105 @@ fn pending_rerun_dropped_when_playback_stops_or_analysis_is_stopped() {
         );
         h.w.press_break();
     }
+}
+
+/// Starts a Loop playback with a gated analysis at +0.25 Hz running and a committed shift of
+/// +0.5 Hz pending behind it (O-45).
+fn pending_behind_gate(h: &mut H, gate: &Arc<AtomicBool>) {
+    h.w.play_loop = true;
+    h.w.press_show();
+    h.frames(2);
+    gated_job(h, 0.25, gate);
+    let mut q = h.w.chp.unwrap();
+    q.offset_hz = 0.5;
+    h.w.chp = Some(q);
+    h.w.request_loop_rerun();
+    assert!(h.w.loop_rerun, "pending");
+}
+
+/// O-45 (review): Break and Show again before the running analysis ends: the pending rerun
+/// went with the stopped playback, it does not start afterwards.
+#[test]
+fn break_then_show_drops_the_pending_rerun() {
+    let mut h = H::new(record(), Vec2::new(1400.0, 900.0));
+    h.analyze(0.0);
+    let gate = Arc::new(AtomicBool::new(false));
+    pending_behind_gate(&mut h, &gate);
+    h.w.press_break();
+    assert!(!h.w.loop_rerun, "Break drops it");
+    h.frames(1);
+    h.w.press_show();
+    h.frames(2);
+    gate.store(true, Ordering::SeqCst);
+    drain(&mut h, "analysis");
+    assert_eq!(h.w.ch.as_ref().unwrap().params.offset_hz, 0.25);
+    assert!(h.w.ch_job.is_none(), "no rerun at the dropped shift");
+    assert!(!h.w.loop_rerun);
+}
+
+/// O-45 (review): Loop unticked (one frame) and ticked again before the analysis ends: no
+/// rerun either.
+#[test]
+fn loop_off_then_on_drops_the_pending_rerun() {
+    let mut h = H::new(record(), Vec2::new(1400.0, 900.0));
+    h.analyze(0.0);
+    let gate = Arc::new(AtomicBool::new(false));
+    pending_behind_gate(&mut h, &gate);
+    h.w.play_loop = false;
+    h.frames(1);
+    assert!(!h.w.loop_rerun, "Loop off drops it");
+    h.w.play_loop = true;
+    h.frames(1);
+    gate.store(true, Ordering::SeqCst);
+    drain(&mut h, "analysis");
+    assert_eq!(h.w.ch.as_ref().unwrap().params.offset_hz, 0.25);
+    assert!(h.w.ch_job.is_none(), "no rerun at the dropped shift");
+}
+
+/// O-45 (review): Stop pressed after the analysis had already finished (its result is a
+/// Done, not a Cancelled): the result is taken, the pending rerun is not started.
+#[test]
+fn stop_after_the_job_finished_drops_the_pending_rerun() {
+    let mut h = H::new(record(), Vec2::new(1400.0, 900.0));
+    h.analyze(0.0);
+    let gate = Arc::new(AtomicBool::new(false));
+    pending_behind_gate(&mut h, &gate);
+    gate.store(true, Ordering::SeqCst);
+    let t0 = Instant::now();
+    while !h.w.ch_job.as_ref().unwrap().is_finished() {
+        assert!(t0.elapsed() < Duration::from_secs(60), "job end");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    h.w.ch_job.as_ref().unwrap().cancel();
+    h.frame(Vec::new());
+    assert_eq!(
+        h.w.ch.as_ref().unwrap().params.offset_hz,
+        0.25,
+        "the finished result is taken"
+    );
+    assert!(!h.w.loop_rerun);
+    assert!(h.w.ch_job.is_none(), "no rerun after Stop");
+    h.frames(3);
+    assert!(h.w.ch_job.is_none());
+}
+
+/// GitHub #49 / O-45 (review): while Loop plays, the line of the typed reference is reserved,
+/// so the first committed shift (which makes the typed reference) does not move the graphs.
+#[test]
+fn first_loop_commit_keeps_the_graphs_in_place() {
+    let mut h = H::new(record(), Vec2::new(1294.0, 760.0));
+    h.analyze(0.0);
+    assert_eq!(h.w.typed_ref, None);
+    h.w.play_loop = true;
+    h.frames(2);
+    let want = h.layout();
+    h.w.play_speed = 60.0;
+    h.w.press_show();
+    h.frames(5);
+    assert_eq!(h.layout(), want, "Show");
+    h.wheel_shift();
+    assert!(h.w.typed_ref.is_some(), "a typed reference");
+    assert_eq!(h.layout(), want, "the commit frame");
+    drain(&mut h, "rerun");
+    assert_eq!(h.layout(), want, "after the rerun");
 }
