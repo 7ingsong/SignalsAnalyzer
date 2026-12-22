@@ -272,3 +272,42 @@ fn t_window_stays_in_bounds() {
     near(t_window(100.0, 0.3, (100.1, 110.0)), (100.1, 100.4));
     near(t_window(120.0, 0.3, (90.0, 110.0)), (109.7, 110.0));
 }
+
+/// T-25 / K-6: with the H band as a limit only ([`multitone_within`], the classifier's call)
+/// the occupied band is found inside it: a clean smoothed keying whose sidelobes fill the
+/// whole band stays a confident grid, where the whole band as H dilutes the boundary gain
+/// (0.35 before the fix). A limit away from the tones keeps the band inside the limit.
+#[test]
+fn within_limits_the_automatic_band() {
+    let a: Vec<&str> = "multitone --sr 8000 --freq 800 --baud 100 --tones 12 --active 3 \
+                        --keying smooth --dur 4 --seed 4"
+        .split_whitespace()
+        .collect();
+    let g = sa_gen::generate(
+        &sa_gen::GenSpec::parse_args(&a).unwrap(),
+        &sa_gen::no_progress,
+    )
+    .unwrap();
+    let s = Signal::new(g.samples, g.sample_rate, "t");
+    let wide = Selection::default().with_freq(0.0, 4000.0);
+    let p = MultitoneParams::default();
+    let h = multitone(&s, &wide, &p, &sa_dsp::no_progress).unwrap();
+    assert_eq!(h.band, (0.0, 4000.0));
+    assert!(!h.band_auto);
+    let w = multitone_within(&s, &wide, &p, &sa_dsp::no_progress).unwrap();
+    assert!(w.band_auto);
+    assert!(w.band.0 >= 0.0 && w.band.1 <= 4000.0, "{:?}", w.band);
+    assert!(w.band.1 - w.band.0 < 2500.0, "{:?}", w.band);
+    assert_eq!(w.verdict, Verdict::Grid, "{w:?}");
+    assert!(
+        w.confident && w.confidence > h.confidence,
+        "{} vs {}",
+        w.confidence,
+        h.confidence
+    );
+    assert!((w.br / 100.0 - 1.0).abs() < 1e-3, "{}", w.br);
+    // Only the tones' sidelobes above 3 kHz: the band stays inside the limit.
+    let off = Selection::default().with_freq(3000.0, 4000.0);
+    let o = multitone_within(&s, &off, &p, &sa_dsp::no_progress).unwrap();
+    assert!(o.band.0 >= 3000.0 && o.band.1 <= 4000.0, "{:?}", o.band);
+}

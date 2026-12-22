@@ -375,3 +375,47 @@ pub fn summary(r: &ClassifyResult) -> String {
 pub fn expect_class(r: &ClassifyResult, c: SignalClass, what: &str) {
     assert_eq!(r.class, c, "{what}: {}", summary(r));
 }
+
+/// A two-path Rayleigh fading channel (sum of sinusoids, 12 per path, Doppler spread `fd` Hz)
+/// on the analytic signal of the real `s`: path 1 of unit mean power, path 2 `g2` × it
+/// delayed `d` samples (`g2` 0: flat fading). The real part is returned.
+pub fn two_path_fading(s: &Signal, fd: f64, d: usize, g2: f64, seed: u64) -> Signal {
+    let sr = s.info.sample_rate;
+    let z = sa_dsp::detect::analytic(&s.samples, sr, None, None, &sa_dsp::no_progress).unwrap();
+    let mut rng = Rng::new(seed);
+    let mut path = |amp: f64| {
+        let comps: Vec<(f64, f64, f64)> = (0..12)
+            .map(|_| {
+                (
+                    fd * (TAU * rng.uniform()).cos(),
+                    TAU * rng.uniform(),
+                    TAU * rng.uniform(),
+                )
+            })
+            .collect();
+        let k = amp / 12f64.sqrt();
+        move |t: f64| {
+            comps.iter().fold((0.0, 0.0), |(re, im), &(f, p1, p2)| {
+                (
+                    re + k * (TAU * f * t + p1).cos(),
+                    im + k * (TAU * f * t + p2).cos(),
+                )
+            })
+        }
+    };
+    let a1 = path(1.0);
+    let a2 = path(g2);
+    let y: Vec<f32> = (0..z.len())
+        .map(|n| {
+            let t = n as f64 / sr;
+            let (r1, i1) = a1(t);
+            let mut v = sa_core::Complex32::new(r1 as f32, i1 as f32) * z[n];
+            if g2 > 0.0 && n >= d {
+                let (r2, i2) = a2(t);
+                v += sa_core::Complex32::new(r2 as f32, i2 as f32) * z[n - d];
+            }
+            v.re
+        })
+        .collect();
+    real(y, sr)
+}

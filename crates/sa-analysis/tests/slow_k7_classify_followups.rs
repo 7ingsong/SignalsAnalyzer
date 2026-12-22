@@ -1,0 +1,270 @@
+//! K-1…K-4, T-25 classifier follow-ups on synthetic signals with known parameters (release,
+//! `SLOW_ONLY='^slow_k'`):
+//! * QPSK / PSK-8 through a static strong echo (½…1¼ symbol, gain ±0.5…0.7, i.e. −3…−6 dB)
+//!   and QPSK through two-path Rayleigh fading: never a confident QAM, PSK-8 / PSK-16 or any
+//!   other wrong answer (the QAM hint's windowed `E|y|⁴`, the X⁴ comb under a PSK-8 reading,
+//!   the standard orders);
+//! * an idling RTTY (ITA-2 on a repeated character, reversals): never an MFSK of more tones
+//!   than an alphabet has (it read "MFSK-116"…"MFSK-234" from the line spectrum at the
+//!   character rate), never confidently wrong;
+//! * T-25: the multitone grid's confidence does not collapse at a high SNR (the classifier's
+//!   automatic band took in the keying sidelobes).
+
+mod k4t_common;
+mod k_common;
+
+use k_common::*;
+use k4t_common::*;
+use rayon::prelude::*;
+use sa_analysis::classify::rules::MFSK_COMB_MAX_TONES;
+use sa_analysis::classify::{GUESS_CAP, SignalClass};
+use sa_core::Signal;
+
+/// QPSK / PSK-8 through one static echo of ½…1¼ symbol at −3…−6 dB (gain ±0.5…0.7): no
+/// confident wrong class or order, no Apply parameter wrong under a confident answer.
+#[test]
+fn psk_through_a_strong_static_echo_is_never_confidently_wrong() {
+    let mut cases = Vec::new();
+    let mut seed = 100u64;
+    for n in [4u32, 8] {
+        let name = if n == 4 { "qpsk" } else { "psk --order 8" };
+        for (pulse, br, sr) in [
+            ("--pulse rrc --alpha 0.35", 1200.0, 8000.0f64),
+            ("--pulse rrc --alpha 0.2", 2400.0, 9600.0),
+            ("--pulse rect", 1200.0, 8000.0),
+            ("--pulse rrc --alpha 0.35", 600.0, 11025.0),
+            ("--pulse rect", 2400.0, 12000.0),
+        ] {
+            for frac in [0.5f64, 0.75, 1.0, 1.25] {
+                for g in [0.5f64, 0.6, 0.7] {
+                    seed += 1;
+                    let g = if seed.is_multiple_of(2) { g } else { -g };
+                    let d = (sr / br * frac).round() as usize;
+                    let spec = format!(
+                        "{name} --sr {sr} --freq 1800 --baud {br} {pulse} --dur 4 --seed {seed}"
+                    );
+                    let a: Vec<&str> = spec.split_whitespace().collect();
+                    let y = fir(&samples(&make(&a)), &[(d, g)]);
+                    cases.push((
+                        format!("{spec} echo {d} × {g}"),
+                        Truth::psk(n, br, 1800.0),
+                        noisy(&real(y, sr), 20.0, seed),
+                    ));
+                }
+            }
+        }
+    }
+    let fails = sweep(cases);
+    assert!(
+        fails.is_empty(),
+        "{} failures:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+}
+
+/// QPSK through flat and two-path Rayleigh fading (Doppler 0.2…5 Hz, the second path ½…1½
+/// symbols late at −3…0 dB), 10…30 dB: never a confident QAM (the faded QPSK's `E|y|⁴` of
+/// 1.4–2.1 with a QAM model fitting slightly better read "QAM" 0.49–0.55) or another order.
+#[test]
+fn qpsk_through_rayleigh_fading_is_never_confident_qam() {
+    let mut cases = Vec::new();
+    let mut seed = 300u64;
+    for (fd, frac, g2) in [
+        (1.0, 0.0, 0.0),
+        (2.0, 0.0, 0.0),
+        (0.5, 1.5, 1.0),
+        (0.3, 1.0, 0.7),
+        (0.5, 0.75, 0.6),
+        (1.0, 0.5, 0.7),
+        (0.2, 1.0, 1.0),
+        (5.0, 1.0, 0.5),
+    ] {
+        for snr in [10.0, 20.0, 30.0] {
+            seed += 1;
+            let spec = format!(
+                "qpsk --sr 8000 --freq 1800 --baud 1200 --pulse rrc --alpha 0.35 --dur 6 \
+                 --seed {seed}"
+            );
+            let a: Vec<&str> = spec.split_whitespace().collect();
+            let d = (8000.0f64 / 1200.0 * frac).round() as usize;
+            let y = two_path_fading(&make(&a), fd, d, g2, seed + 3);
+            cases.push((
+                format!("{spec} fading {fd} Hz, path 2 {d} samples × {g2}, {snr} dB"),
+                Truth::psk(4, 1200.0, 1800.0),
+                noisy(&y, snr, seed),
+            ));
+        }
+    }
+    let fails = sweep(cases);
+    assert!(
+        fails.is_empty(),
+        "{} failures:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+}
+
+/// QAM-16 / QAM-64 still read QAM (the windowed `E|y|⁴` keeps their rings): clean and
+/// through a static echo at 14 dB, never a confident PSK.
+#[test]
+fn qam_keeps_its_reading() {
+    let cases: Vec<(String, Signal)> = [16u32, 64]
+        .iter()
+        .flat_map(|&m| {
+            [(0usize, 0.0f64), (3, 0.5), (7, -0.5)]
+                .into_iter()
+                .map(move |(d, g)| (m, d, g))
+        })
+        .enumerate()
+        .map(|(i, (m, d, g))| {
+            let spec = format!(
+                "qam --order {m} --sr 8000 --freq 1800 --baud 1200 --pulse rrc --alpha 0.35 \
+                 --dur 4 --seed {}",
+                510 + i
+            );
+            let a: Vec<&str> = spec.split_whitespace().collect();
+            let y = fir(&samples(&make(&a)), &[(d, g)]);
+            (
+                format!("{spec} echo {d} × {g}"),
+                noisy(&real(y, 8000.0), 14.0, 510 + i as u64),
+            )
+        })
+        .collect();
+    let out: Vec<_> = cases.par_iter().map(|(w, s)| (w, auto(s))).collect();
+    let mut qam = 0;
+    for (w, r) in &out {
+        println!("{w}: {}", summary(r));
+        for x in &r.ranked {
+            assert!(
+                x.confidence <= GUESS_CAP + 1e-9
+                    || matches!(x.class, SignalClass::Qam | SignalClass::Unknown),
+                "{w}: {}",
+                summary(r)
+            );
+        }
+        if r.class == SignalClass::Qam {
+            qam += 1;
+        }
+    }
+    // The clean ones and most through the echo.
+    assert!(qam >= 4, "only {qam} of {} read QAM", out.len());
+}
+
+/// An idling RTTY — ITA-2 on a repeated character (LTRS, alternating bits) with 1.5 stop bits
+/// and reversals — at 45.45…75 Bd, shift 170…850 Hz, 10…40 dB: its line spectrum at the
+/// character rate is no MFSK alphabet (no MFSK of more than MFSK_COMB_MAX_TONES tones), and no
+/// class but FSK-2 is confident.
+#[test]
+fn idle_rtty_is_no_long_mfsk() {
+    const LTRS: [u8; 5] = [1; 5];
+    const ALT: [u8; 5] = [1, 0, 1, 0, 1];
+    let mut cases: Vec<(String, Signal)> = Vec::new();
+    let mut seed = 40u64;
+    for (bits, shift, baud) in [
+        (LTRS, 170.0, 45.45),
+        (LTRS, 170.0, 50.0),
+        (LTRS, 450.0, 50.0),
+        (LTRS, 850.0, 75.0),
+        (ALT, 170.0, 45.45),
+    ] {
+        for snr in [10.0, 25.0, 40.0] {
+            seed += 1;
+            cases.push((
+                format!("ITA-2 idle {bits:?} shift {shift} {baud} Bd {snr} dB"),
+                noisy(
+                    &real(ita2_idle(8000.0, 15.0, 1500.0, shift, baud, bits), 8000.0),
+                    snr,
+                    seed,
+                ),
+            ));
+        }
+    }
+    for (shift, baud) in [(170.0, 45.45), (170.0, 50.0), (850.0, 50.0)] {
+        for snr in [15.0, 40.0] {
+            seed += 1;
+            let elems: Vec<(bool, f64)> = (0..(15.0 * baud) as usize)
+                .map(|i| (i % 2 == 0, 1.0))
+                .collect();
+            let v = two_tone(8000.0, 1500.0, shift, baud, &elems, 0.4);
+            cases.push((
+                format!("reversals shift {shift} {baud} Bd {snr} dB"),
+                noisy(&real(v, 8000.0), snr, seed),
+            ));
+        }
+    }
+    let out: Vec<_> = cases.par_iter().map(|(w, s)| (w, auto(s))).collect();
+    let mut fails = Vec::new();
+    for (w, r) in &out {
+        println!("{w}: {}", summary(r));
+        for x in &r.ranked {
+            let long_mfsk = x.class == SignalClass::Mfsk
+                && x.label
+                    .strip_prefix("MFSK-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n > MFSK_COMB_MAX_TONES);
+            let wrong = x.confidence > GUESS_CAP + 1e-9
+                && !matches!(x.class, SignalClass::Fsk2 | SignalClass::Unknown);
+            if long_mfsk || wrong {
+                fails.push(format!(
+                    "{w}: {} {:.2}: {}",
+                    x.label,
+                    x.confidence,
+                    summary(r)
+                ));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// T-25: a parallel multitone grid stays a confident "Parallel multitone" from 20 dB to a
+/// clean signal, its confidence not falling by more than 0.05 above 20 dB (a smoothed keying
+/// fell 0.90 → 0.43 at 40–60 dB, a 32-position grid to "steady tones" at 40 dB).
+#[test]
+fn multitone_confidence_holds_at_high_snr() {
+    let specs = [
+        "multitone --sr 8000 --freq 600 --baud 50 --tones 16 --active 4 --dur 8 --seed 2",
+        "multitone --sr 8000 --freq 600 --baud 31.25 --tones 32 --active 2:8 --dur 8 --seed 3",
+        "multitone --sr 8000 --freq 800 --baud 100 --tones 12 --active 3 --keying smooth \
+         --dur 8 --seed 4",
+    ];
+    let snrs = ["20", "30", "40", "60", "clean"];
+    let cases: Vec<(usize, &str, String)> = specs
+        .iter()
+        .enumerate()
+        .flat_map(|(i, s)| {
+            snrs.iter().map(move |&snr| {
+                let full = if snr == "clean" {
+                    (*s).to_string()
+                } else {
+                    format!("{s} --snr {snr}")
+                };
+                (i, snr, full)
+            })
+        })
+        .collect();
+    let out: Vec<_> = cases
+        .par_iter()
+        .map(|(i, snr, spec)| {
+            let a: Vec<&str> = spec.split_whitespace().collect();
+            (*i, *snr, spec.clone(), auto(&make(&a)))
+        })
+        .collect();
+    for i in 0..specs.len() {
+        let rows: Vec<_> = out.iter().filter(|o| o.0 == i).collect();
+        let at20 = rows.iter().find(|o| o.1 == "20").unwrap().3.confidence;
+        for (_, snr, spec, r) in rows {
+            println!("{spec}: {}", summary(r));
+            let m = r.tools.multitone.as_ref();
+            assert_eq!(r.class, SignalClass::Multitone, "{snr}: {}", summary(r));
+            assert!(r.confidence >= 0.6, "{snr}: {}", summary(r));
+            assert!(m.is_some_and(|m| m.confident), "{snr}: {:?}", m);
+            assert!(
+                r.confidence >= at20 - 0.05,
+                "{spec}: {:.2} at {snr} against {at20:.2} at 20 dB",
+                r.confidence
+            );
+        }
+    }
+}

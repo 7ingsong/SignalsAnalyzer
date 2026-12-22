@@ -35,7 +35,10 @@
 //!    * pseudo-OFDM ([`crate::ofdm::pseudo_ofdm`], O-35) — for a comb of at least 3 lines in
 //!      the band, or a Gaussian-like band without a CP structure;
 //!    * Multitone grid ([`crate::multitone`], T-25, K-6) on the same fragment and under the
-//!      same condition — on/off-keyed tones on an orthogonal grid (OFDM without a CP).
+//!      same condition — on/off-keyed tones on an orthogonal grid (OFDM without a CP); its
+//!      band is the tool's own occupied band within the classifier's band
+//!      ([`crate::multitone::multitone_within`]: the keying sidelobes a high SNR adds to the
+//!      classifier's band would make the grid read weak).
 //! 4. **Rules** ([`rules`]): every class gets a *support* 0…1 from its defining evidence,
 //!    capped by how specific that evidence is (a class that rests on the absence of things —
 //!    noise-like, analog — never gets a high support).
@@ -1459,7 +1462,7 @@ pub fn classify(
         let m = tool(
             &mut tools.skipped,
             "Multitone grid",
-            crate::multitone::multitone(
+            crate::multitone::multitone_within(
                 &frag,
                 &psel,
                 &crate::multitone::MultitoneParams::default(),

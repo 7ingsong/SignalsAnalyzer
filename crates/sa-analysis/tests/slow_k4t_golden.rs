@@ -74,10 +74,11 @@ fn fsk2_with_85_percent_mark_is_not_mfsk() {
     assert_k4(&Truth::fsk(2, 300.0, 600.0), &r, "FSK-2 300 Bd 85 % mark");
 }
 
-/// Tracked: rect QPSK / PSK-8 at 4–5 samples per symbol read as a confident MSK/GMSK.
+/// Was tracked: rect QPSK / PSK-8 at 4–5 samples per symbol read as a confident MSK/GMSK
+/// (now at most guesses: an MSK/GMSK 0.38–0.41 at 9600 Hz, Unknown / QPSK / PSK-8 guesses
+/// at 11025 and 12000 Hz).
 #[test]
-#[ignore = "known K-4 issue: rect QPSK/PSK-8 at 4-5 samples/symbol -> confident MSK/GMSK"]
-fn known_rect_qpsk_psk8_at_2400_bd() {
+fn rect_qpsk_psk8_at_2400_bd() {
     let mut cases = Vec::new();
     let mut seed = 500;
     for n in [4u32, 8] {
@@ -96,11 +97,12 @@ fn known_rect_qpsk_psk8_at_2400_bd() {
     );
 }
 
-/// Tracked: rect BPSK 2400 Bd at 9600 Hz, ADP's Br 1200 — also seen at 12000 Hz (5 samples
-/// per symbol): BPSK 0.66 with Br 1200 (seed 403).
+/// Was tracked: rect BPSK 2400 Bd at 9600 Hz, ADP's Br 1200 — also seen at 12000 Hz (5
+/// samples per symbol): BPSK 0.66 with Br 1200 (seed 403). ADP at half of X^N's Br
+/// (9600 Hz), or X^N's own clock pair at twice the Br it took from ADP (12000 Hz), leaves the
+/// Br unsettled: a BPSK guess or Unknown, never a confirmed BPSK at 1200 Bd.
 #[test]
-#[ignore = "known K-4 issue: rect BPSK 2400 Bd @ 9600 Hz with ADP Br 1200 (also @ 12000 Hz)"]
-fn known_rect_bpsk_2400_at_9600_and_12000() {
+fn rect_bpsk_2400_at_9600_and_12000() {
     let mut cases = Vec::new();
     for (sr, seed) in [
         (9600.0, 9u64),

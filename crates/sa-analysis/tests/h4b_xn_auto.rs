@@ -401,6 +401,8 @@ fn bursty_symbols_are_no_qam_evidence() {
         symbols: 4000,
         k4,
         llr,
+        k4_low: k4,
+        k4_spread: 0.1,
     };
     assert!(e(1.32, 0.1).is_qam());
     assert!(e(1.7, 0.1).is_qam());
@@ -408,6 +410,26 @@ fn bursty_symbols_are_no_qam_evidence() {
     assert!(!e(involution::QAM_K4_MAX + 0.01, 0.1).is_qam());
     assert!(!e(1.32, -0.1).is_qam());
     assert!(!e(1.1, 0.1).is_qam());
+    // K-1: a QPSK through a fading channel — stretches of a nearly constant modulus.
+    let faded = involution::QamEvidence {
+        k4_low: 1.05,
+        ..e(1.4, 0.1)
+    };
+    assert!(!faded.is_qam());
+    // … or rings of residual ISI that come and go with the fades.
+    let ringing = involution::QamEvidence {
+        k4_spread: 0.45,
+        ..e(1.6, 0.01)
+    };
+    assert!(!ringing.is_qam());
+    // A QAM model that fits far better needs no windowed test (rect QAM-16 at 40 samples
+    // per symbol: its local power scatters).
+    let scattered = involution::QamEvidence {
+        k4_low: 1.17,
+        k4_spread: 0.29,
+        ..e(1.32, involution::QAM_LLR_STRONG)
+    };
+    assert!(scattered.is_qam());
 }
 
 /// The whole record (no H band).

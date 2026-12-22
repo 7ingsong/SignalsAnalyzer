@@ -10,6 +10,11 @@ use serde_json::Value;
 
 /// `E|y|⁴` threshold of the QAM evidence (`involution::QAM_K4_MIN`).
 const K4_MIN: f64 = 1.25;
+/// `involution::QAM_K4_MAX`, `QAM_K4_LOW_MIN`, `QAM_K4_SPREAD_MAX`, `QAM_LLR_STRONG`.
+const K4_MAX: f64 = 1.8;
+const K4_LOW_MIN: f64 = 1.12;
+const K4_SPREAD_MAX: f64 = 0.2;
+const LLR_STRONG: f64 = 0.15;
 
 fn sa(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_sa"))
@@ -100,7 +105,16 @@ fn both(extra: &[&str]) -> (Value, String) {
         assert!(ev["symbols"].is_u64(), "qam_evidence.symbols: {what}");
         let k4 = ev["k4"].as_f64().unwrap();
         let llr = ev["llr"].as_f64().unwrap();
-        assert_eq!(hint, k4 >= K4_MIN && llr > 0.0, "hint vs evidence: {what}");
+        // K-1: QAM's rings in every window of 256 symbols too.
+        let low = ev["k4_low"].as_f64().unwrap();
+        let spread = ev["k4_spread"].as_f64().unwrap();
+        assert_eq!(
+            hint,
+            (K4_MIN..=K4_MAX).contains(&k4)
+                && llr > 0.0
+                && (llr >= LLR_STRONG || (low >= K4_LOW_MIN && spread <= K4_SPREAD_MAX)),
+            "hint vs evidence: {what}"
+        );
         // Equalized at the suggested carrier.
         let c = v["carrier"].as_f64().unwrap();
         assert!((ev["carrier"].as_f64().unwrap() - c).abs() < 1e-6, "{what}");
