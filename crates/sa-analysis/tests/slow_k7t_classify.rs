@@ -68,10 +68,8 @@ const KNOWN_CLEAN_PSK: [&str; 10] = [
 /// QAM cases read as a confirmed PSK (bug, also on main): [`bug_qam_read_as_confirmed_psk`].
 const KNOWN_QAM: [&str; 2] = ["--seed 7646 ", "--seed 7729 "];
 
-/// RTTY cases confidently wrong (bug): [`bug_rtty_75_bd_confidently_wrong`].
-const KNOWN_RTTY: [&str; 4] = [
-    "RTTY LTRS 75 Bd shift 425 Hz 12 dB",
-    "RTTY LTRS 75 Bd shift 850 Hz 30 dB",
+/// RTTY cases confidently wrong (bug, also on main): [`bug_rtty_75_bd_confidently_wrong`].
+const KNOWN_RTTY: [&str; 2] = [
     "RTTY RY 75 Bd shift 170 Hz 30 dB",
     "RTTY RY 75 Bd shift 425 Hz 30 dB",
 ];
@@ -397,7 +395,7 @@ fn rtty_idle_ry_and_text_read_fsk2() {
 
 /// The cases of [`rtty_idle_ry_and_text_read_fsk2`] that fail (see `KNOWN_RTTY`).
 #[test]
-#[ignore = "BUG: idle / RY RTTY at 75 Bd confidently wrong — LTRS 425 Hz 12 dB a confirmed MFSK-64 at Br 10 (a 64-tone keying comb, one AOF tone: the keying-comb rule needs > 64 tones or ≥ 2 AOF tones), LTRS 850 Hz 30 dB a confirmed BPSK at Br 10 (the character rate; 0.35 on main, masked by MFSK-154), RY 170 / 425 Hz 30 dB a confident Analog FM (fax-like) 0.49 (also on main)"]
+#[ignore = "BUG: RY RTTY at 75 Bd, 170 / 425 Hz, 30 dB, is a confident Analog FM (fax-like) 0.49 (also on main): AOF's two-tone track repeats every two characters (0.2 s, an image line's period) and ADP's clock is weak"]
 fn bug_rtty_75_bd_confidently_wrong() {
     assert_none(&run(only(rtty_cases(), &KNOWN_RTTY)));
 }

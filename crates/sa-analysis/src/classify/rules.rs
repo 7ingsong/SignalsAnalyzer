@@ -676,6 +676,22 @@ fn psk_label(n: u32) -> String {
     }
 }
 
+/// K-1: pseudo-OFDM's comb `p` is the line spectrum of a periodic keying, not an MFSK alphabet
+/// (an RTTY idling on a repeated character: a comb at the character rate, 118 tones 6.67 Hz
+/// apart at 50 Bd between and around its two tones): more tones than any MFSK alphabet
+/// ([`MFSK_COMB_MAX_TONES`]); or AOF (good blocks ≥ 50 %) on one tone most of the time (an
+/// idle LTRS on its mark tone: a 64-tone comb at 10 Hz with one AOF tone; an MFSK alphabet
+/// moves between its tones); or many more tones than AOF's, much closer.
+fn keying_comb(p: &super::PseudoSummary, aof: Option<&super::AofSummary>) -> bool {
+    p.tones > MFSK_COMB_MAX_TONES
+        || aof.filter(|a| a.good_fraction >= 0.5).is_some_and(|a| {
+            a.tones.len() == 1
+                || (a.tones.len() >= 2
+                    && p.tones >= 2 * a.tones.len()
+                    && a.spacing.is_some_and(|sp| sp >= 2.0 * p.spacing_hz))
+        })
+}
+
 /// Supports of the classes, the ranked list with confidences and the parameters.
 pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
     let kc = f.kurtosis_corrected;
@@ -1538,6 +1554,21 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 f.sample_rate / p.spacing.max(1e-9)
             ));
         }
+        // K-1: a Br at the spacing of a keying comb ([`keying_comb`]) is the rate of a periodic
+        // keying (an idle RTTY's character rate: ADP at 10 Bd on a 75 Bd ITA-2 idling on LTRS,
+        // X² on its mark tone read a confirmed BPSK), not a symbol clock.
+        if let Some((p, b)) = pseudo
+            .filter(|p| p.plausible && keying_comb(p, aof))
+            .zip(x.br.or(adp_br))
+            .filter(|(p, b)| p.spacing_hz > 0.0 && rel_err(*b, p.spacing_hz) <= 0.01)
+        {
+            unsettled.push(format!(
+                "pseudo-OFDM: Br {b:.3} Bd is the spacing of a comb of {} tones {:.1}–{:.1} Hz, \
+                 the line spectrum of a periodic keying (an idling RTTY's character rate), not \
+                 a symbol clock",
+                p.tones, p.tones_hz.0, p.tones_hz.1
+            ));
+        }
         if adp_half {
             unsettled.push(format!(
                 "ADP: Br {:.3} Bd is half of X^N's Br {:.3} Bd at {:.1} samples per symbol: a \
@@ -1996,20 +2027,9 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
         }
     }
     // A comb of tones with a constant envelope: an MFSK alphabet seen by pseudo-OFDM (when AOF
-    // did not resolve it). Not the line spectrum of a periodic keying (K-1, RTTY idling on a
-    // repeated character: a comb at the character rate, 118 tones 6.67 Hz apart between and
-    // around its two tones): more tones than any MFSK alphabet, or many more than AOF's tones
-    // and much closer.
-    let keying_comb = |p: &super::PseudoSummary| {
-        p.tones > MFSK_COMB_MAX_TONES
-            || aof.filter(|a| a.good_fraction >= 0.5).is_some_and(|a| {
-                a.tones.len() >= 2
-                    && p.tones >= 2 * a.tones.len()
-                    && a.spacing.is_some_and(|sp| sp >= 2.0 * p.spacing_hz)
-            })
-    };
+    // did not resolve it), unless it is the line spectrum of a periodic keying ([`keying_comb`]).
     if let Some(p) =
-        pseudo.filter(|p| p.plausible && p.tones >= 3 && one_tone >= 0.5 && !keying_comb(p))
+        pseudo.filter(|p| p.plausible && p.tones >= 3 && one_tone >= 0.5 && !keying_comb(p, aof))
     {
         let mut ev = vec![format!(
             "pseudo-OFDM: comb of {} tones {:.1}–{:.1} Hz, spacing {:.3} Hz, with a nearly constant envelope",

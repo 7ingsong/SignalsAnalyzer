@@ -2849,6 +2849,23 @@ fn keying_comb_is_no_mfsk_alphabet() {
         ranked.iter().all(|r| !r.label.starts_with("MFSK-40")),
         "{ranked:?}"
     );
+    // An idle LTRS at 75 Bd: AOF on its mark tone, a comb of exactly 64 lines at the
+    // character rate (10 Hz).
+    let ltrs = Tools {
+        adp: Some(adp(Some(10.0), 1.0)),
+        aof: Some(aof(&[1712.5])),
+        pseudo: Some(comb(MFSK_COMB_MAX_TONES, 10.0)),
+        ..Tools::default()
+    };
+    assert!(mfsk(&ltrs).is_none(), "{:?}", decide(&f, &ltrs).0);
+    // A PSK reading at the comb's spacing is a periodic keying's rate, not a symbol clock.
+    let mut psk = qpsk_with(Vec::new());
+    let br = psk.harmonics.as_ref().unwrap().br.unwrap();
+    assert_psk_confirmed(&f, &psk, "no comb");
+    psk.pseudo = Some(comb(MFSK_COMB_MAX_TONES + 1, br));
+    assert_psk_guess(&f, &psk, "the line spectrum of a periodic keying");
+    psk.pseudo = Some(comb(MFSK_COMB_MAX_TONES + 1, 1.5 * br));
+    assert_psk_confirmed(&f, &psk, "a comb at another spacing");
 }
 
 /// K-4: X^N's Br taken from ADP with X^N's own clock pair at twice it, stronger than the ±Br
