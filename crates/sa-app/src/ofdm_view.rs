@@ -272,56 +272,10 @@ pub struct OfdmState {
     const_style: ConstStyle,
 }
 
-/// How the points of the constellation boxes are drawn (O-44, GitHub #46; not in SA).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-pub enum PointStyle {
-    /// A density image: brighter where more points fall (SA's look; the default).
-    #[default]
-    Density,
-    /// Filled dots.
-    Dot,
-    /// Small crosses (×).
-    Cross,
-    /// Rings.
-    Circle,
-    /// Filled squares.
-    Square,
-}
-
-impl PointStyle {
-    /// All styles with their menu names.
-    pub const ALL: [(PointStyle, &'static str); 5] = [
-        (PointStyle::Density, "Density (as SA)"),
-        (PointStyle::Dot, "Dots"),
-        (PointStyle::Cross, "Crosses"),
-        (PointStyle::Circle, "Circles"),
-        (PointStyle::Square, "Squares"),
-    ];
-}
-
-/// Point style, size and connecting line of the constellation boxes (O-44), from their
-/// context menu; kept in the session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ConstStyle {
-    pub style: PointStyle,
-    /// Point size, pixels (1…5; not used by Density).
-    pub size: u8,
-    /// A line through consecutive points (not with Density).
-    pub connect: bool,
-}
-
-impl Default for ConstStyle {
-    fn default() -> Self {
-        ConstStyle {
-            style: PointStyle::Density,
-            size: 2,
-            connect: false,
-        }
-    }
-}
+pub use crate::point_style::{ConstStyle, PointStyle};
 
 /// Points of the constellation boxes (O-44): `pts` mapped into `rect` (±`range` on both
-/// axes) in `style`.
+/// axes) in `style` (the shared [`crate::point_style::draw_points`], every point).
 fn draw_points(
     painter: &egui::Painter,
     rect: Rect,
@@ -329,48 +283,15 @@ fn draw_points(
     pts: &[Complex32],
     style: ConstStyle,
 ) {
-    let colour = Color32::from_rgb(120, 230, 255);
-    let to = |z: &Complex32| {
-        Pos2::new(
-            rect.center().x + z.re / range * rect.width() / 2.0,
-            rect.center().y - z.im / range * rect.height() / 2.0,
-        )
-    };
-    let size = f32::from(style.size.clamp(1, 5));
-    // Everything, the connecting line too, stays inside the box (large relative values).
-    let painter = painter.with_clip_rect(rect);
-    if style.connect && pts.len() > 1 {
-        let line: Vec<Pos2> = pts.iter().map(to).collect();
-        painter.add(egui::Shape::line(
-            line,
-            Stroke::new(1.0, colour.gamma_multiply(0.35)),
-        ));
-    }
-    for z in pts {
-        let p = to(z);
-        match style.style {
-            PointStyle::Density => {}
-            PointStyle::Dot => {
-                painter.circle_filled(p, size / 2.0 + 0.25, colour);
-            }
-            PointStyle::Cross => {
-                let d = size / 2.0 + 1.0;
-                let st = Stroke::new(1.0, colour);
-                painter.line_segment([p + Vec2::new(-d, -d), p + Vec2::new(d, d)], st);
-                painter.line_segment([p + Vec2::new(-d, d), p + Vec2::new(d, -d)], st);
-            }
-            PointStyle::Circle => {
-                painter.circle_stroke(p, size / 2.0 + 1.0, Stroke::new(1.0, colour));
-            }
-            PointStyle::Square => {
-                painter.rect_filled(
-                    Rect::from_center_size(p, Vec2::splat(size + 0.5)),
-                    0.0,
-                    colour,
-                );
-            }
-        }
-    }
+    crate::point_style::draw_points(
+        painter,
+        rect,
+        range,
+        pts,
+        style,
+        Color32::from_rgb(120, 230, 255),
+        usize::MAX,
+    );
 }
 
 /// Manual channel range of the symbol spectrum (O-38), as SA's CH_Up / CH_Down: the first
@@ -4608,27 +4529,7 @@ impl OfdmWin {
                     "⌘/Ctrl + wheel: previous / next symbol. Show plays the channel symbol by \
                      symbol. Right-click: point style",
                 )
-                .context_menu(|ui| {
-                    ui.label(RichText::new("Point style").strong());
-                    for (st, name) in PointStyle::ALL {
-                        if ui.radio(cs.style == st, name).clicked() {
-                            cs.style = st;
-                            ui.close();
-                        }
-                    }
-                    ui.separator();
-                    ui.add_enabled_ui(cs.style != PointStyle::Density, |ui| {
-                        ui.label(RichText::new("Point size").strong());
-                        for n in 1..=5u8 {
-                            if ui.radio(cs.size == n, format!("{n} px")).clicked() {
-                                cs.size = n;
-                                ui.close();
-                            }
-                        }
-                        ui.separator();
-                        ui.checkbox(&mut cs.connect, "Connect consecutive points");
-                    });
-                });
+                .context_menu(|ui| crate::point_style::point_style_menu(ui, cs));
                 painter.rect_filled(rect, 0.0, Color32::from_rgb(10, 12, 30));
                 let grid = Stroke::new(1.0, Color32::from_gray(60));
                 painter.line_segment(
@@ -5883,6 +5784,9 @@ mod o42t_tester_tests;
 /// cells.
 #[cfg(test)]
 mod o43t_tester_tests;
+/// Tester's P-61 check that the shared point drawing paints the O-44 boxes as before.
+#[cfg(test)]
+mod o44p61t_tester_tests;
 /// Tester's O-44 point-style menu and the window's busy jobs.
 #[cfg(test)]
 mod o44t_tester_tests;

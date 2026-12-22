@@ -73,6 +73,7 @@ use sa_dsp::spectrum::PowerSpectrum;
 use crate::info_overlay::{DEFAULT_BR, Shared};
 use crate::loader::{IsdTask, IsdView};
 use crate::plot_util::{HZ_DEC, HZ_DEC_FINE, fmt_freq, fmt_freq_signed};
+use crate::point_style::{ConstStyle, PointStyle};
 use crate::ui_kit;
 
 /// Latest running carrier / BR snapshot of a demodulation job (written by the job, read by
@@ -223,6 +224,9 @@ pub struct PpState {
     /// SA's `(B)` checkbox (P-54). Absent in older sessions: on (SA's default).
     #[serde(default = "default_true")]
     pub isd_b: bool,
+    /// Point style of the constellation (P-61). Absent in older sessions: Density.
+    #[serde(default)]
+    pub point_style: ConstStyle,
 }
 
 fn default_true() -> bool {
@@ -292,6 +296,9 @@ pub struct PhasePlaneWin {
     pub swap_iq: bool,
     /// `Vectors of dem`: draw the decision vectors (reference points).
     pub vectors: bool,
+    /// Point style of the `Points` / `Angles` constellation (P-61, its context menu; NEW,
+    /// not in SA). Density is SA's look and the default.
+    pub point_style: ConstStyle,
     /// Image scale of the constellation (its scroll bar).
     scale_pos: f64,
     /// Upper graph: vertical gain position (its vertical bar, [`GraphScale`]): 0 (thumb at
@@ -317,6 +324,8 @@ pub struct PhasePlaneWin {
     pv_ctrl: Option<(bool, bool, u32, usize)>,
     /// Screen rectangle of the upper graph (last frame).
     graph_rect: Rect,
+    /// Screen rectangle of the constellation plane (last frame).
+    plane_rect: Rect,
     /// Angle records (`Angles`): angles in degrees, max 10.
     angle_marks: Vec<f64>,
     cache: ViewCache,
@@ -430,6 +439,8 @@ type TexKey = (usize, usize, bool, u32, bool, u64, u64, bool, bool);
 const BITS_SHOWN: usize = 4096;
 /// Points of the transitions view.
 const MAX_SEGMENTS: usize = 4000;
+/// Most points drawn as shapes by the non-Density point styles (P-61): the latest ones.
+const MAX_POINT_SHAPES: usize = 20_000;
 /// Traces of the eye diagram.
 const MAX_EYE: usize = 300;
 /// Heatmap resolution.
@@ -553,6 +564,7 @@ impl PhasePlaneWin {
             view_start: self.pv_start,
             segment: self.segment,
             isd_b: self.isd.b,
+            point_style: self.point_style,
         }
     }
 
@@ -584,6 +596,8 @@ impl PhasePlaneWin {
         self.differential = st.differential;
         self.swap_iq = st.swap_iq;
         self.vectors = st.vectors;
+        self.point_style = st.point_style;
+        self.point_style.size = self.point_style.size.clamp(1, 5);
         if st.scale_pos.is_finite() {
             self.scale_pos = st.scale_pos.clamp(0.0, 0.9);
         }
@@ -661,6 +675,7 @@ impl PhasePlaneWin {
             differential: true,
             swap_iq: false,
             vectors: false,
+            point_style: ConstStyle::default(),
             scale_pos: 0.45,
             sp_scale: SP_SCALE_DEFAULT,
             fviews: [None; 4],
@@ -672,6 +687,7 @@ impl PhasePlaneWin {
             show_corr: false,
             pv_ctrl: None,
             graph_rect: Rect::NOTHING,
+            plane_rect: Rect::NOTHING,
             angle_marks: Vec::new(),
             isd: IsdPanel {
                 show: false,
@@ -2352,6 +2368,7 @@ impl PhasePlaneWin {
         let (outer, _) =
             ui.allocate_exact_size(Vec2::new(PLANE + ui_kit::BAR, PLANE), Sense::hover());
         let rect = Rect::from_min_size(outer.min, Vec2::splat(PLANE));
+        self.plane_rect = rect;
         ui_kit::scroll_bar_at(
             ui,
             ("pp_scale", self.id),
@@ -2379,6 +2396,12 @@ impl PhasePlaneWin {
                     ui.close();
                 }
             }
+            ui.separator();
+            // P-61: how Points / Angles draw the symbols (the other displays keep theirs).
+            ui.add_enabled_ui(
+                matches!(self.display, Display::Points | Display::Angles),
+                |ui| crate::point_style::point_style_menu(ui, &mut self.point_style),
+            );
             ui.separator();
             if ui.button("Harmonics (X^N) window").clicked() {
                 actions.push(PpAction::Harmonics);
@@ -2486,6 +2509,31 @@ impl PhasePlaneWin {
         };
         let pts = self.points(r, (a, b));
         match self.display {
+            Display::Points | Display::Angles if self.point_style.style != PointStyle::Density => {
+                // P-61: the symbols as shapes, the last MAX_POINT_SHAPES of the shown ones.
+                let angles = self.display == Display::Angles;
+                let from = pts.len().saturating_sub(MAX_POINT_SHAPES);
+                let shown: Vec<Complex32> = pts[from..]
+                    .iter()
+                    .map(|z| {
+                        if angles && z.norm() > 0.0 {
+                            z / z.norm()
+                        } else {
+                            *z
+                        }
+                    })
+                    .collect();
+                crate::point_style::draw_points(
+                    &painter,
+                    rect,
+                    range,
+                    &shown,
+                    self.point_style,
+                    Color32::from_rgb(200, 255, 120),
+                    // Already the latest MAX_POINT_SHAPES.
+                    usize::MAX,
+                );
+            }
             Display::Points | Display::Angles => {
                 let key: TexKey = (
                     a,
@@ -3512,6 +3560,11 @@ mod pp46t_tester_tests;
 mod pp50_tests;
 #[cfg(test)]
 mod pp57_tests;
+#[cfg(test)]
+mod pp61_tests;
+/// Tester's P-61 point style tests.
+#[cfg(test)]
+mod pp61t_tester_tests;
 
 #[cfg(test)]
 mod tests {

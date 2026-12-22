@@ -4,6 +4,16 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+### Added
+- **PhasePlane: constellation point style** (P-61, not in SA). A right-click on the constellation now also offers the point style of the OFDM Channels boxes: **Density (as SA)** (the default heatmap, unchanged), **Dots**, **Crosses**, **Circles** or **Squares** with **Point size** 1…5 px and **Connect consecutive points**, for the Points and Angles displays (at most the latest 20 000 symbols as shapes). Per window and kept in sessions; older sessions open with Density.
+- **Open file explorer: Home / End / PageUp / PageDown** (U-40 follow-up). Home and End select the first and last file in the shown order, PageUp / PageDown move by the rows the list shows; the selection is scrolled into view. They do nothing while the search field has the keyboard.
+
+### Changed
+- **Open file explorer: Name order ignores accents and sorts numbers by value** (U-40 follow-up). `äpfel`, `Ärger` and `été` now sort with `a` and `e` instead of after `Z`, and `file2` comes before `file10`; names that still compare equal keep a fixed order. (New dependency: `unicode-normalization`, MIT / Apache-2.0.)
+
+### Fixed
+- **Open file explorer: resizing the window** (U-40 follow-up). Dragging the window's edge could hit a negative layout width (an assertion in debug builds), and the window could not be made lower than its side panel. Sizes are now clamped, the window has a minimum size (720 × 480), the side panel scrolls in a low window, and the preview (30 % of the height, 150…300 px) gives way before it does, so a taller window shows more rows.
+
 ## [0.16.1] - 2026-12-22
 
 ### Fixed

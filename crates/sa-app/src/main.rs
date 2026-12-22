@@ -33,6 +33,7 @@ mod palette_defaults;
 mod phaseplane_view;
 mod plot_cursor;
 mod plot_util;
+mod point_style;
 mod recent;
 mod results;
 mod sa_icons;
