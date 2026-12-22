@@ -720,6 +720,14 @@ pub const AFC_ONSET_CHUNK: usize = 16;
 pub const AFC_ONSET_DB: f64 = 10.0;
 /// Longest lead-in the AFC skips, symbols.
 pub const AFC_ONSET_MAX: usize = 4 * AFC_COARSE_SYMBOLS;
+/// A drop of the fade guard at least this many strobes long that the carrier loop did not
+/// stay locked through is a gap: the AFC measures the burst after it again
+/// (`SymbolSync::gap_ended`).
+pub const AFC_GAP_MIN: usize = LOCK_WINDOW;
+/// … and the fade guard's reference at its start over its mean raw power at least this (7 dB;
+/// the drop's median is 10 dB under the reference by its definition, its mean holds the
+/// noise's spread: a fade of 0.3 s at −12 dB of an 8-PSK at Es/N0 14 dB reads 9.2…9.4).
+pub const AFC_GAP_RATIO: f64 = 5.0;
 /// Symbols demodulated each way by the OQPSK detection.
 pub const OFFSET_DETECT_SYMBOLS: usize = 4000;
 /// Input chunk of the front-end.
@@ -2213,6 +2221,15 @@ pub struct SymbolSync {
     /// The AFC's last line came from the piecewise removal of a drifting residual carrier
     /// ([`remove_tone_tracked`]): it sets the carrier, not a known one.
     afc_tracked: bool,
+    /// The AFC block (its first [`AFC_COARSE_SYMBOLS`] symbols) with the residual carrier
+    /// (and a second tone) removed, when the AFC's last measurement took its line only once
+    /// they were removed ([`Self::measure_afc`]): the re-check ([`Self::recheck_afc`])
+    /// compares the X^M lines on it (on the received block the carrier bends the points and
+    /// the line has collapsed), the burst's check ([`Self::validate_afc`]) takes such a line.
+    afc_clean: Option<Vec<Complex32>>,
+    /// The pending re-measure ([`Self::afc_again`]) is of the signal after a drop the loop
+    /// lost it in ([`Self::gap_ended`]).
+    afc_after_gap: bool,
     /// Wide (RRC-free) front-end of the same input for the AFC's cyclic carrier check
     /// ([`cyclic`]; the matched filter centred on the entered carrier cuts the band edge the
     /// check needs). `None`: the buffer is already wide (RRC off), or no input is attached.
@@ -2334,6 +2351,8 @@ impl SymbolSync {
             eq_out: 0,
             afc_line: false,
             afc_tracked: false,
+            afc_clean: None,
+            afc_after_gap: false,
             wide: None,
             afc_abs: 0,
             eq_fit: equalizer::EqFit::default(),
@@ -2405,6 +2424,7 @@ impl SymbolSync {
         self.afc_pending = self.p.afc && self.pll_on();
         self.afc_again = None;
         self.afc_recheck = false;
+        self.afc_after_gap = false;
         self.recheck_at = PLL_UNLOCKED_HOLD;
         self.recheck_gap = PLL_UNLOCKED_HOLD;
         self.lock_c = Window::default();
@@ -2705,7 +2725,12 @@ impl SymbolSync {
         // With the AFC on, at every speed (P-12 follow-up): the AFC measures the burst again.
         let afc = self.p.afc;
         let carrier = self.pll_on() && (self.cap_binds() || afc_known || afc);
-        if !(carrier || self.p.clock_recovery) || !self.eq_fade.update(f64::from(p)) {
+        if !(carrier || self.p.clock_recovery) {
+            return;
+        }
+        let changed = self.eq_fade.update(f64::from(p));
+        self.gap_ended();
+        if !changed {
             return;
         }
         if let Some((_, ratio, noise)) = self.eq_fade.take_rescale()
@@ -2728,8 +2753,52 @@ impl SymbolSync {
                 }
                 self.afc_again = Some(self.t_next.max(0.0) as usize);
                 self.afc_recheck = false;
+                self.afc_after_gap = false;
             }
         }
+    }
+
+    /// After a drop the fade guard does not re-anchor on (a fade, or a gap 10…20 dB under the
+    /// burst that the guard did not take as the level: the next burst is no rise for
+    /// [`Self::watch_rise`]; a noise gap whose strobes dip into the fade's −20 dB now and then
+    /// never reaches [`equalizer::EQ_FADE_MAX`] strobes of a lasting drop, and its reference
+    /// creeps down so the burst is a rise of less than 10 dB, which restarts nothing), with
+    /// the AFC on: a drop ([`equalizer::FadeGuard::take_drop_end`]) of at least
+    /// [`AFC_GAP_MIN`] strobes, [`AFC_GAP_RATIO`] under the reference, that the loop did not
+    /// stay locked through (it has been clearly unlocked for half of the drop, at most
+    /// [`PLL_UNLOCKED_HOLD`]) starts a new carrier acquisition from the AFC's carrier with the
+    /// AFC measuring the burst again, as after a gap the guard took as the level (P-12). Before, the loop met the burst where it had
+    /// wandered or at the old AFC line, which a drifting carrier had left (8-PSK at Es/N0
+    /// 14 dB with 10 % of its power in a residual carrier drifting +3 Hz/s, a 2 s gap: burst 2
+    /// 30 Hz off; drifting ±2 Hz/s, a 0.5 s fade at −20 dB or 0.3 s at −12 dB, Hard: 9…20 Hz
+    /// off; without a residual carrier, ±3 Hz/s and a 4 s gap: 22…35 Hz off).
+    fn gap_ended(&mut self) {
+        let Some((len, ratio)) = self.eq_fade.take_drop_end() else {
+            return;
+        };
+        // The loop stayed locked through the drop when it has been clearly unlocked for less
+        // than half of it (its lock window lags the drop: a 0.5 s fade at −20 dB at 2400 Bd
+        // ended 1004 symbols into the unlock, [`Self::held_lock`]'s hold being 1024).
+        let held = self.locked_once && self.unlocked_run < (len / 2).min(PLL_UNLOCKED_HOLD);
+        if !(self.p.afc && self.pll_on()) || len < AFC_GAP_MIN || ratio < AFC_GAP_RATIO || held {
+            return;
+        }
+        // The carrier's acquisition only: the clock loop keeps its state (a fade of a
+        // continuous signal; restarting it in the fades of a two-path Rayleigh channel let
+        // Hard's tracked Br wander 4.5 Bd instead of 1.5 at 2400 Bd).
+        let clock = (self.clock_from, self.period_avg);
+        self.reopen_acquisition();
+        (self.clock_from, self.period_avg) = clock;
+        self.omega = self.afc_offset.map_or(0.0, |df| TAU * df / self.p.br);
+        if self.eq.is_some() {
+            self.integ = 0.0;
+        }
+        if std::mem::take(&mut self.afc_line) {
+            self.carrier_gains();
+        }
+        self.afc_again = Some(self.t_next.max(0.0) as usize);
+        self.afc_recheck = false;
+        self.afc_after_gap = true;
     }
 
     /// The carrier loop has locked and has not been clearly unlocked for
@@ -2831,10 +2900,14 @@ impl SymbolSync {
         }
         self.afc_took = self.afc_offset.is_some();
         if self.afc_took {
-            // The carrier's phase and frequency jumped: the residual carrier's mean starts over.
+            // The carrier's phase and frequency jumped: the residual carrier's mean starts over
+            // (after [`RESIDUAL_PRIOR_SYMBOLS`] when the line came from the piecewise removal,
+            // or from any removal after a drop the loop lost the carrier in: before a drift
+            // turns the mean away from the loop's start; a drifting carrier through a 0.5 s
+            // fade at −20 dB, ±2 Hz/s, was 8 Hz off 3 s later with the 512-symbol wait).
             self.resid.restart();
             self.resid_gain = Default::default();
-            if self.afc_tracked {
+            if self.afc_tracked || (self.afc_after_gap && self.afc_clean.is_some()) {
                 self.resid.found_by_afc();
             }
         }
@@ -2869,6 +2942,7 @@ impl SymbolSync {
     /// measurement takes a line or no strong tone is found.
     fn measure_afc(&mut self) {
         self.afc_tracked = false;
+        self.afc_clean = None;
         self.measure_afc_line();
         if self.afc_offset.is_some() || self.c.kind().is_qam() {
             return;
@@ -2880,13 +2954,14 @@ impl SymbolSync {
         let clean = remove_tone(&self.buf, self.out_rate, f, a);
         let full = std::mem::replace(&mut self.buf, clean);
         self.measure_afc_line();
-        self.buf = full;
+        let clean = std::mem::replace(&mut self.buf, full);
         let tol = AFC_REFINE_BINS * self.afc_res.max(self.out_rate / self.buf.len() as f64);
         if self.afc_offset.is_some_and(|df| (df - f).abs() > tol) {
             self.afc_offset = None;
             (self.omega, self.theta, self.afc_res) = saved;
         }
         if self.afc_offset.is_some() {
+            self.afc_clean = Some(self.coarse_block(clean));
             return;
         }
         // A drifting carrier (8-PSK with 10 %, 5 Hz/s: 4.3 Hz over the block) is not removed
@@ -2894,25 +2969,68 @@ impl SymbolSync {
         // as strong as it was. Again with the tone followed piecewise
         // ([`remove_tone_tracked`]); the line must be the carrier of the first chunks (the
         // X^M block's).
-        let Some((clean, f_first)) = remove_tone_tracked(
-            &self.buf,
-            self.out_rate,
-            f,
-            (AFC_COARSE_SYMBOLS as f64 * self.sps) as usize,
-            (AFC_RESIDUAL_CHUNK as f64 * self.sps) as usize,
-            (AFC_SYMBOLS as f64 * self.sps) as usize,
-        ) else {
+        let (sr, span) = (self.out_rate, self.coarse_len());
+        let chunk = (AFC_RESIDUAL_CHUNK as f64 * self.sps) as usize;
+        let first = (AFC_SYMBOLS as f64 * self.sps) as usize;
+        let tracked = |x: &[Complex32], f: f64| remove_tone_tracked(x, sr, f, span, chunk, first);
+        let Some((clean, f_first)) = tracked(&self.buf, f) else {
             return;
         };
         let full = std::mem::replace(&mut self.buf, clean);
         self.measure_afc_line();
-        self.buf = full;
+        let clean = std::mem::replace(&mut self.buf, full);
         let tol = AFC_REFINE_BINS * self.afc_res.max(self.out_rate / self.buf.len() as f64);
         if self.afc_offset.is_some_and(|df| (df - f_first).abs() > tol) {
             self.afc_offset = None;
             (self.omega, self.theta, self.afc_res) = saved;
         }
         self.afc_tracked = self.afc_offset.is_some();
+        if self.afc_tracked {
+            self.afc_clean = Some(self.coarse_block(clean));
+            return;
+        }
+        // A second tone (a CW interferer next to the residual carrier, either the stronger:
+        // the X^M of the PSK and a CW holds the CW's line M times its offset, so neither
+        // alone leaves the PSK's line): the strongest line left once the first is removed
+        // ([`Self::residual_carrier_in`], away from the first tone), followed piecewise as
+        // well. The line is taken only at the carrier of one of the two tones (a residual
+        // carrier; two CWs off the PSK's carrier leave its line elsewhere, a CW alone none).
+        let bin = self.out_rate / clean.len().min(self.coarse_len()).max(1) as f64;
+        let Some((f2, _)) = self
+            .residual_carrier_in(&clean)
+            .filter(|&(f2, _)| (f2 - f).abs() > AFC_REFINE_BINS * bin)
+        else {
+            return;
+        };
+        let Some((clean2, f2_first)) = tracked(&clean, f2) else {
+            return;
+        };
+        let full = std::mem::replace(&mut self.buf, clean2);
+        self.measure_afc_line();
+        let clean2 = std::mem::replace(&mut self.buf, full);
+        let tol = AFC_REFINE_BINS * self.afc_res.max(self.out_rate / self.buf.len() as f64);
+        if self
+            .afc_offset
+            .is_some_and(|df| (df - f_first).abs() > tol && (df - f2_first).abs() > tol)
+        {
+            self.afc_offset = None;
+            (self.omega, self.theta, self.afc_res) = saved;
+        }
+        self.afc_tracked = self.afc_offset.is_some();
+        if self.afc_tracked {
+            self.afc_clean = Some(self.coarse_block(clean2));
+        }
+    }
+
+    /// Samples in the AFC's long block ([`AFC_COARSE_SYMBOLS`] symbols).
+    fn coarse_len(&self) -> usize {
+        (AFC_COARSE_SYMBOLS as f64 * self.sps) as usize
+    }
+
+    /// The first [`AFC_COARSE_SYMBOLS`] symbols of `v` (a copy of the AFC's buffer).
+    fn coarse_block(&self, mut v: Vec<Complex32>) -> Vec<Complex32> {
+        v.truncate(self.coarse_len());
+        v
     }
 
     /// A residual carrier of an M-PSK on the AFC's block (its first
@@ -2921,14 +3039,17 @@ impl SymbolSync {
     /// within ±2 bins, holding at least [`AFC_RESIDUAL_MIN_SHARE`] of the block's power.
     /// Returns its frequency (Hz from the guess) and complex amplitude at sample 0.
     fn residual_carrier(&self) -> Option<(f64, C64)> {
-        let n = self
-            .buf
-            .len()
-            .min((AFC_COARSE_SYMBOLS as f64 * self.sps) as usize);
+        self.residual_carrier_in(&self.buf)
+    }
+
+    /// [`Self::residual_carrier`] on the samples `x` (the AFC's buffer or a copy of it with
+    /// a tone removed).
+    fn residual_carrier_in(&self, x: &[Complex32]) -> Option<(f64, C64)> {
+        let n = x.len().min((AFC_COARSE_SYMBOLS as f64 * self.sps) as usize);
         if n < 64 {
             return None;
         }
-        let block = &self.buf[..n];
+        let block = &x[..n];
         let mf = f64::from(self.c.order());
         let search = AUTO_CARRIER_RANGE.min(AFC_RANGE.max(0.9 / mf));
         let lim = (search * self.p.br).min(0.45 * self.out_rate);
@@ -3362,6 +3483,7 @@ impl SymbolSync {
         } else if self.run_afc(0, self.base + o) {
             self.validate_afc(prev);
         }
+        self.afc_after_gap = false;
         self.t_next = t;
         self.buf = full;
     }
@@ -3444,10 +3566,18 @@ impl SymbolSync {
             .then(|| self.residual_carrier())
             .flatten()
             .filter(|&(f, _)| (f - new).abs() <= AFC_REFINE_BINS * res);
+        // A line the AFC measured only once a residual carrier was removed
+        // ([`Self::measure_afc`], at that carrier: the measurement is the test that it is no
+        // tone's) is compared on the block it was measured on, without the carrier, also on a
+        // signal whose loop never confirmed one (it never locked: a burst after a noise
+        // lead-in or a gap whose AFC line the loop lost).
+        let removed = self.afc_clean.take();
         let clean: Vec<Complex32>;
         let lines = if let Some((f, a)) = resid {
             clean = remove_tone(block, self.out_rate, f, a);
             &clean[..]
+        } else if let Some(c) = &removed {
+            c
         } else {
             block
         };
@@ -3469,8 +3599,11 @@ impl SymbolSync {
         // would read the PSK's line as a tone's), and the tracked path already is that test
         // with the tone followed: its line is measured with the tone removed piecewise and
         // taken only at the tone's carrier, and a tone alone (a CW, also a drifting one)
-        // leaves no X^M line there once removed.
-        if self.afc_tracked && resid_saved.seen && !self.eq_fade.dropped() {
+        // leaves no X^M line there once removed. Likewise a line of the one-tone (or
+        // two-tone) removal, also taken only at a removed tone's carrier: the X^M lines over
+        // the block, smeared by a drift (3 Hz/s: 20 Hz of X^8 over 2048 symbols at 2400 Bd),
+        // read 2.5 times the others on a carrier the loop lost after a gap.
+        if removed.is_some() && resid_saved.seen && !self.eq_fade.dropped() {
             let step = br / mf;
             let alias = |a: f64| {
                 let d = (new - a) / step;
@@ -3482,7 +3615,9 @@ impl SymbolSync {
         }
         // An unmodulated line: a steady tone, not the M-PSK (its X^M line goes with the tone).
         let line = score(new);
-        if modulated_line_share(block, self.out_rate, m, new, res) < AFC_RECHECK_CW_RATIO {
+        if removed.is_none()
+            && modulated_line_share(block, self.out_rate, m, new, res) < AFC_RECHECK_CW_RATIO
+        {
             return restore(self);
         }
         // The loop is off a carrier the AFC confirms: the entered one or the previous AFC
@@ -3520,7 +3655,8 @@ impl SymbolSync {
         // running M2M4 S/N reads a residual carrier that turns against the loop as noise
         // (8-PSK with 10 % of its power in the carrier, 30 Hz off at Es/N0 14 dB: 7…8 dB,
         // under the level 8.9 dB).
-        let strong = resid.is_some() || self.symbol_snr_db() >= thr - KI_SNR_BLEND_DB;
+        let strong =
+            resid.is_some() || removed.is_some() || self.symbol_snr_db() >= thr - KI_SNR_BLEND_DB;
         if strong && line > AFC_RECHECK_MARGIN * best {
             self.recheck_took();
         } else {
@@ -3543,6 +3679,15 @@ impl SymbolSync {
         let Some(new) = self.afc_offset else {
             return;
         };
+        // A line measured only once a residual carrier was removed ([`Self::measure_afc`]) is
+        // that carrier's, which the burst's plain spectrum shows: the X^M lines cannot
+        // confirm it (on the received block the carrier bends the points, so the line has
+        // collapsed: 8-PSK with 10 % of its power in the carrier after a noise lead-in, the
+        // entered carrier was kept; a drifting carrier smears them over the block: 3 Hz/s,
+        // 20 Hz of X^8 over 2048 symbols at 2400 Bd).
+        if self.afc_clean.is_some() {
+            return;
+        }
         let br = self.p.br;
         let m = if self.c.kind().is_qam() {
             4
@@ -3944,6 +4089,7 @@ impl SymbolSync {
                     self.recheck_at = self.unlocked_run + self.recheck_gap;
                     self.afc_recheck = true;
                     self.afc_again = Some(self.t_next.max(0.0) as usize);
+                    self.afc_after_gap = false;
                 }
                 // #27: a PSK loop that was locked and then stays clearly unlocked for a long
                 // stretch leaks back towards the AFC's carrier (with the AFC on; never during
@@ -4164,6 +4310,9 @@ impl SymbolSync {
         if !silent && self.eq_fade.update(f64::from(s.norm_sqr())) {
             self.eq_fade_edge();
         }
+        if !silent {
+            self.gap_ended();
+        }
         let faded = !silent && (self.eq_fade.fading() || self.eq_fade.spike());
         if let Some(g) = self.eq.as_ref().map(|e| e.generation())
             && g != self.eq_gen.0
@@ -4269,6 +4418,7 @@ impl SymbolSync {
                     if self.p.afc && self.pll_on() {
                         self.afc_again = Some(self.t_next.max(0.0) as usize);
                         self.afc_recheck = false;
+                        self.afc_after_gap = false;
                     }
                 } else if !self.held_lock() {
                     // LMS taps kept going through the noise: the loops keep their state,

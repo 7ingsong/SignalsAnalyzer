@@ -10,6 +10,7 @@
 
 mod ht_common;
 mod p12t2_common;
+mod p12t3_common;
 mod p12t_common;
 
 use ht_common::{Mod, limit, params};
@@ -249,48 +250,58 @@ fn a_drifting_cw_near_the_carrier() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
-/// BUG (P-12 residual carrier + CW; the same on main baada8f, not a regression): a drifting
-/// residual carrier next to a steady CW 60 Hz off the entered carrier gets no AFC line
-/// (`afc_offset_hz` None) and is not acquired, whether the CW is weaker than the carrier (0 dB
-/// over the noise in the band: 4 % of the signal's power, the carrier 10 %) or stronger (10 dB:
-/// 40 %). 8-PSK at 14 dB with 10 % in the carrier, 10 Hz off drifting +3 / −3 Hz/s (Hard) and
-/// −1 Hz/s (Medium), 10 s, with and without the equalizer: 8…40 Hz off after 1.5 s, not
-/// locked. Without the CW the same drifts are followed (`drift_cases`). Expected: followed
-/// within the limit and the carrier removed (share within 0.04 of 0.10).
+/// A drifting residual carrier next to a steady CW 60 Hz off the entered carrier at the level
+/// of the noise in the symbol band (4 % of the signal's power, the carrier 10 %): 8-PSK at
+/// 14 dB, 10 Hz off drifting ±1 Hz/s, Medium, seed 109, with and without the equalizer:
+/// followed within the limit with the carrier removed (share within 0.04 of 0.10; 0.3…0.5 Hz).
+/// Before (main f17193f) no AFC line (the X^8 of the PSK and the CW holds the CW's line at 8
+/// times its offset, so neither tone removed alone left the PSK's line) and 8…20 Hz off; the
+/// AFC now removes both tones, piecewise, and takes the line at the residual carrier's. The
+/// CW is never taken (Hard at +3 Hz/s with the CW at 0 / 10 dB, not followed: the known
+/// limitation of `a_drifting_residual_carrier_next_to_a_cw`). Seeds 109…112:
+/// `slow_p12t3_gap_cw`.
 #[test]
-#[ignore = "BUG: drifting residual carrier next to a CW 60 Hz off: no AFC line, never acquired (same on main)"]
-fn a_drifting_residual_carrier_next_to_a_cw() {
+fn a_drifting_residual_carrier_next_to_a_weak_cw() {
+    use p12t3_common::cw_cases;
     let mut fails = Vec::new();
-    for db in [0.0, 10.0] {
-        for (rate, pll) in [
-            (3.0, PllSpeed::Hard),
-            (-3.0, PllSpeed::Hard),
-            (-1.0, PllSpeed::Medium),
-        ] {
-            let df = move |t: f64| 10.0 + rate * t;
-            let mut rec = Rec::new(Mod::Psk8, 14.0, 10.0, 109);
-            rec.resid = 0.1;
-            rec.tone = Some((0.0, 60.0, db));
-            let s = rec.build(|_| Some(0.0), df);
-            for eq in [false, true] {
-                let r = run(&s, Mod::Psk8, pll, eq);
-                let d = dev(&r, 0, 1.5, 10.0, df);
-                let tag = format!(
-                    "10 % {rate:+} Hz/s + CW 60 Hz {db} dB {} eq {eq}",
-                    pll.name()
-                );
-                let l = line(&tag, &r, d);
-                println!("{l}");
-                if d > limit(pll)
-                    || !r
-                        .stats
-                        .residual_carrier_share
-                        .is_some_and(|x| (x - 0.1).abs() <= 0.04)
-                {
-                    fails.push(l);
-                }
-            }
-        }
+    let medium = [(0.0, 1.0, PllSpeed::Medium), (0.0, -1.0, PllSpeed::Medium)];
+    let (f, lines) = cw_cases(109, &medium, &[false, true], true);
+    fails.extend(f);
+    let hard = [(0.0, 3.0, PllSpeed::Hard), (10.0, 3.0, PllSpeed::Hard)];
+    let (f, more) = cw_cases(109, &hard, &[false], false);
+    fails.extend(f);
+    for l in lines.iter().chain(&more) {
+        println!("{l}");
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// KNOWN LIMITATION (P-12; the same without a residual carrier): a residual carrier drifting
+/// ±3 Hz/s (Hard) next to a steady CW 60 Hz off at the noise's level, or any drift next to a
+/// CW 10 dB over the noise (40 % of the signal's power), is not followed: 8-PSK at 14 dB with
+/// 10 % in the carrier, 10 Hz off, seed 109, with and without the equalizer: 10…30 Hz off
+/// after 1.5 s (main: 8…40 Hz off, no AFC line). The AFC now takes the residual carrier's line
+/// (both tones removed) and the carrier is never the CW, but the decision-directed loop does
+/// not hold it: the CW at the noise's level halves the S/N (the running M2M4 S/N 8…10 dB,
+/// under 8-PSK's decision level of 11.9 dB, so Hard runs on its capped gain and slips under
+/// a 3 Hz/s drift), a CW 10 dB over the noise leaves the decisions unreliable (S/I 4 dB, the
+/// strong-tone limitation of P-12). A plain 8-PSK (no residual carrier) with the CW at 0 dB
+/// drifting +3 Hz/s is not followed either (40 Hz off, no AFC line); without the CW the same
+/// drifts are followed (`drift_cases`). A fix would need the CW cancelled before the loop.
+#[test]
+#[ignore = "KNOWN LIMITATION: a residual carrier drifting 3 Hz/s next to a CW at the noise's level, or next to a CW 10 dB over it, is not followed (decisions unreliable; same without a residual carrier)"]
+fn a_drifting_residual_carrier_next_to_a_cw() {
+    use p12t3_common::cw_cases;
+    let cases = [
+        (0.0, 3.0, PllSpeed::Hard),
+        (0.0, -3.0, PllSpeed::Hard),
+        (10.0, 3.0, PllSpeed::Hard),
+        (10.0, -3.0, PllSpeed::Hard),
+        (10.0, -1.0, PllSpeed::Medium),
+    ];
+    let (fails, lines) = cw_cases(109, &cases, &[false, true], true);
+    for l in &lines {
+        println!("{l}");
     }
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
@@ -316,7 +327,7 @@ fn bursts_run(df: fn(f64) -> f64, eq: bool) -> (f64, f64, String) {
 /// - steady 25 Hz off: both bursts followed within Hard's limit and the removal reported;
 /// - drifting +3 Hz/s from 10 Hz off: burst 1 followed within the limit (0.7 Hz; main 19.7 Hz
 ///   without the equalizer, no AFC line). Burst 2 after the gap is
-///   `bursts_after_a_gap_or_lead_in_with_a_residual_carrier` (BUG).
+///   `bursts_after_a_gap_or_lead_in_with_a_residual_carrier`.
 #[test]
 fn bursts_with_a_residual_carrier() {
     let mut fails = Vec::new();
@@ -335,22 +346,21 @@ fn bursts_with_a_residual_carrier() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
-/// BUG (P-12: "with the AFC on, a burst 10 dB over a noise lead-in or gap starts a new
-/// acquisition … with the AFC measuring the burst again"; the same on main baada8f, not a
-/// regression): an 8-PSK burst (14 dB) with 10 % of its power in a residual carrier is not
-/// re-measured by the AFC:
+/// P-12: "with the AFC on, a burst 10 dB over a noise lead-in or gap starts a new acquisition
+/// … with the AFC measuring the burst again". An 8-PSK burst (14 dB) with 10 % of its power in
+/// a residual carrier:
 /// - after a noise lead-in (steady 25 Hz off, noise 0…1.5 s, burst 1.5…5 s, noise 5…7 s,
-///   burst 7…11 s, Medium / Hard, no equalizer): never acquired, the tracked carrier stays at
-///   the entered one (25…30 Hz off over both bursts), `afc_offset_hz` = Some(0.0), not locked.
-///   The same record without the residual carrier is followed (AFC +24.99 Hz), and the same
-///   bursts with the carrier but no lead-in too (AFC +25.02 Hz);
+///   burst 7…11 s, Medium / Hard, no equalizer): followed (0.2…0.8 Hz). Before (main
+///   baada8f…f17193f) never acquired, 25…31 Hz off with `afc_offset_hz` = Some(0.0): the
+///   burst's check (`validate_afc`) compared the X^M lines on the received block, where the
+///   carrier has collapsed the burst's line, and kept the entered carrier;
 /// - after a gap, drifting +3 Hz/s (`bursts_run`, Hard, with and without the equalizer): burst 2
-///   restarts from the first AFC line (+10.28 Hz; the carrier is at +28 Hz by then) and is
-///   never pulled in: 30…31 Hz off.
+///   followed (0.6 / 3.8 Hz). Before 30…31 Hz off: the 2 s gap 14 dB under the burst was no
+///   rise for the fade guard, so the loop met burst 2 at the first AFC line (+10.28 Hz; the
+///   carrier is at +28 Hz by then); now the end of the drop has the AFC measure it again.
 ///
-/// Expected: each burst followed within the limit 1.2…1.5 s after its start.
+/// Each burst within the limit 1.2…1.5 s after its start.
 #[test]
-#[ignore = "BUG: a burst with a residual carrier after a noise lead-in / gap is not re-measured by the AFC (same on main)"]
 fn bursts_after_a_gap_or_lead_in_with_a_residual_carrier() {
     let mut rec = Rec::new(Mod::Psk8, 14.0, 11.0, 111);
     rec.resid = 0.1;
@@ -425,7 +435,7 @@ const DEEP: &[(f64, f64, f64)] = &[(3.0, 0.3, -12.0), (6.0, 0.5, -20.0)];
 /// fade and the removal reported (0.7…1.9 Hz). Medium (2 Hz/s is over its 1 Hz/s design drift)
 /// printed only: 2.9…3.0 Hz without the equalizer, 8 / 16 Hz with it shortly after the fade
 /// (the same on main). Hard without the equalizer after the deep fade:
-/// `fades_deep_with_a_drifting_residual_carrier` (BUG).
+/// `fades_deep_with_a_drifting_residual_carrier`.
 #[test]
 fn fades_with_a_drifting_residual_carrier() {
     let mut fails = Vec::new();
@@ -447,15 +457,13 @@ fn fades_with_a_drifting_residual_carrier() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
-/// BUG (the same on main baada8f, not a regression; probably the burst re-measure of
-/// `bursts_after_a_gap_or_lead_in_with_a_residual_carrier`): after the deep fade (0.5 s at
-/// −20 dB at 6 s) of the drifting residual-carrier 8-PSK of `faded`, Hard without the
-/// equalizer restarts from the first AFC line (+10.25 Hz; the carrier is at +22 Hz by then)
-/// and is not pulled in: 18.5 Hz off at the end, not locked, removed 0.016. With the equalizer
-/// the AFC re-measures (+25.2 Hz) and it follows within 1.8 Hz. Expected: within 6 Hz from 1 s
-/// after the fade.
+/// After the deep fade (0.5 s at −20 dB at 6 s) of the drifting residual-carrier 8-PSK of
+/// `faded`, Hard without the equalizer: within 6 Hz from 1 s after the fade (0.9 Hz). Before (main
+/// baada8f…f17193f) the loop, which lost the carrier in the fade, met the signal at the first
+/// AFC line (+10.25 Hz; the carrier is at +22 Hz by then) and ended 18.5 Hz off: the end of a
+/// fade the loop did not stay locked through now has the AFC measure the signal again, as
+/// after a gap (`bursts_after_a_gap_or_lead_in_with_a_residual_carrier`).
 #[test]
-#[ignore = "BUG: Hard loses a drifting residual carrier after a deep fade (same on main)"]
 fn fades_deep_with_a_drifting_residual_carrier() {
     let (d, l) = faded(DEEP, PllSpeed::Hard, false);
     println!("{l}");
@@ -613,7 +621,12 @@ const MAIN_GOLDEN: &[u64] = &[
     0xaad2d16c1e0e909f, // BPSK 30 Hz Medium eq false: final 1830.1352, MER 10.333, AFC Some(30.018485489737294), locked true, removed None
     0xb905bd6f75998ca3, // BPSK 30 Hz Hard eq true: final 1830.0605, MER 10.141, AFC Some(30.018485489737294), locked true, removed None
     0xf1060128a42df462, // QAM-16 Medium eq true: final 1804.9633, MER 19.880, AFC Some(4.992285679010353), locked true, removed None
-    0x97684dce1ce0aaa0, // 8-PSK bursts Fast eq false: final 1859.9862, MER 3.745, AFC Some(60.00098433426908), locked false, removed None
+    // The Fast burst run changed on purpose (P-12 follow-up, `SymbolSync::gap_ended`): during
+    // the 3 s gap 12 dB under the bursts the fade guard's reference crept down, so burst 2
+    // (60 Hz off) was no restart's rise and main's loop met it at its old carrier; the end of
+    // the drop now has the AFC measure it again. Over 9…12 s: 60.9 → 1.0 Hz off. Main's
+    // fingerprint: 0x97684dce1ce0aaa0 (final 1859.9862, AFC 60.00098).
+    0x67ca42520faaa218, // 8-PSK bursts Fast eq false: final 1859.9862, MER 3.745, AFC Some(60.002928565490265), locked false, removed None
     0x82b3037dd8c79a49, // 8-PSK bursts Hard eq true: final 1859.7385, MER 5.930, AFC Some(60.002928565490265), locked false, removed None
     0x9c3bdc35a9a67e6b, // 8-PSK preamble Medium eq false: final 1825.0531, MER 14.088, AFC Some(24.96933688022714), locked true, removed None
     0xc895ad3c7e6db4ef, // 8-PSK preamble Hard eq true: final 1825.0051, MER 13.942, AFC Some(24.96933688022714), locked true, removed None
@@ -632,7 +645,8 @@ fn print_golden_fingerprints() {
 /// Records without a residual carrier are demodulated exactly as on main: the same
 /// fingerprint for every golden run (the follow-ups change only what follows a residual
 /// carrier: the piecewise AFC pass runs only after the one-tone removal left no line, the
-/// display only adds a removed carrier back).
+/// display only adds a removed carrier back), but for the Fast burst run, whose gap now has
+/// the AFC measure burst 2 again (see `MAIN_GOLDEN`).
 #[test]
 fn records_without_a_residual_carrier_match_main() {
     let gs = goldens();
