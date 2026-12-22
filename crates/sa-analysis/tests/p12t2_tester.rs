@@ -119,7 +119,7 @@ fn a_preamble_then_a_carrier_dominated_psk_stays_uncleaned() {
 /// no equalizer) and QPSK at 8 dB 60 % 25 Hz off after 600 (Fast, no equalizer), seed 105.
 /// These were reported removed (0.399) when the preamble's release let the new mean of the
 /// 50…60 % carrier, which dips while its loop wanders, turn the removal on and never latch the
-/// carrier-dominated state again. Fixed: after a release the state latches again from 0.35,
+/// carrier-dominated state again. Fixed: after a release the state latches again from 0.25,
 /// the removal waits for the share to stay in its turn-on window for 512 symbols, and a
 /// removal that ends in the latched state is withdrawn from the report. The sweep is
 /// `slow_p12t2_residual_sweeps::slow_dominated_after_a_preamble`.
@@ -132,6 +132,44 @@ fn a_preamble_then_a_50_percent_carrier_is_cleaned() {
         (Mod::Qpsk, 8.0, 600, 0.6, 25.0, PllSpeed::Fast, false, 105),
     ]);
     lines.iter().for_each(|l| println!("{l}"));
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// A second unmodulated preamble late in a record whose residual carrier was removed for
+/// seconds keeps the report (it used to be withdrawn, as for a 50…60 % carrier that latches
+/// again after a release): 600 symbols of preamble at the start and 600 more at 7 s of an
+/// 8 s record, 10 % in the carrier, 25 Hz off; 8-PSK at 14 dB / QPSK at 10 dB, seed 101,
+/// Medium / Hard with and without the equalizer. The removal is reported with the carrier's
+/// share (within 0.04 of 0.1, not the late preamble's rising mean) and the carrier is
+/// followed over 3…7 s.
+#[test]
+fn a_late_second_preamble_keeps_the_report() {
+    let mut fails = Vec::new();
+    for (m, esn0) in [(Mod::Psk8, 14.0), (Mod::Qpsk, 10.0)] {
+        let mut syms = preamble_syms(m, 600, n_syms(8.0), 101);
+        let at = (7.0 * BR) as usize;
+        syms.iter_mut().skip(at).take(600).for_each(|s| *s = 0);
+        let mut rec = Rec::new(m, esn0, 8.0, 101);
+        rec.resid = 0.1;
+        rec.syms = Some(syms);
+        let s = rec.build(|_| Some(0.0), |_| 25.0);
+        for pll in [PllSpeed::Medium, PllSpeed::Hard] {
+            for eq in [false, true] {
+                let r = run(&s, m, pll, eq);
+                let share = r.stats.residual_carrier_share;
+                let d = dev(&r, 0, 3.0, 7.0, |_| 25.0);
+                let l = format!(
+                    "{} {esn0} dB {} eq {eq}: removed {share:?}, {d:.2} Hz off",
+                    m.name(),
+                    pll.name()
+                );
+                println!("{l}");
+                if share.is_none_or(|v| (v - 0.1).abs() > 0.04) || d > limit(pll) {
+                    fails.push(l);
+                }
+            }
+        }
+    }
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 

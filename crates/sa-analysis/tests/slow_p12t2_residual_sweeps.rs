@@ -166,7 +166,7 @@ fn slow_dominated_after_a_preamble() {
             for esn0 in [8.0, 10.0, 14.0] {
                 for pre in [600, 1200, 2500] {
                     for off in [0.0, 25.0] {
-                        for seed in [105] {
+                        for seed in [105, 106, 107, 108] {
                             for pll in PllSpeed::ALL {
                                 for eq in [false, true] {
                                     cases.push((m, esn0, pre, resid, off, pll, eq, seed));
