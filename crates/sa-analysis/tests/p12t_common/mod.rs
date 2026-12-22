@@ -513,3 +513,74 @@ pub fn data_mean_runs(
     }
     (fails, lines)
 }
+
+/// One carrier-dominated run: `(modulation, share of the power in the carrier, Es/N0 dB,
+/// seed, Hz off, PLL speed, equalizer)`.
+pub type DominatedRun = (Mod, f64, f64, u64, f64, PllSpeed, bool);
+
+/// Carrier-dominated PSKs (8 s; `gap`: no signal over `gap.0…gap.0 + gap.1` s): one line per
+/// run that reports a residual carrier removed (P-12 follow-up: a carrier-dominated PSK is
+/// not cleaned; the release of the carrier-dominated state after a preamble must not clean
+/// one either).
+pub fn dominated_removals(runs: &[DominatedRun], gap: Option<(f64, f64)>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cache: Option<((usize, u64, u64, u64, u64), Signal)> = None;
+    for &(m, resid, esn0, seed, off, pll, eq) in runs {
+        let key = (
+            m as usize,
+            resid.to_bits(),
+            esn0.to_bits(),
+            seed,
+            off.to_bits(),
+        );
+        if cache.as_ref().is_none_or(|c| c.0 != key) {
+            let mut rec = Rec::new(m, esn0, 8.0, seed);
+            rec.resid = resid;
+            let s = rec.build(
+                |t| match gap {
+                    Some((a, d)) if (a..a + d).contains(&t) => None,
+                    _ => Some(0.0),
+                },
+                |_| off,
+            );
+            cache = Some((key, s));
+        }
+        let s = &cache.as_ref().expect("built").1;
+        let r = run(s, m, pll, eq);
+        if let Some(sh) = r.stats.residual_carrier_share {
+            out.push(format!(
+                "{} {resid} {esn0} dB seed {seed} {off} Hz {} eq {eq}: removed {sh:.3}",
+                m.name(),
+                pll.name()
+            ));
+        }
+    }
+    out
+}
+
+/// One drifting residual-carrier run: `(share of the power in the carrier, Hz/s, seed,
+/// equalizer)` on 8-PSK at Es/N0 14 dB, 10 Hz off at the start, 10 s, Hard.
+pub type DriftRun = (f64, f64, u64, bool);
+
+/// The drifting residual-carrier runs: `(failures, lines)`; a run fails when the tracked
+/// carrier is more than Hard's 6 Hz off after 1.5 s.
+pub fn drift_sweep(runs: &[DriftRun]) -> (Vec<String>, Vec<String>) {
+    let (mut fails, mut lines) = (Vec::new(), Vec::new());
+    for &(resid, rate, seed, eq) in runs {
+        let df = move |t: f64| 10.0 + rate * t;
+        let mut rec = Rec::new(Mod::Psk8, 14.0, 10.0, seed);
+        rec.resid = resid;
+        let s = rec.build(|_| Some(0.0), df);
+        let r = run(&s, Mod::Psk8, PllSpeed::Hard, eq);
+        let d = dev(&r, 0, 1.5, 10.0, df);
+        let line = format!(
+            "8-PSK {resid} {rate:+} Hz/s seed {seed} eq {eq}: dev {d:.2}, AFC {:?}, removed {:?}",
+            r.stats.afc_offset_hz, r.stats.residual_carrier_share
+        );
+        if d > 6.0 {
+            fails.push(line.clone());
+        }
+        lines.push(line);
+    }
+    (fails, lines)
+}
