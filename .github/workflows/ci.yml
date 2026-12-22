@@ -90,9 +90,13 @@ jobs:
           - group: classifier B
             only: '^slow_k'
             skip: '^slow_(kt2_|k5t_)'
+          # The PhasePlane residual-carrier sweeps (slow_p12t*.rs).
+          - group: PhasePlane residual carrier
+            only: '^slow_p12t'
+            skip: ''
           - group: rest
             only: ''
-            skip: '^slow_(h4b_|h4q_|qam_hint|b2_|k)'
+            skip: '^slow_(h4b_|h4q_|qam_hint|b2_|k|p12t)'
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux system packages

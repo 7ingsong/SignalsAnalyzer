@@ -14,9 +14,11 @@
 //! - Run segment (a time selection): a segment with the carrier reports it, a segment after
 //!   the carrier vanished reports nothing.
 //! - QAM-16 with a residual carrier: never removed (QAM is excluded).
-//! - Known gap (`#[ignore]`): an unmodulated carrier preamble longer than the running mean
-//!   (> 512 symbols) latches the carrier-dominated state, so the residual carrier of the data
-//!   after it is never removed.
+//! - An unmodulated carrier preamble longer than the running mean (> 512 symbols): the
+//!   carrier-dominated state it sets is released after it, so the residual carrier of the
+//!   data is removed; a carrier-dominated PSK (60 % in the carrier) is still never cleaned.
+//! - 8-PSK with a residual carrier drifting 5 Hz/s: the AFC's piecewise tone removal.
+//! - With the equalizer the display keeps the residual carrier at its share.
 //!
 //! Records: `p12t_common::Rec` (8 kHz, RRC 0.35, 2400 Bd, carrier 1800 Hz, complex I/Q unless
 //! converted). Limits: P-12's 3 Hz (Slow / Medium) and 6 Hz (Fast / Hard) after the
@@ -26,7 +28,7 @@ mod ht_common;
 mod p12t_common;
 
 use ht_common::{Mod, demod, limit, params};
-use p12t_common::{BR, FC, Rec, SR, dev, run};
+use p12t_common::{BR, FC, Rec, SR, dev, dominated_removals, drift_sweep, run};
 use sa_analysis::phaseplane::{DemodResult, OffsetMode, PllSpeed};
 use sa_core::{Samples, Selection, Signal};
 
@@ -242,16 +244,36 @@ fn a_residual_carrier_on_a_drifting_carrier() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
-/// Limitation (as on main): 8-PSK at Es/N0 14 dB with 10 % in a residual carrier (5 % alike), 10 Hz
-/// off and drifting 5 Hz/s, Hard: the AFC takes no line (neither the X^8 line nor the one
-/// found with the strongest plain-spectrum line removed: both smear over the 2048-symbol
-/// block), the loop never pulls in and ends ≈ 60 Hz off, not locked (main the same, 59…62 Hz;
-/// without the residual carrier both follow within 0.9 Hz). Expected once handled: within
-/// Hard's limit after 1.5 s and the carrier removed.
+/// 8-PSK at Es/N0 14 dB with 10 % in a residual carrier, 10 Hz off and drifting +5 Hz/s
+/// (seeds 47 / 49 / 50) and −5 Hz/s (seeds 48 / 49, which main follows only because the
+/// carrier crosses the entered one at 2 s), Hard, with and without the equalizer: within
+/// Hard's limit after 1.5 s and the carrier removed. +5 Hz/s used to get no AFC line (the
+/// tone removed from the AFC's block as one tone over its 2048 symbols, 4.3 Hz of drift, was
+/// left nearly as strong over the X^8 block), so the loop never pulled in and ended ≈ 60 Hz
+/// off; the AFC now tries again with the tone followed piecewise (256-symbol chunks), the
+/// removal may turn on after 128 symbols, the re-check takes such a line after a loss, and
+/// a blind equalizer's convergence keeps the capped gain. The full sweep (5…15 %, −5…+6 Hz/s,
+/// seeds 47…51) is in `slow_p12t_residual_followups.rs`.
 #[test]
-#[ignore = "limitation (as on main): 8-PSK with a residual carrier drifting 5 Hz/s gets no AFC line and is not followed (≈ 60 Hz off)"]
 fn a_residual_carrier_on_a_fast_drift_on_8psk() {
-    let fails = drift_runs(&[(Mod::Psk8, 14.0, 5.0, &[PllSpeed::Hard][..])]);
+    let mut runs = Vec::new();
+    for (rate, seeds) in [(5.0, &[47, 49, 50][..]), (-5.0, &[48, 49][..])] {
+        for &seed in seeds {
+            for eq in [false, true] {
+                runs.push((0.1, rate, seed, eq));
+            }
+        }
+    }
+    let (mut fails, lines) = drift_sweep(&runs);
+    for l in &lines {
+        println!("{l}");
+    }
+    fails.extend(
+        lines
+            .iter()
+            .filter(|l| l.ends_with("removed None"))
+            .map(|l| format!("not removed: {l}")),
+    );
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
@@ -260,8 +282,10 @@ fn a_residual_carrier_on_a_fast_drift_on_8psk() {
 /// within the speed's limit after its first 1.5 s (with AutoReset the loops, the AFC and
 /// the running mean start over on pass 2; without it they go on), the carrier is reported
 /// removed at the end, and without the equalizer both passes' displayed symbols still carry
-/// the carrier (raw display: their mean holds 5…20 % of their power; with the equalizer the
-/// display is its output, whose taps can partly notch the carrier: printed only).
+/// the carrier (raw display: their mean holds 5…20 % of their power; with the equalizer
+/// printed only: Hard's loop slips by multiples of 2π/8 at ≈ 3.8 s, the carrier turns with
+/// the display by ≈ 100°, so the mean over the pass drops to ≈ 0.03 although each stretch
+/// between the slips holds ≈ 0.1 — see `the_equalizer_display_keeps_the_residual_carrier`).
 #[test]
 fn non_stop_two_passes_with_a_residual_carrier() {
     let df = |_: f64| 25.0;
@@ -356,15 +380,14 @@ fn qam_with_a_residual_carrier_is_never_cleaned() {
     }
 }
 
-/// Known gap (reviewer's note on 4859da2): an unmodulated carrier preamble longer than the
-/// running mean's 512 symbols (here 0.5 s = 1200 symbols of symbol 0) puts the whole signal
-/// into the mean (share ≈ 1 > 40 %), which latches `dominated` until the loops are reset, so
-/// the 10 % residual carrier of the 8-PSK data after it is never removed (as before the
-/// removal: the bent points make the decisions unreliable). Expected once fixed: the carrier
+/// Reviewer's note on 4859da2: an unmodulated carrier preamble longer than the running
+/// mean's 512 symbols (here 0.5 s = 1200 symbols of symbol 0) puts the whole signal into the
+/// mean (share ≈ 1 > 40 %), which sets the carrier-dominated state; it used to stay latched
+/// until the loops were reset, so the 10 % residual carrier of the 8-PSK data after it was
+/// never removed. Now released once the share stays under 0.15 for 1024 symbols: the carrier
 /// is removed after the preamble (share within 0.04 of 0.10) and the tracked carrier is within
 /// the speed's limit over 2…8 s, Medium / Hard, with and without the equalizer.
 #[test]
-#[ignore = "known gap: an unmodulated carrier preamble > 512 symbols latches `dominated`, the residual carrier after it is never removed"]
 fn a_carrier_preamble_does_not_block_the_removal_after_it() {
     let n = (8.0 * BR) as usize + 10;
     let pre = (0.5 * BR) as usize;
@@ -393,6 +416,72 @@ fn a_carrier_preamble_does_not_block_the_removal_after_it() {
             let share = r.stats.residual_carrier_share;
             if d > limit(pll) || !share.is_some_and(|s| (s - 0.1).abs() <= 0.04) {
                 fails.push(line(&tag, &r, d));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// The release of the carrier-dominated state after a preamble does not clean a
+/// carrier-dominated PSK (reduced set; the sweep is in `slow_p12t_residual_followups.rs`):
+/// QPSK at Es/N0 10 dB with 60 % of its power in the carrier, on the carrier and 25 Hz off,
+/// every speed, with and without the equalizer; QPSK 50 % at 10 dB on the carrier and 60 % at
+/// 6 dB (seeds 57 / 58), Hard without the equalizer; QPSK 60 % at 10 dB 25 Hz off with a
+/// 1 s gap at 3 s, Slow without the equalizer (8 s each): no removal is reported. The last
+/// three were cleaned when the release did not require the state to look like a preamble
+/// (their share dips under 0.15 while the loop wanders or in the gap).
+#[test]
+fn a_carrier_dominated_psk_stays_uncleaned() {
+    let mut runs = Vec::new();
+    for off in [0.0, 25.0] {
+        for pll in PllSpeed::ALL {
+            for eq in [false, true] {
+                runs.push((Mod::Qpsk, 0.6, 10.0, 57, off, pll, eq));
+            }
+        }
+    }
+    runs.push((Mod::Qpsk, 0.5, 10.0, 57, 0.0, PllSpeed::Hard, false));
+    runs.push((Mod::Qpsk, 0.6, 6.0, 58, 0.0, PllSpeed::Hard, false));
+    let mut fails = dominated_removals(&runs, None);
+    fails.extend(dominated_removals(
+        &[(Mod::Qpsk, 0.6, 10.0, 57, 25.0, PllSpeed::Slow, false)],
+        Some((3.0, 1.0)),
+    ));
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// With the equalizer the displayed symbols keep the residual carrier at its share of the
+/// received power: 8-PSK at Es/N0 14 dB with 10 % in the carrier, 25 Hz off, 6 s, Medium /
+/// Hard: every block of 600 stored symbols
+/// from 0.75 s on holds 6…20 % of its power in its mean. The display used to be the taps
+/// applied to the raw strobes: taps that adapted before the removal turned on had notched
+/// the carrier and relearnt it only over thousands of symbols (Hard: 0.041 / 0.050 over
+/// 0.75…1 s, 0.07…0.08 until ≈ 1.5 s); now the removed carrier is added back to the output
+/// by the gain the equalizer gives the data (Hard 0.086 / 0.100 there). Seeds 50 / 51 are
+/// chosen because Hard's loop does not slip on them after the acquisition: on seed 49 it
+/// slips by multiples of 2π/8 at ≈ 3.8 s and the displayed carrier turns with the
+/// constellation, so the blocks across the slip hold 0.03…0.05 (the display follows the
+/// loop's phase, as in SA; a slip correction from the residual carrier is not done).
+#[test]
+fn the_equalizer_display_keeps_the_residual_carrier() {
+    let df = |_: f64| 25.0;
+    let mut fails = Vec::new();
+    for seed in [50, 51] {
+        let mut rec = Rec::new(Mod::Psk8, 14.0, 6.0, seed);
+        rec.resid = 0.1;
+        let s = rec.build(|_| Some(0.0), df);
+        for pll in [PllSpeed::Medium, PllSpeed::Hard] {
+            let r = run(&s, Mod::Psk8, pll, true);
+            let tag = format!("seed {seed} {}", pll.name());
+            println!("{}", line(&tag, &r, dev(&r, 0, 1.5, 6.0, df)));
+            let from = (0.75 * BR) as usize;
+            let mut a = from;
+            while a + 600 <= r.symbols.len() {
+                let sh = shown_share(&r, a, a + 600);
+                if !(0.06..0.2).contains(&sh) {
+                    fails.push(format!("{tag}: symbols {a}…{}: shown {sh:.3}", a + 600));
+                }
+                a += 600;
             }
         }
     }

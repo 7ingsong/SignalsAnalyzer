@@ -3159,7 +3159,12 @@ impl PhasePlaneWin {
                         .inner_margin(egui::Margin::symmetric(6, 1))
                         .show(ui, |ui| {
                             ui.set_min_width(w);
-                            ui.label(RichText::new(t).monospace().size(11.0));
+                            // Not selectable: a selectable label takes the hover from the
+                            // bar, so the details would not show over the texts (U-36).
+                            ui.add(
+                                egui::Label::new(RichText::new(t).monospace().size(11.0))
+                                    .selectable(false),
+                            );
                         });
                 };
                 field(ui, f, 200.0);
@@ -3479,6 +3484,8 @@ mod ht_tester_tests;
 mod isd_e_tests;
 #[cfg(test)]
 mod p11x_tester_tests;
+#[cfg(test)]
+mod p12t2_tester_tests;
 #[cfg(test)]
 mod p12t_pll_tests;
 #[cfg(test)]

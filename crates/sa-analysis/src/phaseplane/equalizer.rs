@@ -338,6 +338,9 @@ pub(crate) struct EqTap {
     pub real: bool,
     /// Taken during a fade or an impulse ([`FadeGuard`]): no adaptation while it is in the line.
     pub faded: bool,
+    /// An M-PSK's residual carrier removed from `x` (gain-normalized, not derotated; 0 when
+    /// none was removed): the display adds it back (P-12 follow-up).
+    pub resid: C64,
 }
 
 /// Streaming equalizer state (see the module docs).

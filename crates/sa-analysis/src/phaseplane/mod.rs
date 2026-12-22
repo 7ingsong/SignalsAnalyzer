@@ -120,7 +120,12 @@
 //! the equalizer's input) before the decisions (QPSK and 8-PSK; a BPSK's points are bent
 //! too little to matter and its loop follows the carrier as a pilot) while it holds
 //! [`RESIDUAL_ON_SHARE`]…[`RESIDUAL_ON_MAX_SHARE`] of their power (stays
-//! on up to [`RESIDUAL_MAX_SHARE`]; never once the signal was carrier-dominated) and is
+//! on up to [`RESIDUAL_MAX_SHARE`]; not while the signal is carrier-dominated, a state left
+//! only when it looked like an unmodulated preamble, a 128-symbol mean over
+//! [`RESIDUAL_PREAMBLE_SHARE`], and then stayed [`RESIDUAL_RELEASE_SYMBOLS`] under
+//! [`RESIDUAL_RELEASE_SHARE`]; after such a release it latches again from
+//! [`RESIDUAL_RELATCH_SHARE`], so a residual carrier over ≈ 15 % after a long preamble stays
+//! uncleaned, as on main) and is
 //! confirmed as a carrier, not a mean of the data (by the decisions, [`RESIDUAL_DD_SHARE`],
 //! with the modulus test as a veto, [`RESIDUAL_VAR_VETO`]; with the equalizer by the modulus
 //! test, [`RESIDUAL_VAR_ON`]) (`ResidualMean`). The stored symbols and the trajectory stay as
@@ -697,6 +702,11 @@ pub const AFC_RECHECK_CW_RATIO: f64 = 0.5;
 /// (`SymbolSync::measure_afc`; 8-PSK with 7 % or more of its power in the carrier has no
 /// X^8 line, with 5 % it still has).
 pub const AFC_RESIDUAL_MIN_SHARE: f64 = 0.02;
+/// Symbols per chunk of the piecewise removal of a drifting residual carrier, tried when the
+/// removal of one tone over the AFC's block leaves no line (`SymbolSync::measure_afc`):
+/// short enough that a drift of 5 Hz/s moves the carrier by 0.5 Hz within a chunk at
+/// 2400 Bd, long enough for the tone to stand out (bin Br/256).
+pub const AFC_RESIDUAL_CHUNK: usize = 256;
 /// Symbols after an equalizer (re)start or a new acquisition for which the acquisition keeps
 /// the full integral gain while the equalizer is blind (CMA), without an AFC line: the CMA's
 /// warm-up and its shortest stretch in a mode (`SymbolSync::carrier_ki`).
@@ -999,6 +1009,46 @@ fn remove_tone(block: &[Complex32], sr: f64, f: f64, a: C64) -> Vec<Complex32> {
             x - Complex32::new(t.re as f32, t.im as f32)
         })
         .collect()
+}
+
+/// `x` with a drifting tone near `f` Hz removed piecewise over its first `span` samples, in
+/// chunks of `chunk` samples (the last one takes the remainder): per chunk its frequency by
+/// Measurement of Freq within ±2 of the chunk's bins of the previous chunk's (the first:
+/// of `f`) and its amplitude there, subtracted from the chunk. The rest of `x` is kept.
+/// Returns the cleaned samples and the tone's mean frequency over the first `first` samples
+/// (the chunks within them); `None` when a chunk has no tone.
+fn remove_tone_tracked(
+    x: &[Complex32],
+    sr: f64,
+    f: f64,
+    span: usize,
+    chunk: usize,
+    first: usize,
+) -> Option<(Vec<Complex32>, f64)> {
+    let span = span.min(x.len());
+    if chunk < 64 || span < chunk {
+        return None;
+    }
+    let mut out = x.to_vec();
+    let n = span / chunk;
+    let (mut fk, mut sum, mut cnt) = (f, 0.0, 0usize);
+    for k in 0..n {
+        let a0 = k * chunk;
+        let b0 = if k + 1 == n { span } else { a0 + chunk };
+        let c = &x[a0..b0];
+        let bin = sr / c.len() as f64;
+        let cs: Samples = c.to_vec().into();
+        fk = sa_dsp::measure::tone(&cs, sr, fk - 2.0 * bin, fk + 2.0 * bin)?.freq;
+        let a = dtft(c, sr, fk);
+        for (o, v) in out[a0..b0].iter_mut().zip(remove_tone(c, sr, fk, a)) {
+            *o = v;
+        }
+        if a0 < first {
+            sum += fk;
+            cnt += 1;
+        }
+    }
+    Some((out, sum / cnt.max(1) as f64))
 }
 
 /// `Σ w[i]·e^{−j2πfi/sr} / n`.
@@ -1651,6 +1701,10 @@ impl Ema {
 /// Symbols of the running mean of the derotated symbols that estimates an M-PSK's residual
 /// carrier ([`ResidualMean`]).
 pub const RESIDUAL_SYMBOLS: f64 = 512.0;
+/// Symbols of the mean before the removal may turn on when the AFC found the residual
+/// carrier by the piecewise removal of a drifting one ([`ResidualMean`]): the mean of 128
+/// symbols of a PSK without one holds ≈ 0.008 of their power, under [`RESIDUAL_ON_SHARE`].
+pub const RESIDUAL_PRIOR_SYMBOLS: usize = 128;
 /// The residual carrier is removed before the decisions from this share of the derotated
 /// symbols' power in their running mean (off again under half of it; never on a BPSK). The mean of 512
 /// symbols of a PSK without one holds ≈ 0.001 of their power (exceeding 0.03: e^−30).
@@ -1687,6 +1741,37 @@ pub const RESIDUAL_VAR_VETO: f64 = 1.0;
 /// 60 % of the signal in the carrier reads 0.18…0.5). A carrier of up to about a third of
 /// the signal's power is removed (BPSK at 10 dB with 15 %: 0.14).
 pub const RESIDUAL_ON_MAX_SHARE: f64 = 0.3;
+/// A carrier-dominated state ([`RESIDUAL_MAX_SHARE`]) that looked like an unmodulated
+/// preamble (the share once over [`RESIDUAL_PREAMBLE_SHARE`]) is released when the share stays
+/// under this for [`RESIDUAL_RELEASE_SYMBOLS`] symbols in a row: the preamble (symbol 0 for
+/// more than the window) is over. Half of [`RESIDUAL_ON_MAX_SHARE`]; a residual carrier up to
+/// ≈ 15 % of the signal's power reads under it.
+pub const RESIDUAL_RELEASE_SHARE: f64 = 0.15;
+/// The share of the symbols' power in the mean of [`RESIDUAL_PREAMBLE_SYMBOLS`] symbols over
+/// which a carrier-dominated state is an unmodulated preamble's, which
+/// [`RESIDUAL_RELEASE_SHARE`] may release: a preamble of symbol 0 reads 1/(1 + N/S) (0.96 at
+/// Es/N0 14 dB, 0.8 at 6 dB), a PSK with a carrier of a share `c` of its power at most `c`
+/// (60 %: 0.6). Without it a carrier-dominated PSK, whose share dips under 0.15 while its loop
+/// wanders, was released and cleaned (QPSK / 8-PSK with 50…60 % at 6…14 dB, 24 of 1280 runs).
+pub const RESIDUAL_PREAMBLE_SHARE: f64 = 0.8;
+/// Symbols of the short running mean whose share marks a preamble
+/// ([`RESIDUAL_PREAMBLE_SHARE`]): a preamble shorter than the 512-symbol window still fills
+/// it (one of 256…430 symbols puts the long mean's share at 0.45…0.7 only, which latched the
+/// carrier-dominated state for good). Its noise share is ≈ 1/128 of the power.
+pub const RESIDUAL_PREAMBLE_SYMBOLS: f64 = 128.0;
+/// After a preamble's release the carrier-dominated state latches again from this share
+/// (instead of [`RESIDUAL_MAX_SHARE`]): a 50…60 % carrier after a preamble read 0.399 with its
+/// new mean and stayed cleaned (22 of 576 runs) where without the preamble it latched on a
+/// fluctuation over 0.4; with a latch at 0.35 some settled at 0.32 and were still cleaned
+/// (2 of 1152). Under [`RESIDUAL_ON_MAX_SHARE`] at no cost: the release needs the share under
+/// [`RESIDUAL_RELEASE_SHARE`] for [`RESIDUAL_RELEASE_SYMBOLS`], so a residual carrier released
+/// after a preamble holds at most ≈ 15 % of the power (one over that stays uncleaned after a
+/// long preamble, by design, as on main). The removal also waits for the share to settle in
+/// its turn-on window (`ResidualMean::released`).
+pub const RESIDUAL_RELATCH_SHARE: f64 = 0.25;
+/// See [`RESIDUAL_RELEASE_SHARE`]: twice the running mean's window, so the mean holds only
+/// the symbols after the preamble.
+pub const RESIDUAL_RELEASE_SYMBOLS: usize = 1024;
 
 /// Running estimate of an M-PSK's residual (unsuppressed) carrier in the derotated symbols
 /// (P-12 follow-up): while the carrier loop tracks, the carrier is a constant point `μ`
@@ -1733,10 +1818,41 @@ struct ResidualMean {
     /// The removal was on at some point (since the last reset of the loops).
     seen: bool,
     /// The mean held more than [`RESIDUAL_MAX_SHARE`] at some point since the last reset of
-    /// the loops: a carrier-dominated signal, never cleaned.
+    /// the loops: a carrier-dominated signal, not cleaned until the share stays under
+    /// [`RESIDUAL_RELEASE_SHARE`] for [`RESIDUAL_RELEASE_SYMBOLS`] (an unmodulated preamble
+    /// that is over).
     dominated: bool,
+    /// Symbols in a row under [`RESIDUAL_RELEASE_SHARE`] while `dominated`.
+    below: usize,
+    /// Running mean over [`RESIDUAL_PREAMBLE_SYMBOLS`] (the plain mean until then).
+    fast: C64,
+    /// The largest share of the symbols' power in `fast` (from [`RESIDUAL_PREAMBLE_SYMBOLS`]
+    /// symbols on) since the last reset or release (see [`RESIDUAL_PREAMBLE_SHARE`]).
+    peak: f64,
+    /// A preamble's carrier-dominated state was released since the last reset of the loops:
+    /// the state latches again from [`RESIDUAL_RELATCH_SHARE`], and the removal turns on only
+    /// once the share has stayed in its turn-on window ([`RESIDUAL_ON_SHARE`] …
+    /// [`RESIDUAL_ON_MAX_SHARE`]) for [`RESIDUAL_SYMBOLS`] symbols in a row (`settled`): a
+    /// 50…60 % carrier's new mean dips into it while its loop wanders, turned the removal on
+    /// and was reported removed (0.35…0.4) before it latched again.
+    released: bool,
+    /// Symbols in a row with the share in the turn-on window (see `released`).
+    settled: usize,
+    /// `(seen, share_on)` at the preamble's release: a removal after it that ends in the
+    /// carrier-dominated state again (a 50…60 % carrier whose loop wandered, so its new mean
+    /// read in the turn-on window for a while) is withdrawn from the report.
+    before_release: (bool, Option<f64>),
+    /// The `(seen, share_on)` withdrawn by the last latch after a release, restored when that
+    /// latch turns out to be a preamble's again (the short mean's share over
+    /// [`RESIDUAL_PREAMBLE_SHARE`] while latched): a second preamble late in a record with a
+    /// residual carrier, removed for seconds before it, keeps its report.
+    withdrawn: Option<(bool, Option<f64>)>,
     /// The carrier's share of the symbols' power the last time the removal was on.
     share_on: Option<f64>,
+    /// Symbols of the mean before the removal may turn on: [`RESIDUAL_SYMBOLS`], or
+    /// [`RESIDUAL_PRIOR_SYMBOLS`] after the AFC found the residual carrier
+    /// ([`Self::found_by_afc`]).
+    warm_at: usize,
 }
 
 impl ResidualMean {
@@ -1765,6 +1881,7 @@ impl ResidualMean {
         let k = self.k();
         let v = C64::new(f64::from(z.re), f64::from(z.im));
         self.mean += (v - self.mean) * k;
+        self.fast += (v - self.fast) / ((self.n + 1) as f64).min(RESIDUAL_PREAMBLE_SYMBOLS);
         let (r2, d2) = (v.norm_sqr(), (v - self.mean).norm_sqr());
         self.m2 += (r2 - self.m2) * k;
         self.m4 += (r2 * r2 - self.m4) * k;
@@ -1786,11 +1903,60 @@ impl ResidualMean {
                 0.0
             }
         };
-        let (sm, sd) = (share(self.mean), share(self.dd));
+        let (sm, sd, sf) = (share(self.mean), share(self.dd), share(self.fast));
         let (var_z, var_d) = (self.m4 - self.m2 * self.m2, self.c4 - self.c2 * self.c2);
         let modulus = |max: f64| var_z > 0.0 && var_d < max * var_z;
-        let warm = self.n as f64 >= RESIDUAL_SYMBOLS;
-        self.dominated |= warm && sm > RESIDUAL_MAX_SHARE;
+        let warm = self.n >= self.warm_at();
+        if self.n as f64 >= RESIDUAL_PREAMBLE_SYMBOLS {
+            self.peak = self.peak.max(sf);
+        }
+        // After a preamble's release: symbols in a row with the share in the turn-on window.
+        self.settled = if (self.on_share..=RESIDUAL_ON_MAX_SHARE).contains(&sm) {
+            self.settled + 1
+        } else {
+            0
+        };
+        if self.dominated
+            && self.peak > RESIDUAL_PREAMBLE_SHARE
+            && let Some(w) = self.withdrawn.take()
+        {
+            (self.seen, self.share_on) = w;
+        }
+        let latch = if self.released {
+            RESIDUAL_RELATCH_SHARE
+        } else {
+            RESIDUAL_MAX_SHARE
+        };
+        if warm && sm > latch {
+            if self.released && !self.dominated {
+                // Withdrawn for now; decided while latched (see `withdrawn`).
+                self.withdrawn = Some((self.seen, self.share_on));
+                (self.seen, self.share_on) = self.before_release;
+            }
+            self.dominated = true;
+            self.below = 0;
+        } else if self.dominated && warm && self.peak > RESIDUAL_PREAMBLE_SHARE {
+            // An unmodulated preamble longer than the window is no carrier-dominated
+            // signal: once its mean has gone for good, the data after it are judged again,
+            // from a new mean (the plain mean of the data, without the preamble's tail).
+            self.below = if sm < RESIDUAL_RELEASE_SHARE {
+                self.below + 1
+            } else {
+                0
+            };
+            if self.below >= RESIDUAL_RELEASE_SYMBOLS {
+                *self = ResidualMean {
+                    seen: self.seen,
+                    released: true,
+                    before_release: (self.seen, self.share_on),
+                    share_on: self.share_on,
+                    on_share: self.on_share,
+                    warm_at: self.warm_at,
+                    ..ResidualMean::new(self.modulus, 2)
+                };
+                return;
+            }
+        }
         self.on = warm
             && !self.dominated
             && if self.on {
@@ -1807,6 +1973,9 @@ impl ResidualMean {
             } else {
                 sm >= self.on_share
                     && sm <= RESIDUAL_ON_MAX_SHARE
+                    // After a release, also after a modulus-veto drop-out or a `restart()`
+                    // (both keep `released`; `restart()` zeroes `settled`).
+                    && (!self.released || self.settled >= RESIDUAL_SYMBOLS as usize)
                     && if self.modulus {
                         modulus(RESIDUAL_VAR_ON)
                     } else {
@@ -1815,8 +1984,29 @@ impl ResidualMean {
             };
         if self.on {
             self.seen = true;
-            self.share_on = Some(sm);
+            // After a release, not while the short mean is over the latch: a second preamble
+            // starting (the long mean rising towards the latch) would be reported as the
+            // carrier's share.
+            if !(self.released && sf > RESIDUAL_RELATCH_SHARE) || self.share_on.is_none() {
+                self.share_on = Some(sm);
+            }
         }
+    }
+
+    fn warm_at(&self) -> usize {
+        if self.warm_at == 0 {
+            RESIDUAL_SYMBOLS as usize
+        } else {
+            self.warm_at
+        }
+    }
+
+    /// The AFC found the residual carrier (and set the loops from it): the removal may turn
+    /// on after [`RESIDUAL_PRIOR_SYMBOLS`], before a drifting carrier turns the mean away
+    /// from the loop's start (8-PSK with 10 %, −5 Hz/s: 0.7 Hz off after 512 symbols, the
+    /// mean turning, never locked).
+    fn found_by_afc(&mut self) {
+        self.warm_at = RESIDUAL_PRIOR_SYMBOLS;
     }
 
     /// The residual carrier being removed, if any.
@@ -1826,11 +2016,17 @@ impl ResidualMean {
     }
 
     /// Start over (the carrier's phase or frequency jumped: the mean would be at the wrong
-    /// phase), keeping what was seen.
+    /// phase), keeping what was seen. `warm_at` goes back to [`RESIDUAL_SYMBOLS`]: the AFC
+    /// path that set the loops from a drifting residual carrier sets it again
+    /// ([`Self::found_by_afc`], right after this restart in `SymbolSync::run_afc`).
     fn restart(&mut self) {
         *self = ResidualMean {
             seen: self.seen,
             dominated: self.dominated,
+            peak: self.peak,
+            released: self.released,
+            before_release: self.before_release,
+            withdrawn: self.withdrawn,
             share_on: self.share_on,
             on_share: self.on_share,
             ..ResidualMean::new(self.modulus, 2)
@@ -1969,6 +2165,14 @@ pub struct SymbolSync {
     ac_s: Ema,
     /// An M-PSK's residual carrier in the derotated symbols (removed before the decisions).
     resid: ResidualMean,
+    /// With the equalizer: running means of `â·conj(u)` and `|u|²` (`u` the derotated input at
+    /// the main tap, the residual carrier removed) and their count — the complex gain from
+    /// the equalizer's input to its output that the data see, by which the removed residual
+    /// carrier is added back to the displayed symbol ([`Self::eq_emit`]). The least-squares
+    /// gain `E[â·u*]/E|u|²` includes the noise in `|u|²`, so it is short of the data's by
+    /// ≈ S/N/(1 + S/N) (0.96 at 14 dB): the shown carrier is that much smaller. Started over
+    /// with the loops, new taps (the equalizer's generation) and an AFC line.
+    resid_gain: (C64, f64, usize),
     /// Output symbols.
     pub symbols: Vec<Symbol>,
     /// Trajectory points (TRAJ_PTS per symbol).
@@ -2006,6 +2210,9 @@ pub struct SymbolSync {
     /// The AFC took a line of the X^M spectrum since the last reset (task H): the carrier is
     /// known as with an entered carrier range ([`Self::carrier_known`]).
     afc_line: bool,
+    /// The AFC's last line came from the piecewise removal of a drifting residual carrier
+    /// ([`remove_tone_tracked`]): it sets the carrier, not a known one.
+    afc_tracked: bool,
     /// Wide (RRC-free) front-end of the same input for the AFC's cyclic carrier check
     /// ([`cyclic`]; the matched filter centred on the entered carrier cuts the band edge the
     /// check needs). `None`: the buffer is already wide (RRC off), or no input is attached.
@@ -2107,6 +2314,7 @@ impl SymbolSync {
             ac_mean: (Ema::new(256.0), Ema::new(256.0)),
             ac_s: Ema::new(256.0),
             resid: ResidualMean::new(eq.is_some(), p.constellation().order()),
+            resid_gain: Default::default(),
             symbols: Vec::new(),
             trajectory: Vec::new(),
             halves: None,
@@ -2125,6 +2333,7 @@ impl SymbolSync {
             eq,
             eq_out: 0,
             afc_line: false,
+            afc_tracked: false,
             wide: None,
             afc_abs: 0,
             eq_fit: equalizer::EqFit::default(),
@@ -2204,7 +2413,9 @@ impl SymbolSync {
         self.locked_once = false;
         self.acq_from = self.count;
         self.uncap();
-        // The AFC runs again: until it takes a line the carrier is not known.
+        // The AFC runs again: until it takes a line the carrier is not known (nor from the
+        // piecewise removal of a drifting residual carrier, which `carrier_ki` reads).
+        self.afc_tracked = false;
         if std::mem::take(&mut self.afc_line) {
             self.carrier_gains();
         }
@@ -2215,6 +2426,7 @@ impl SymbolSync {
         self.ac_mean = (Ema::new(256.0), Ema::new(256.0));
         self.ac_s = Ema::new(256.0);
         self.resid = ResidualMean::new(self.eq.is_some(), self.c.order());
+        self.resid_gain = Default::default();
         if let Some(e) = &mut self.eq {
             e.reset();
         }
@@ -2404,7 +2616,11 @@ impl SymbolSync {
             // not at all with the cap from the start, also with the design gain down to `B`
             // under the level). A longer blind stretch (a poor signal the CMA cannot open)
             // gets the schedule, so its pull-in does not wander either.
-            if self.eq.as_ref().is_some_and(|e| e.mode() == EqMode::Cma)
+            // Not from a line of a drifting residual carrier ([`Self::afc_tracked`]): its
+            // carrier is measured, and the full gain from it wandered 13…25 Hz off within
+            // 0.2 s (8-PSK with 7…10 % at −5 Hz/s, Hard).
+            if !self.afc_tracked
+                && self.eq.as_ref().is_some_and(|e| e.mode() == EqMode::Cma)
                 && self.count < self.acq_from.max(self.eq_gen.1) + PLL_CMA_FULL_GAIN
             {
                 return ki;
@@ -2617,10 +2833,14 @@ impl SymbolSync {
         if self.afc_took {
             // The carrier's phase and frequency jumped: the residual carrier's mean starts over.
             self.resid.restart();
+            self.resid_gain = Default::default();
+            if self.afc_tracked {
+                self.resid.found_by_afc();
+            }
         }
         if self.afc_offset.is_none() {
             self.afc_offset = before.2;
-        } else if !self.afc_line && !self.c.kind().is_qam() {
+        } else if !self.afc_line && !self.c.kind().is_qam() && !self.afc_tracked {
             // Task H: a measured carrier is a known one (M-PSK; QAM as before).
             self.afc_line = true;
             self.carrier_gains();
@@ -2648,6 +2868,7 @@ impl SymbolSync {
     /// band does not, and a tone alone leaves no line. Nothing changes where the first
     /// measurement takes a line or no strong tone is found.
     fn measure_afc(&mut self) {
+        self.afc_tracked = false;
         self.measure_afc_line();
         if self.afc_offset.is_some() || self.c.kind().is_qam() {
             return;
@@ -2665,6 +2886,33 @@ impl SymbolSync {
             self.afc_offset = None;
             (self.omega, self.theta, self.afc_res) = saved;
         }
+        if self.afc_offset.is_some() {
+            return;
+        }
+        // A drifting carrier (8-PSK with 10 %, 5 Hz/s: 4.3 Hz over the block) is not removed
+        // by one tone over the block: a carrier 1.7 Hz off over the first 512 symbols is left
+        // as strong as it was. Again with the tone followed piecewise
+        // ([`remove_tone_tracked`]); the line must be the carrier of the first chunks (the
+        // X^M block's).
+        let Some((clean, f_first)) = remove_tone_tracked(
+            &self.buf,
+            self.out_rate,
+            f,
+            (AFC_COARSE_SYMBOLS as f64 * self.sps) as usize,
+            (AFC_RESIDUAL_CHUNK as f64 * self.sps) as usize,
+            (AFC_SYMBOLS as f64 * self.sps) as usize,
+        ) else {
+            return;
+        };
+        let full = std::mem::replace(&mut self.buf, clean);
+        self.measure_afc_line();
+        self.buf = full;
+        let tol = AFC_REFINE_BINS * self.afc_res.max(self.out_rate / self.buf.len() as f64);
+        if self.afc_offset.is_some_and(|df| (df - f_first).abs() > tol) {
+            self.afc_offset = None;
+            (self.omega, self.theta, self.afc_res) = saved;
+        }
+        self.afc_tracked = self.afc_offset.is_some();
     }
 
     /// A residual carrier of an M-PSK on the AFC's block (its first
@@ -3211,6 +3459,27 @@ impl SymbolSync {
         if (new - cur).abs() <= AFC_RECHECK_NEAR_BINS * res {
             return restore(self);
         }
+        // A line of the piecewise removal of a drifting residual carrier
+        // ([`remove_tone_tracked`]: at the tone's carrier, so modulated) on a signal whose
+        // loop has confirmed one: a drifting carrier the loop lost (a slip turns the mean away
+        // from the removed one), which neither the old carrier nor the X^M lines of the whole
+        // block (smeared by the drift) confirm. Not on a gap's or a fade's block, never a comb
+        // alias of the tracked or the previous carrier. No [`modulated_line_share`] test: it
+        // removes one steady tone over the block, which a drifting carrier survives (the test
+        // would read the PSK's line as a tone's), and the tracked path already is that test
+        // with the tone followed: its line is measured with the tone removed piecewise and
+        // taken only at the tone's carrier, and a tone alone (a CW, also a drifting one)
+        // leaves no X^M line there once removed.
+        if self.afc_tracked && resid_saved.seen && !self.eq_fade.dropped() {
+            let step = br / mf;
+            let alias = |a: f64| {
+                let d = (new - a) / step;
+                d.round() != 0.0 && (d - d.round()).abs() * step <= AFC_RECHECK_NEAR_BINS * res
+            };
+            if ![Some(cur), saved.2].iter().flatten().any(|&a| alias(a)) {
+                return self.recheck_took();
+            }
+        }
         // An unmodulated line: a steady tone, not the M-PSK (its X^M line goes with the tone).
         let line = score(new);
         if modulated_line_share(block, self.out_rate, m, new, res) < AFC_RECHECK_CW_RATIO {
@@ -3312,6 +3581,7 @@ impl SymbolSync {
         self.theta = (acc.arg() - ref_arg) / mf + self.omega * self.t_next / self.sps;
         self.afc_offset = Some(df);
         self.resid.restart();
+        self.resid_gain = Default::default();
     }
 
     /// Symbol-rate X^M carrier estimate on the first `n` buffered samples: for 8 timing
@@ -3872,6 +4142,7 @@ impl SymbolSync {
         let g = self.gain;
         let c64 = |v: Complex32| C64::new(f64::from(v.re) * g, f64::from(v.im) * g);
         let (mut x, mut xm) = (c64(s), c64(m));
+        let mut removed = C64::new(0.0, 0.0);
         // An M-PSK's residual carrier ([`ResidualMean`]) is removed from the equalizer's
         // input, derotated by the loop's current phase (the delay line's constant lag adds a
         // constant phase only): the CMA and the LMS then see the PSK alone, so their taps do
@@ -3882,7 +4153,8 @@ impl SymbolSync {
             self.resid.clean(Complex32::new(v.re as f32, v.im as f32));
             if let Some(mu) = self.resid.offset() {
                 let mu = C64::new(f64::from(mu.re), f64::from(mu.im));
-                x -= mu / r;
+                removed = mu / r;
+                x -= removed;
                 xm -= mu / C64::from_polar(1.0, -(self.theta - self.omega / 2.0));
             }
         }
@@ -3897,6 +4169,8 @@ impl SymbolSync {
             && g != self.eq_gen.0
         {
             self.eq_gen = (g, self.count);
+            // New taps: a new gain from the equalizer's input to its output.
+            self.resid_gain = Default::default();
         }
         let Some(eq) = self.eq.as_mut() else {
             // Not reached (dispatched only with the equalizer on): move on.
@@ -3910,6 +4184,7 @@ impl SymbolSync {
             e_t: 0.0,
             real: true,
             faded,
+            resid: removed,
         });
         let d = eq.delay();
         if eq.entry(d).is_some_and(|e| e.real) {
@@ -4027,7 +4302,8 @@ impl SymbolSync {
         });
         // The input at the main tap (the before fit): the centre, unless the CMA settled on
         // another delay.
-        let u = eq.entry(eq.main_tap()).map_or(c.x, |e| e.x);
+        let main = eq.entry(eq.main_tap()).copied().unwrap_or(c);
+        let u = main.x;
         let to32 = |v: C64| Complex32::new(v.re as f32, v.im as f32);
         let rot = C64::from_polar(1.0, -self.theta);
         let z = to32(y * rot);
@@ -4036,17 +4312,26 @@ impl SymbolSync {
         let a = self.c.point(idx);
         // As received (shown as in SA, and the decision error of [`ResidualMean`]): with an
         // M-PSK's residual carrier removed from the equalizer's input ([`Self::step_eq`]),
-        // the taps applied to the record's strobes.
+        // the output plus the removed carrier at the main tap, scaled and turned by the gain
+        // the equalizer gives the data (so the carrier keeps its share of the received
+        // power). Not the taps applied to the record's strobes: taps that adapted before the
+        // removal turned on notch the carrier and relearn it only slowly (8-PSK with 10 % at
+        // Hard: 2…7 % shown over the first 4000 symbols).
+        let v = u * rot;
+        if !c.silent && v.re.is_finite() && v.im.is_finite() {
+            let g = &mut self.resid_gain;
+            g.2 = g.2.saturating_add(1);
+            let k = 1.0 / (g.2 as f64).min(RESIDUAL_SYMBOLS);
+            let a64 = C64::new(f64::from(a.re), f64::from(a.im));
+            g.0 += (a64 * v.conj() - g.0) * k;
+            g.1 += (v.norm_sqr() - g.1) * k;
+        }
         let shown = match self.resid.offset() {
-            Some(_) => {
-                let mut v = C64::new(0.0, 0.0);
-                for (i, &wi) in eq.taps64().iter().enumerate() {
-                    let x = self.at(c.t + (d as f64 - i as f64) * sps);
-                    v += wi * C64::new(f64::from(x.re), f64::from(x.im));
-                }
-                to32(v * rot * self.gain)
+            Some(_) if self.resid_gain.1 > 0.0 => {
+                let gain = self.resid_gain.0 / self.resid_gain.1;
+                z + to32(gain * main.resid * rot)
             }
-            None => z,
+            _ => z,
         };
         if !self.c.kind().is_qam() && !c.silent {
             self.resid.decided(shown - a);
