@@ -149,28 +149,28 @@ fn slow_short_preamble_lengths() {
 }
 
 /// Carrier-dominated PSKs after a preamble: QPSK / 8-PSK with 50 / 60 % in the carrier at 8 /
-/// 10 / 14 dB, preambles of 600 / 1200 / 2500 symbols, on the carrier and 25 Hz off, seed
-/// 105, every speed, with and without the equalizer (576 runs): no removal that the
-/// same record without the preamble does not have (`dominated_after_preamble`).
+/// 10 / 14 dB, preambles of 600 / 1200 / 2500 symbols, on the carrier and 25 Hz off, every
+/// speed, with and without the equalizer (576 runs per seed, seeds 105…108, one test each so
+/// that they run in parallel): no removal that the same record without the preamble does not
+/// have (`dominated_after_preamble`).
 ///
-/// 22 runs were cleaned before the fix (a regression of the release; main baada8f: 0) — 20
-/// with 50 % in the carrier, 2 QPSK 60 % at 8 dB, mostly reported with 0.399: the new mean
-/// after the release dipped into the turn-on window while the loop wandered and never read
-/// over 0.4 again. Now: re-latch from 0.35 after a release, turn-on only after 512 symbols
-/// settled in the window, a removal ending in the latched state withdrawn from the report.
-#[test]
-fn slow_dominated_after_a_preamble() {
+/// 22 runs of seed 105 were cleaned before the fix (a regression of the release; main
+/// baada8f: 0) — 20 with 50 % in the carrier, 2 QPSK 60 % at 8 dB, mostly reported with
+/// 0.399: the new mean after the release dipped into the turn-on window while the loop
+/// wandered and never read over 0.4 again; with a re-latch from 0.35, 2 runs of seeds 106 /
+/// 107 settled at 0.32. Now: re-latch from 0.25 after a release, turn-on only after 512
+/// symbols settled in the window, a removal ending in the latched state withdrawn from the
+/// report (unless that state is a preamble again).
+fn dominated_after_a_preamble(seed: u64) {
     let mut cases = Vec::new();
     for m in [Mod::Qpsk, Mod::Psk8] {
         for resid in [0.5, 0.6] {
             for esn0 in [8.0, 10.0, 14.0] {
                 for pre in [600, 1200, 2500] {
                     for off in [0.0, 25.0] {
-                        for seed in [105, 106, 107, 108] {
-                            for pll in PllSpeed::ALL {
-                                for eq in [false, true] {
-                                    cases.push((m, esn0, pre, resid, off, pll, eq, seed));
-                                }
+                        for pll in PllSpeed::ALL {
+                            for eq in [false, true] {
+                                cases.push((m, esn0, pre, resid, off, pll, eq, seed));
                             }
                         }
                     }
@@ -183,6 +183,26 @@ fn slow_dominated_after_a_preamble() {
         .iter()
         .filter(|l| !l.contains("removed None (without the preamble None)"))
         .for_each(|l| println!("{l}"));
-    println!("FAILED {} of {}", fails.len(), lines.len());
+    println!("FAILED {} of {} (seed {seed})", fails.len(), lines.len());
     assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+#[test]
+fn slow_dominated_after_a_preamble_seed_105() {
+    dominated_after_a_preamble(105);
+}
+
+#[test]
+fn slow_dominated_after_a_preamble_seed_106() {
+    dominated_after_a_preamble(106);
+}
+
+#[test]
+fn slow_dominated_after_a_preamble_seed_107() {
+    dominated_after_a_preamble(107);
+}
+
+#[test]
+fn slow_dominated_after_a_preamble_seed_108() {
+    dominated_after_a_preamble(108);
 }

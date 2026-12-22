@@ -122,7 +122,7 @@ fn a_preamble_then_a_carrier_dominated_psk_stays_uncleaned() {
 /// carrier-dominated state again. Fixed: after a release the state latches again from 0.25,
 /// the removal waits for the share to stay in its turn-on window for 512 symbols, and a
 /// removal that ends in the latched state is withdrawn from the report. The sweep is
-/// `slow_p12t2_residual_sweeps::slow_dominated_after_a_preamble`.
+/// `slow_p12t2_residual_sweeps::slow_dominated_after_a_preamble_seed_*`.
 #[test]
 fn a_preamble_then_a_50_percent_carrier_is_cleaned() {
     let (fails, lines) = dominated_after_preamble(&[

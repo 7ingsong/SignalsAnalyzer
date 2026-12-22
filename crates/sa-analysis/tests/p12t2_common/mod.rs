@@ -246,15 +246,25 @@ pub type DominatedAfterPreamble = (Mod, f64, usize, f64, f64, PllSpeed, bool, u6
 /// lines)`.
 pub fn dominated_after_preamble(cases: &[DominatedAfterPreamble]) -> (Vec<String>, Vec<String>) {
     let (mut fails, mut lines) = (Vec::new(), Vec::new());
+    // The record without the preamble does not depend on the preamble's length: demodulated
+    // once per case.
+    let mut without_runs = std::collections::HashMap::new();
     for &(m, esn0, pre, resid, off, pll, eq, seed) in cases {
         let with = preamble_record(m, esn0, pre, resid, off, seed);
-        let without = preamble_record(m, esn0, 0, resid, off, seed);
-        let r = run(&with, m, pll, eq);
-        let r0 = run(&without, m, pll, eq);
-        let (a, b) = (
-            r.stats.residual_carrier_share,
-            r0.stats.residual_carrier_share,
+        let a = run(&with, m, pll, eq).stats.residual_carrier_share;
+        let key = (
+            m.name(),
+            esn0.to_bits(),
+            resid.to_bits(),
+            off.to_bits(),
+            pll.name(),
+            eq,
+            seed,
         );
+        let b = *without_runs.entry(key).or_insert_with(|| {
+            let without = preamble_record(m, esn0, 0, resid, off, seed);
+            run(&without, m, pll, eq).stats.residual_carrier_share
+        });
         let l = format!(
             "{} {esn0} dB preamble {pre} + {resid} {off} Hz {} eq {eq} seed {seed}: removed {a:?} \
              (without the preamble {b:?})",

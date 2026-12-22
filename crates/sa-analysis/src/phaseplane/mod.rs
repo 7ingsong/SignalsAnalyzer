@@ -1984,9 +1984,10 @@ impl ResidualMean {
             };
         if self.on {
             self.seen = true;
-            // Not while the short mean is over the turn-on window: a preamble starting (the
-            // long mean rising towards the latch) would be reported as the carrier's share.
-            if sf <= RESIDUAL_ON_MAX_SHARE || self.share_on.is_none() {
+            // After a release, not while the short mean is over the latch: a second preamble
+            // starting (the long mean rising towards the latch) would be reported as the
+            // carrier's share.
+            if !(self.released && sf > RESIDUAL_RELATCH_SHARE) || self.share_on.is_none() {
                 self.share_on = Some(sm);
             }
         }
