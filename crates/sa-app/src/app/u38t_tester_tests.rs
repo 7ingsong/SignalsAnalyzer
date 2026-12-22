@@ -532,11 +532,14 @@ fn several_jobs_rows_and_more_and_stop_on_a_row() {
     assert_eq!(stops.len(), 4, "main + 3 rows: {stops:?}");
     // The second row is J2.
     r.click_at(30.0, stops[2].center());
-    for (k, j) in r.a.jobs.iter().enumerate() {
+    // By id: on a slow runner the cancelled J2 may already have ended and left the list,
+    // which shifts the indices.
+    for j in &r.a.jobs {
+        let k = ids.iter().position(|&id| id == j.handle.id());
         assert_eq!(
             j.handle.is_cancel_requested(),
-            k == 2,
-            "job {k} cancel state"
+            k == Some(2),
+            "job {k:?} cancel state"
         );
     }
     r.wait_gone(ids[2], 30.0);
