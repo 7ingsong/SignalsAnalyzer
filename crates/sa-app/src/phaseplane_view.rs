@@ -3562,6 +3562,9 @@ mod pp50_tests;
 mod pp57_tests;
 #[cfg(test)]
 mod pp61_tests;
+/// Tester's P-61 point style tests.
+#[cfg(test)]
+mod pp61t_tester_tests;
 
 #[cfg(test)]
 mod tests {

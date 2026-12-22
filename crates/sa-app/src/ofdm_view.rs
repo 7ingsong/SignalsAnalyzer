@@ -5784,6 +5784,9 @@ mod o42t_tester_tests;
 /// cells.
 #[cfg(test)]
 mod o43t_tester_tests;
+/// Tester's P-61 check that the shared point drawing paints the O-44 boxes as before.
+#[cfg(test)]
+mod o44p61t_tester_tests;
 /// Tester's O-44 point-style menu and the window's busy jobs.
 #[cfg(test)]
 mod o44t_tester_tests;

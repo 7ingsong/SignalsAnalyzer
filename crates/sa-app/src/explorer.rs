@@ -2287,6 +2287,9 @@ fn date_text(t: SystemTime) -> String {
 
 #[cfg(test)]
 mod f12_tester_tests;
+/// Tester's U-40 follow-up tests: Home / End / PageUp / PageDown, the Name collation.
+#[cfg(test)]
+mod u40f_tester_tests;
 /// Tester's U-40 tests: the list sorted by a column (GitHub #48).
 #[cfg(test)]
 mod u40t_tester_tests;
