@@ -51,15 +51,18 @@ const CHANNELS: [(f64, f64, f64); 6] = [
 
 /// Clean PSK cases that read only a guess (a known gap): rect BPSK at 300 Bd / 8000 Hz without
 /// an ADP clock (7011, 7012), QPSK whose X⁴ sideline leaves the π/4-DQPSK reading open (7022,
-/// 7035), PSK-8 RRC 0.2 at 4 samples per symbol read FSK-2 without an X^N line (7040). Run by
-/// the ignored [`known_gap_clean_psk_not_confirmed`]. (7029, 7033, 7041–7043 are confirmed
-/// since the line's order is checked on its symbols.)
-const KNOWN_CLEAN_PSK: [&str; 5] = [
+/// 7035), PSK-8 RRC 0.2 at 4 samples per symbol read FSK-2 without an X^N line (7040), PSK-8
+/// RRC 0.35 at 600 Bd / 11025 Hz whose X⁸ line is low (7043: its clear symbols do not raise a
+/// low line, which a wrong Br can give). Run by the ignored
+/// [`known_gap_clean_psk_not_confirmed`]. (7029, 7033, 7041, 7042 are confirmed since the
+/// line's order is checked on its symbols.)
+const KNOWN_CLEAN_PSK: [&str; 6] = [
     "--seed 7011 ",
     "--seed 7012 ",
     "--seed 7022",
     "--seed 7035 ",
     "--seed 7040",
+    "--seed 7043",
 ];
 
 /// MFSK / MT63-like cases that lose their reading, also on main (known gap):
@@ -124,7 +127,7 @@ fn clean_psk_stays_confirmed_with_its_parameters() {
 
 /// The cases of [`clean_psk_stays_confirmed_with_its_parameters`] that fail (see `KNOWN_CLEAN_PSK`).
 #[test]
-#[ignore = "known gap: clean PSK only a guess — rect BPSK 300 Bd at 8000 Hz without an ADP clock, QPSK with the π/4-DQPSK reading open, PSK-8 RRC 0.2 at 4 samples per symbol read FSK-2; see KNOWN_CLEAN_PSK"]
+#[ignore = "known gap: clean PSK only a guess — rect BPSK 300 Bd at 8000 Hz without an ADP clock, QPSK with the π/4-DQPSK reading open, PSK-8 RRC 0.2 at 4 samples per symbol read FSK-2, PSK-8 with a low X⁸ line; see KNOWN_CLEAN_PSK"]
 fn known_gap_clean_psk_not_confirmed() {
     assert_none(&run(only(clean_psk_cases(), &KNOWN_CLEAN_PSK)));
 }

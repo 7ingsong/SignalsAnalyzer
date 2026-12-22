@@ -1696,10 +1696,29 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             // An X⁴ line on the carrier's comb rules a PSK-8 out (E[a⁴] = 0): the X⁸ line is a
             // QPSK's whose X⁴ carrier line the channel notched (K-1).
             let x4_notched = n == 8 && x4_rules_out_psk8 && periodic.is_none() && !pi4_linear;
+            // The 8-fold symmetry on the symbols (and not the 4-fold one, which a QPSK or QAM
+            // always has) names a PSK-8 over the X⁴ line or the notched-QPSK reading.
+            // On an X⁸ line the 8-fold symmetry is the line's own order: clear, it confirms it
+            // as any clear order does; not clear (rings: a rect PSK-8's transitions at 20
+            // samples per symbol, r₈ 0.96) it says nothing the line does not. Only where it
+            // changes the order (an X⁴ line, the notched-QPSK reading) is it a reading of its
+            // own. Over the notched-QPSK reading only from a line on X^N's band centre: a QPSK
+            // demodulated Br/8 off its carrier turns 45° a symbol and has the 8-fold symmetry
+            // too (a QPSK through an echo whose X⁸ line is 0.13·Br off the centre: r₄ 0.03, r₈
+            // 0.64; the real PSK-8 records are within 0.01·Br of it).
+            let line_syms = match line_syms {
+                Some(LineSymbols::Eight { r8, clear, .. }) if n == 8 && !x4_notched => {
+                    clear.then_some(LineSymbols::Clear { n: 8, r: r8 })
+                }
+                Some(LineSymbols::Eight { .. }) if x4_notched && !line_on_centre(f, x, t) => None,
+                o => o,
+            };
             let eight = matches!(line_syms, Some(LineSymbols::Eight { .. }));
-            let n_label = if x4_notched {
+            let n_label = if eight {
+                8
+            } else if x4_notched {
                 4
-            } else if nonstandard && n == 16 || eight {
+            } else if nonstandard && n == 16 {
                 8
             } else {
                 n
@@ -1709,29 +1728,42 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                     let note = format!(
                         "symbols demodulated at the line's Br and carrier: |E[s^M]|/E[|s|^M] = \
                          {r4:.2} / {r8:.2} for M = 4 / 8 — the 8-fold symmetry without the \
-                         4-fold one: a PSK-8 (its X⁴ line comes from the pulse, not the symbols), \
-                         read as PSK-8{}",
-                        if clear {
+                         4-fold one: a PSK-8{}, read as PSK-8{}",
+                        if n == 4 {
+                            " (its X⁴ line comes from the pulse, not the symbols)"
+                        } else {
+                            ""
+                        },
+                        if x4_notched {
+                            "; the X⁴ lines rule a PSK-8 out, so it is not confirmed"
+                        } else if clear {
                             ""
                         } else {
-                            "; their modulus is not constant, so it is not confirmed"
+                            "; their modulus is not constant (a star 8-QAM / 8-APSK, or a PSK-8 \
+                             through the channel), so it is not confirmed"
                         }
                     );
-                    if clear {
+                    if clear && !x4_notched {
                         line_note = Some(note);
                     } else {
                         unsettled.push(note);
                     }
                 }
-                Some(LineSymbols::Clear { n, r }) if n == n_label => {
+                Some(LineSymbols::Clear { n: m, r }) if m == n_label => {
                     line_note = Some(format!(
-                        "symbols demodulated at the line's Br and carrier: |E[s^{n}]|/E[|s|^{n}] \
+                        "symbols demodulated at the line's Br and carrier: |E[s^{m}]|/E[|s|^{m}] \
                          = {r:.2} with a constant modulus — clearly {}: the order as a strong \
                          line gives it",
-                        psk_label(n)
+                        psk_label(m)
                     ));
                 }
-                Some(LineSymbols::Clear { .. }) => {}
+                Some(LineSymbols::Clear { n: m, r }) => unsettled.push(format!(
+                    "symbols demodulated at the line's Br and carrier: |E[s^{m}]|/E[|s|^{m}] = \
+                     {r:.2} with a constant modulus — clearly {}, not the {} the line reads: the \
+                     order is not settled",
+                    psk_label(m),
+                    psk_label(n_label)
+                )),
                 Some(LineSymbols::Moved { carrier, demod }) => unsettled.push(format!(
                     "symbols demodulated at the line's Br and carrier: the demodulator's AFC \
                      moved the carrier from the line's {carrier:.1} Hz to {demod:.1} Hz before \
@@ -1744,7 +1776,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 )),
                 None => {}
             }
-            if x4_notched {
+            if x4_notched && !eight {
                 unsettled.push(
                     "read as QPSK: its X⁸ line is also a QPSK's, and the X⁴ lines rule a PSK-8 out"
                         .into(),
@@ -1783,10 +1815,13 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             if periodic.is_some() {
                 base = base.min(0.65);
             }
-            // The line's own order clear on its symbols: as a strong line.
-            if matches!(line_syms, Some(LineSymbols::Clear { n, .. }) if n == n_label)
-                && !x.qam_hint
-            {
+            // The line's own order clear on its symbols: as a strong line — when the line is
+            // the carrier and the Br explains z² (`line_boost_ok`).
+            let line_confirms = match line_syms {
+                Some(LineSymbols::Clear { n: m, .. }) => m == n_label,
+                _ => false,
+            };
+            if line_confirms && !x.qam_hint && line_boost_ok(f, x, t) {
                 base = base.max(0.85);
             }
             // A Gaussian-like envelope (k → 2) is not a single carrier; ADP without any
@@ -1875,6 +1910,14 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                         "symbols demodulated at the line's Br and carrier: |E[s^{n}]|/E[|s|^{n}] \
                          = {r:.2} and a modulus with rings — no {n}-fold symmetry: a QAM, or a \
                          PSK the demodulator could not follow — PSK or QAM is not settled"
+                    )),
+                    Some(LineSymbols::Eight {
+                        r8, clear: false, ..
+                    }) => Some(format!(
+                        "symbols demodulated at the line's Br and carrier: the 8-fold symmetry \
+                         (|E[s^8]|/E[|s|^8] = {r8:.2}) with a modulus that is not constant: a \
+                         star 8-QAM / 8-APSK, or a PSK-8 through the channel — PSK or QAM is not \
+                         settled"
                     )),
                     _ => None,
                 });
@@ -2800,12 +2843,14 @@ pub(super) fn line_symbols_at(f: &Features, x: &super::XnSummary, t: &Tools) -> 
 /// line's order (moments `r_M` of [`super::symbol_order`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum LineSymbols {
-    /// An X⁴ line, but the symbols have the 8-fold symmetry and not the 4-fold one: `r₈` at
-    /// least [`super::symbol_order::ORDER_CLEAR_8`] and `r₄` at most
+    /// An X⁴ or X⁸ line whose symbols have the 8-fold symmetry and not the 4-fold one: `r₈`
+    /// at least [`super::symbol_order::ORDER_CLEAR_8`] and `r₄` at most
     /// [`super::symbol_order::ORDER_LOWER_MAX`] of it (a QPSK has `r₄ ≥ r₈` at any SNR, a QAM
     /// too: noiseless 16-QAM 0.36 / 0.08). A PSK-8: rect at 2400 Bd sampled at 9600 Hz reads
-    /// r₄ 0.05, r₈ 0.66 where its `z⁴/|z|³` has a clear X⁴ line. `clear`: the reading is
-    /// clear (constant modulus), so the PSK-8 may be confirmed.
+    /// r₄ 0.05, r₈ 0.66 where its `z⁴/|z|³` has a clear X⁴ line; an X⁸ line the X⁴ lines
+    /// would read as a notched QPSK reads r₄ 0.03–0.04, r₈ 0.91–0.98 on real PSK-8 records.
+    /// `clear`: the reading is clear (constant modulus), so the PSK-8 may be confirmed; not
+    /// clear, a star 8-QAM / 8-APSK is listed next to it.
     Eight { r4: f64, r8: f64, clear: bool },
     /// The symbols have no symmetry of the line's order: `r_N` below
     /// [`super::symbol_order::ORDER_MIN`] and a modulus with rings
@@ -2815,11 +2860,11 @@ enum LineSymbols {
     /// reading is not settled, QAM is listed as its alternative. A PSK-8 / QPSK it follows
     /// reads r_N 0.25–0.96 (clean to two-path fading at 20 dB).
     NoOrder { n: u32, r: f64 },
-    /// The symbols have the line's order, clearly ([`super::symbol_order::OrderReading::
+    /// The symbols have a clear order `n` ([`super::symbol_order::OrderReading::
     /// clear_order`]: the moment above what any QAM gives, the lower ones small beside it, a
-    /// constant modulus): a demodulation at the line's Br and carrier confirms its order as a
-    /// strong line does (a clean PSK-8 whose X⁸ line is low or medium, its AOF hump a rival
-    /// FSK guess).
+    /// constant modulus). The line's order: a demodulation at the line's Br and carrier
+    /// confirms it as a strong line does (a clean PSK-8 whose X⁸ line is medium, its AOF hump
+    /// a rival FSK guess) when [`line_boost_ok`]. Another order: the order is not settled.
     Clear { n: u32, r: f64 },
     /// The symbols have the line's order (or the 8-fold symmetry of [`Self::Eight`]), but only
     /// after the demodulator's AFC moved the carrier more than [`LINE_CARRIER_AGREE_BR`] × Br
@@ -2842,14 +2887,14 @@ fn line_symbols(f: &Features, x: &super::XnSummary, t: &Tools) -> Option<LineSym
     let rd = &so.reading;
     let (r4, r8) = (rd.r(4), rd.r(8));
     let r = rd.r(n);
-    let reading = if n == 4 && r8 >= ORDER_CLEAR_8 && r4 <= ORDER_LOWER_MAX * r8 {
+    let reading = if (n == 4 || n == 8) && r8 >= ORDER_CLEAR_8 && r4 <= ORDER_LOWER_MAX * r8 {
         LineSymbols::Eight {
             r4,
             r8,
             clear: rd.clear_order() == Some(8),
         }
-    } else if rd.clear_order() == Some(n) {
-        LineSymbols::Clear { n, r }
+    } else if let Some(m) = rd.clear_order() {
+        LineSymbols::Clear { n: m, r: rd.r(m) }
     } else {
         return (r < ORDER_MIN && rd.qam_like).then_some(LineSymbols::NoOrder { n, r });
     };
@@ -2862,6 +2907,64 @@ fn line_symbols(f: &Features, x: &super::XnSummary, t: &Tools) -> Option<LineSym
             reading
         },
     )
+}
+
+/// [`line_boost_ok`]: X^N's line at most this × Br from the band centre X^N measured
+/// independently (its clock centre): a line one tooth of a comb off (a PSK-8 through two-path
+/// fading whose X⁸ line X^N took 0.125·Br below its carrier, the AFC following it) is not.
+const LINE_CENTRE_AGREE_BR: f64 = 0.03;
+
+/// [`line_boost_ok`]: the two X² lines of a pair symmetric about the carrier (within
+/// [`LINE_CENTRE_AGREE_BR`] × Br) are at least this over their floor, dB…
+const X2_PAIR_MIN_DB: f64 = 15.0;
+/// …and within this of each other, dB.
+const X2_PAIR_SPREAD_DB: f64 = 6.0;
+/// [`line_boost_ok`]: an X² pair's offset from the carrier on the `k·Br/4` grid within this
+/// × Br is explained by the Br (a rect pulse's clock lines, an MSK / OQPSK pair).
+const X2_PAIR_GRID_TOL_BR: f64 = 0.03;
+
+/// X^N's line checked on the symbols ([`line_symbols_at`]) is within
+/// [`LINE_CENTRE_AGREE_BR`] × Br of the band centre X^N measured independently (no centre: no).
+fn line_on_centre(f: &Features, x: &super::XnSummary, t: &Tools) -> bool {
+    line_symbols_at(f, x, t).is_some_and(|(br, fc)| {
+        x.centre
+            .is_some_and(|c| (fc - c).abs() <= LINE_CENTRE_AGREE_BR * br)
+    })
+}
+
+/// K-4 / H-4: a clear order on the symbols demodulated at X^N's line ([`LineSymbols`])
+/// confirms the order as a strong line would only when nothing says the line or the Br is a
+/// wrong one:
+/// * X^N's line is medium or high (a low line is a weak argument for Br and carrier: a rect
+///   OQPSK whose X⁴ line is low and its Br ADP's weak 2760 Bd for 1800 Bd still gives clear
+///   QPSK symbols — the equalizer follows a wrong Br on a constant-modulus signal);
+/// * the line agrees with X^N's band centre within [`LINE_CENTRE_AGREE_BR`] × Br (a comb's
+///   tooth next to the carrier gives clear symbols once the AFC moved there; a rect OQPSK at
+///   300 Bd whose X⁴ line is 0.25·Br off the centre);
+/// * no strong X² pair symmetric about the carrier at an offset the Br does not explain (off
+///   the `k·Br/4` grid): the X² structure of an OQPSK / MSK whose Br X^N did not get.
+///
+/// Without these the reading is still a line note (the PSK may be confirmed at the line's own
+/// confidence); only the raise to a strong line's support is withheld.
+fn line_boost_ok(f: &Features, x: &super::XnSummary, t: &Tools) -> bool {
+    let Some((br, fc)) = line_symbols_at(f, x, t) else {
+        return false;
+    };
+    if !matches!(x.confidence, Some("medium" | "high")) || !line_on_centre(f, x, t) {
+        return false;
+    }
+    let x2: Vec<&super::XnLine> = x.order_lines.iter().filter(|l| l.n == 2).collect();
+    let off_grid_pair = x2.iter().enumerate().any(|(i, a)| {
+        x2[i + 1..].iter().any(|b| {
+            let off = (a.carrier - fc).abs() / br;
+            let q = off * 4.0;
+            (a.carrier + b.carrier - 2.0 * fc).abs() <= LINE_CENTRE_AGREE_BR * br
+                && a.prominence_db.min(b.prominence_db) >= X2_PAIR_MIN_DB
+                && (a.prominence_db - b.prominence_db).abs() <= X2_PAIR_SPREAD_DB
+                && (q - q.round()).abs() / 4.0 > X2_PAIR_GRID_TOL_BR
+        })
+    });
+    !off_grid_pair
 }
 
 /// `b` is a multiple of the frame rate (within 0.02 of a frame line): a line of the frame

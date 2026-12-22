@@ -12,6 +12,8 @@
 //!   character rate), never confidently wrong;
 //! * T-25: the multitone grid's confidence does not collapse at a high SNR (the classifier's
 //!   automatic band took in the keying sidelobes).
+//! * K-4 / H-4: clear symbols at X^N's line confirm no wrong Br or carrier (rect OQPSK with a
+//!   wrong Br, a PSK-8 whose X⁸ line is a comb tooth off its carrier).
 
 mod k4t_common;
 mod k_common;
@@ -447,4 +449,57 @@ fn multitone_confidence_holds_at_high_snr() {
             );
         }
     }
+}
+
+/// K-4 / H-4: the symbols demodulated at X^N's line raise it to a strong line's confidence
+/// only when the line and its Br are trusted. Rect OQPSK (a low X⁴ line with ADP's weak
+/// 2760 Bd for 1800 Bd; a medium X⁴ line 0.25·Br off the band centre at 300 Bd; 1200 Bd at
+/// 12 kHz) gives clear QPSK symbols at a wrong Br or carrier and read a confident QPSK
+/// 0.71–0.78 (Br 2760 / 1800 / 600); an RRC PSK-8 through two-path fading whose X⁸ line is one
+/// comb tooth (−0.125·Br) off the carrier read a confirmed PSK-8 0.85 at 3156 Hz. None may be
+/// confident with a wrong class, Br or carrier.
+#[test]
+fn line_symbols_confirm_no_wrong_br_or_carrier() {
+    let oqpsk = |br: f64, fc: f64| Truth {
+        ok: vec![(SignalClass::Msk, None), (SignalClass::Psk, Some("QPSK"))],
+        br: vec![br, 2.0 * br],
+        carrier: Some(fc),
+        n_ary: vec![2, 4],
+        shift: vec![br / 2.0, br],
+        baud: br,
+    };
+    let cases = vec![
+        (
+            "qpsk --oqpsk --pulse rect --sr 12000 --baud 1800 --freq 3720 --snr 30 --seed 1156",
+            oqpsk(1800.0, 3720.0),
+        ),
+        (
+            "qpsk --oqpsk --pulse rect --sr 12000 --baud 1200 --freq 3300 --snr 20 --seed 5113",
+            oqpsk(1200.0, 3300.0),
+        ),
+        (
+            "qpsk --oqpsk --pulse rect --sr 8000 --baud 300 --freq 2880 --snr 20 --seed 1101",
+            oqpsk(300.0, 2880.0),
+        ),
+        (
+            "psk --order 8 --pulse rrc --alpha 0.35 --multipath --sr 9600 --baud 2400 \
+             --freq 3456 --snr 20 --seed 276",
+            Truth::psk(8, 2400.0, 3456.0),
+        ),
+    ]
+    .into_iter()
+    .map(|(spec, t)| {
+        let spec = format!("{spec} --dur 4");
+        let a: Vec<&str> = spec.split_whitespace().collect();
+        let s = make(&a);
+        (spec, t, s)
+    })
+    .collect();
+    let fails = sweep(cases);
+    assert!(
+        fails.is_empty(),
+        "{} failures:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
 }

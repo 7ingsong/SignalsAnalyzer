@@ -32,7 +32,9 @@
 //!      ([`rules::periodic_symbols`]: a serial-tone modem's sync and probes), else to check
 //!      the order of an X⁸ line or of a weak or not-high X⁴ line
 //!      ([`rules::line_symbols_at`]: QAM-32's first line is at X⁸, a rect PSK-8 at 4 samples
-//!      per symbol has an X⁴ line);
+//!      per symbol has an X⁴ line). One demodulation of the fragment: 116–844 ms on real
+//!      records (release build), on the classifier's job thread like every tool, cancellable
+//!      through its progress;
 //!    * Find CT and ADP for OFDM ([`crate::ofdm`], O-1…O-11) on [`CT_MAX_S`] s — for a wide
 //!      ([`CT_MIN_BW_HZ`]), Gaussian-like (kurtosis ≥ [`CT_MIN_KURTOSIS`]), line-less band;
 //!    * pseudo-OFDM ([`crate::ofdm::pseudo_ofdm`], O-35) — for a comb of at least 3 lines in
