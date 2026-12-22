@@ -4,6 +4,8 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-22
+
 ### Added
 - **PhasePlane: constellation point style** (P-61, not in SA). A right-click on the constellation now also offers the point style of the OFDM Channels boxes: **Density (as SA)** (the default heatmap, unchanged), **Dots**, **Crosses**, **Circles** or **Squares** with **Point size** 1…5 px and **Connect consecutive points**, for the Points and Angles displays (at most the latest 20 000 symbols as shapes). Per window and kept in sessions; older sessions open with Density.
 - **OFDM Channels: the virtual shift applies by itself in Loop mode** (O-45, GitHub #49). While Show plays with Loop on, a committed change of Virtual shift (the end of a drag, Enter, a keyboard or wheel step, also while the field is being edited) analyses the channels again at the new shift without pressing Analyze (LU, LG, LS and timing kept, no new search); the old result keeps playing until the new one is ready, then the playback goes on from First. Changes made while an analysis runs leave one pending rerun at the latest value. Without Loop nothing changes.
@@ -418,6 +420,7 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 See the [GitHub releases](https://github.com/7ingsong/SignalsAnalyzer/releases).
 
+[0.17.0]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.16.1...v0.17.0
 [0.16.1]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.16.0...v0.16.1
 [0.16.0]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.14.0...v0.15.0
