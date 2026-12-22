@@ -305,6 +305,10 @@ pub const FM_TRACK_MIN: f64 = 0.5;
 pub const FM_PEAK_MARGIN: f64 = 0.15;
 /// The label of the analog FM reading.
 pub const FM_LABEL: &str = "Analog FM (fax-like)";
+/// K-1 / K-4: the coherence of [`super::AofSummary::run_grid`] from which AOF's track is a
+/// keying, not an image's frequency ([`keyed_runs`]): ITA-2 RTTY 0.97–1.0, the synthetic
+/// facsimile 0.32–0.48.
+pub const RUN_GRID_KEYED: f64 = 0.8;
 /// K-4: the analog FM reading is confirmed from this autocorrelation of the frequency track.
 pub const FM_TRACK_CONFIRM: f64 = 0.7;
 /// K-4: FSK-2 / MFSK readings of a frequency track that repeats with an image line's period
@@ -1289,6 +1293,18 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             if let Some(sp) = a.spacing {
                 ev.push(format!("grid: {n} positions, spacing {sp:.2} Hz"));
             }
+            if let Some((lines, step)) = xn.and_then(|x| xn_tone_comb(x, &a.tones)) {
+                ev.push(format!(
+                    "X^N: a regular comb of lines at {} Hz (step {step:.2} Hz) on AOF's tones: \
+                     the tones of a continuous-phase keying, exact where AOF's are pulled \
+                     towards the centre",
+                    lines
+                        .iter()
+                        .map(|l| format!("{l:.1}"))
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                ));
+            }
             if carrier_tone {
                 ev.push(
                     "a tone at the carrier holds most AOF blocks: the dwell of a rect-pulse PSK"
@@ -1668,6 +1684,9 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 unsettled.push(note);
             }
         }
+        // K-4 / H-4: the symbols at the line's Br and carrier check its order.
+        let line_syms = line_symbols(f, x, t);
+        let mut line_note: Option<String> = None;
         if let (Some(n), false) = (x.n_ary, qam) {
             // K-1: a standard order unless the line is strong (STANDARD_PSK_ORDERS).
             let nonstandard = !STANDARD_PSK_ORDERS.contains(&n)
@@ -1677,13 +1696,54 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             // An X⁴ line on the carrier's comb rules a PSK-8 out (E[a⁴] = 0): the X⁸ line is a
             // QPSK's whose X⁴ carrier line the channel notched (K-1).
             let x4_notched = n == 8 && x4_rules_out_psk8 && periodic.is_none() && !pi4_linear;
+            let eight = matches!(line_syms, Some(LineSymbols::Eight { .. }));
             let n_label = if x4_notched {
                 4
-            } else if nonstandard && n == 16 {
+            } else if nonstandard && n == 16 || eight {
                 8
             } else {
                 n
             };
+            match line_syms {
+                Some(LineSymbols::Eight { r4, r8, clear }) => {
+                    let note = format!(
+                        "symbols demodulated at the line's Br and carrier: |E[s^M]|/E[|s|^M] = \
+                         {r4:.2} / {r8:.2} for M = 4 / 8 — the 8-fold symmetry without the \
+                         4-fold one: a PSK-8 (its X⁴ line comes from the pulse, not the symbols), \
+                         read as PSK-8{}",
+                        if clear {
+                            ""
+                        } else {
+                            "; their modulus is not constant, so it is not confirmed"
+                        }
+                    );
+                    if clear {
+                        line_note = Some(note);
+                    } else {
+                        unsettled.push(note);
+                    }
+                }
+                Some(LineSymbols::Clear { n, r }) if n == n_label => {
+                    line_note = Some(format!(
+                        "symbols demodulated at the line's Br and carrier: |E[s^{n}]|/E[|s|^{n}] \
+                         = {r:.2} with a constant modulus — clearly {}: the order as a strong \
+                         line gives it",
+                        psk_label(n)
+                    ));
+                }
+                Some(LineSymbols::Clear { .. }) => {}
+                Some(LineSymbols::Moved { carrier, demod }) => unsettled.push(format!(
+                    "symbols demodulated at the line's Br and carrier: the demodulator's AFC \
+                     moved the carrier from the line's {carrier:.1} Hz to {demod:.1} Hz before \
+                     the symbols had an order — the line is not the carrier, which is not settled"
+                )),
+                Some(LineSymbols::NoOrder { n, r }) => unsettled.push(format!(
+                    "symbols demodulated at the line's Br and carrier: |E[s^{n}]|/E[|s|^{n}] = \
+                     {r:.2} and a modulus with rings — no {n}-fold symmetry: a QAM (or a PSK the \
+                     demodulator could not follow), PSK or QAM is not settled"
+                )),
+                None => {}
+            }
             if x4_notched {
                 unsettled.push(
                     "read as QPSK: its X⁸ line is also a QPSK's, and the X⁴ lines rule a PSK-8 out"
@@ -1722,6 +1782,12 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             // The order measured on the symbols names it as a medium line would.
             if periodic.is_some() {
                 base = base.min(0.65);
+            }
+            // The line's own order clear on its symbols: as a strong line.
+            if matches!(line_syms, Some(LineSymbols::Clear { n, .. }) if n == n_label)
+                && !x.qam_hint
+            {
+                base = base.max(0.85);
             }
             // A Gaussian-like envelope (k → 2) is not a single carrier; ADP without any
             // clock weakens the X^N Br.
@@ -1763,6 +1829,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 );
             }
             ev.extend(periodic_note.iter().cloned());
+            ev.extend(line_note.iter().cloned());
             ev.extend(unsettled.iter().cloned());
             c.push(Cand {
                 class: SignalClass::Psk,
@@ -1784,26 +1851,38 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                     && !pi4_ambiguous
                     && unsettled.is_empty(),
             });
-            // K-4: with PSK or QAM open (the ambiguous QAM evidence) the QAM reading is listed
-            // next to the PSK guess, a guess itself, a little under it (no n-Ary).
-            if let Some(e) = x
+            // K-4: with PSK or QAM open (the ambiguous QAM evidence, or symbols without the
+            // line's symmetry) the QAM reading is listed next to the PSK guess, a guess
+            // itself, a little under it (no n-Ary).
+            let open_ev = x
                 .qam_unsettled
                 .filter(|_| periodic.is_none() && !pi4_linear)
-            {
+                .map(|e| {
+                    format!(
+                        "X^N: the equalized symbols keep rings (E|y|^4 {:.2}, lower decile {:.2}, \
+                         spread {:.2} over windows of {} symbols; QAM vs QPSK fit {:+.3}/symbol) \
+                         that are not the same in every window: a QAM through a fading channel, \
+                         or a QPSK — PSK or QAM is not settled",
+                        e.k4,
+                        e.k4_low,
+                        e.k4_spread,
+                        crate::involution::QAM_WINDOW_SYMBOLS,
+                        e.llr
+                    )
+                })
+                .or_else(|| match line_syms {
+                    Some(LineSymbols::NoOrder { n, r }) => Some(format!(
+                        "symbols demodulated at the line's Br and carrier: |E[s^{n}]|/E[|s|^{n}] \
+                         = {r:.2} and a modulus with rings — no {n}-fold symmetry: a QAM, or a \
+                         PSK the demodulator could not follow — PSK or QAM is not settled"
+                    )),
+                    _ => None,
+                });
+            if let Some(e) = open_ev {
                 let mut ev = vec![format!("X^N: {}", x.verdict)];
                 adp_ev(&mut ev);
                 ev.push(env_ev.clone());
-                ev.push(format!(
-                    "X^N: the equalized symbols keep rings (E|y|^4 {:.2}, lower decile {:.2}, \
-                     spread {:.2} over windows of {} symbols; QAM vs QPSK fit {:+.3}/symbol) \
-                     that are not the same in every window: a QAM through a fading channel, or \
-                     a QPSK — PSK or QAM is not settled",
-                    e.k4,
-                    e.k4_low,
-                    e.k4_spread,
-                    crate::involution::QAM_WINDOW_SYMBOLS,
-                    e.llr
-                ));
+                ev.push(e);
                 c.push(Cand {
                     class: SignalClass::Qam,
                     label: "QAM".into(),
@@ -2229,6 +2308,23 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
         }
     }
 
+    // A track that repeats with an image line's period but dwells in runs of whole bits: a
+    // periodic keying (an idling RTTY), named in the FSK readings.
+    if let (Some((per, _, _, _)), Some(g)) = (fm_track(t), keyed_runs(t)) {
+        for x in c
+            .iter_mut()
+            .filter(|x| matches!(x.class, SignalClass::Fsk2 | SignalClass::Mfsk))
+        {
+            x.evidence.push(format!(
+                "AOF: the frequency track repeats every {per:.3} s, but the intervals between \
+                 its transitions are whole multiples of {:.2} ms (coherence {:.2} over {} \
+                 intervals): a periodic keying (an idling RTTY), not an image's lines",
+                1000.0 * g.step_s,
+                g.coherence,
+                g.intervals
+            ));
+        }
+    }
     // Analog FM: a facsimile / SSTV whose frequency track repeats with its image lines.
     if let Some((per, corr, lo, hi)) = fm_image(t) {
         let mut ev = vec![
@@ -2662,6 +2758,112 @@ fn measured_order(t: &Tools) -> Option<u32> {
         .filter(|&m| m > 2)
 }
 
+/// K-4 / H-4: X^N's line whose order the symbols check ([`line_symbols_at`]): an X⁸ line (a
+/// QAM-32's first line is at X⁸ as a PSK-8's is), or an X⁴ line that is weak (share below
+/// [`crate::involution::QAM_SHARE`]: a QAM's, a faded QPSK's — or a PSK-8's whose rect pulse
+/// at 4 samples per symbol leaves an X⁴ line through `z⁴/|z|³`) or not of high confidence.
+/// `(Br, carrier)` to demodulate at: X^N's Br, else ADP's (confidence ≥ 0.5). Not for a QAM
+/// hint, an MSK pair or a line of periodic symbols (measured by [`periodic_symbols`]' own
+/// run).
+pub(super) fn line_symbols_at(f: &Features, x: &super::XnSummary, t: &Tools) -> Option<(f64, f64)> {
+    let n = x.n_ary?;
+    let weak = match n {
+        8 => true,
+        4 => {
+            x.confidence != Some("high")
+                || x.line_share
+                    .is_some_and(|s| s < crate::involution::QAM_SHARE)
+        }
+        _ => false,
+    };
+    // The π/4 line pair is left alone: a π/4-DQPSK's symbols alternate between two QPSK
+    // grids (`r₄` → 0, `r₈` → 1) as a PSK-8's do.
+    if !weak
+        || x.qam_hint
+        || x.msk_like.is_some()
+        || periodic_symbols(f, x, t).is_some()
+        || pi4(xn_offset(t, f.kurtosis_corrected), t).is_some()
+    {
+        return None;
+    }
+    let br =
+        x.br.or(t
+            .adp
+            .as_ref()
+            .filter(|a| a.confidence >= 0.5)
+            .and_then(|a| a.br))
+            .filter(|b| b.is_finite() && *b > 0.0)?;
+    Some((br, x.carrier?))
+}
+
+/// What the symbols demodulated at X^N's Br and carrier ([`line_symbols_at`]) say about the
+/// line's order (moments `r_M` of [`super::symbol_order`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LineSymbols {
+    /// An X⁴ line, but the symbols have the 8-fold symmetry and not the 4-fold one: `r₈` at
+    /// least [`super::symbol_order::ORDER_CLEAR_8`] and `r₄` at most
+    /// [`super::symbol_order::ORDER_LOWER_MAX`] of it (a QPSK has `r₄ ≥ r₈` at any SNR, a QAM
+    /// too: noiseless 16-QAM 0.36 / 0.08). A PSK-8: rect at 2400 Bd sampled at 9600 Hz reads
+    /// r₄ 0.05, r₈ 0.66 where its `z⁴/|z|³` has a clear X⁴ line. `clear`: the reading is
+    /// clear (constant modulus), so the PSK-8 may be confirmed.
+    Eight { r4: f64, r8: f64, clear: bool },
+    /// The symbols have no symmetry of the line's order: `r_N` below
+    /// [`super::symbol_order::ORDER_MIN`] and a modulus with rings
+    /// ([`super::symbol_order::OrderReading::qam_like`]). A QAM (QAM-32 at 25 dB, X⁸ line
+    /// medium: r₈ 0.10; QAM-64 at 4 samples per symbol through 0.2 Hz fading, weak X⁴ line:
+    /// r₄ 0.14), or a PSK the demodulator could not follow (5 Hz fading: r₈ 0.09) — the PSK
+    /// reading is not settled, QAM is listed as its alternative. A PSK-8 / QPSK it follows
+    /// reads r_N 0.25–0.96 (clean to two-path fading at 20 dB).
+    NoOrder { n: u32, r: f64 },
+    /// The symbols have the line's order, clearly ([`super::symbol_order::OrderReading::
+    /// clear_order`]: the moment above what any QAM gives, the lower ones small beside it, a
+    /// constant modulus): a demodulation at the line's Br and carrier confirms its order as a
+    /// strong line does (a clean PSK-8 whose X⁸ line is low or medium, its AOF hump a rival
+    /// FSK guess).
+    Clear { n: u32, r: f64 },
+    /// The symbols have the line's order (or the 8-fold symmetry of [`Self::Eight`]), but only
+    /// after the demodulator's AFC moved the carrier more than [`LINE_CARRIER_AGREE_BR`] × Br
+    /// from the line: the line is not the carrier (a rect QPSK through an echo whose X⁴ line
+    /// X^N took 0.14–0.31·Br off), so neither its carrier nor its order is settled.
+    Moved { carrier: f64, demod: f64 },
+}
+
+/// [`LineSymbols::Moved`]: the demodulator's final carrier at most this × Br from the line's
+/// (the K-4 tolerance of a carrier).
+const LINE_CARRIER_AGREE_BR: f64 = 0.03;
+
+/// [`LineSymbols`] of the run of [`line_symbols_at`] ([`super::Tools::line_order`]; `None`:
+/// not run, or nothing to say).
+fn line_symbols(f: &Features, x: &super::XnSummary, t: &Tools) -> Option<LineSymbols> {
+    use super::symbol_order::{ORDER_CLEAR_8, ORDER_LOWER_MAX, ORDER_MIN};
+    let n = x.n_ary?;
+    let (br, carrier) = line_symbols_at(f, x, t)?;
+    let so = t.line_order.as_ref()?;
+    let rd = &so.reading;
+    let (r4, r8) = (rd.r(4), rd.r(8));
+    let r = rd.r(n);
+    let reading = if n == 4 && r8 >= ORDER_CLEAR_8 && r4 <= ORDER_LOWER_MAX * r8 {
+        LineSymbols::Eight {
+            r4,
+            r8,
+            clear: rd.clear_order() == Some(8),
+        }
+    } else if rd.clear_order() == Some(n) {
+        LineSymbols::Clear { n, r }
+    } else {
+        return (r < ORDER_MIN && rd.qam_like).then_some(LineSymbols::NoOrder { n, r });
+    };
+    // An order found only at another carrier confirms nothing about the line.
+    let demod = so.final_carrier_hz;
+    Some(
+        if demod.is_finite() && (demod - carrier).abs() > LINE_CARRIER_AGREE_BR * br {
+            LineSymbols::Moved { carrier, demod }
+        } else {
+            reading
+        },
+    )
+}
+
 /// `b` is a multiple of the frame rate (within 0.02 of a frame line): a line of the frame
 /// comb. The frame rate is `Br / symbols per frame` with the frame length rounded to whole
 /// symbols (STANAG 4285: 2400.03 / 256 = 9.3751 Hz, ADP's 1387.495 Bd 148.0 of it), not the
@@ -2778,8 +2980,29 @@ pub(super) fn periodic_symbols(
 }
 
 /// The analog FM reading of [`FM_TRACK_MIN`]: `(period s, autocorrelation, lowest and highest
-/// AOF tone Hz)`.
+/// AOF tone Hz)`; none for a keyed track ([`keyed_runs`]).
 fn fm_image(t: &Tools) -> Option<(f64, f64, f64, f64)> {
+    fm_track(t).filter(|_| keyed_runs(t).is_none())
+}
+
+/// K-1 / K-4: the intervals between the transitions of AOF's track lie on a grid
+/// ([`super::AofSummary::run_grid`], coherence at least [`RUN_GRID_KEYED`]): the tones dwell
+/// in runs of whole bits (half bits: ITA-2's 1.5 stop bits), a keying. An ITA-2 idling on RY
+/// at 75 Bd repeats every two characters (0.2 s, an image line's period) and its 1.5 stop
+/// bits put every other character half a bit off the bit clock, so ADP's clock at 75 Bd
+/// cancels; its intervals still lie on half bits (coherence 0.97–1.0 over 45.45–75 Bd, 170–850
+/// Hz, 12–30 dB) where an image's frequency runs have any length (the synthetic facsimile:
+/// 0.32–0.48).
+fn keyed_runs(t: &Tools) -> Option<super::RunGrid> {
+    t.aof
+        .as_ref()?
+        .run_grid
+        .filter(|g| g.coherence >= RUN_GRID_KEYED)
+}
+
+/// The image-line repetition of AOF's track that [`fm_image`] reads as an analog FM, keyed or
+/// not.
+fn fm_track(t: &Tools) -> Option<(f64, f64, f64, f64)> {
     let a = t.aof.as_ref()?;
     let adp_conf = t
         .adp
@@ -3006,6 +3229,85 @@ fn fsk_tone_lines(
     best
 }
 
+/// Lines of an X^N order that make [`xn_tone_comb`]'s comb stand at least this much over their
+/// floor (C4FM's X⁴ tone lines through 0.5–2 Hz flat fading at 15–25 dB: 14–22 dB, not
+/// clear; noise peaks of the order lines up to about 11 dB).
+const TONE_COMB_LINE_DB: f64 = 12.0;
+/// [`xn_tone_comb`]: the comb's step lies within these shares of AOF's mean tone spacing (AOF
+/// reads a 4-level CPFSK whose frequency pulse never dwells, C4FM at 10 samples per symbol,
+/// 8–10 % short).
+const TONE_COMB_STEP: (f64, f64) = (0.8, 1.25);
+/// [`xn_tone_comb`]: each AOF tone within this share of the step of its comb line (C4FM's
+/// outer tones through fading: 0.12–0.14).
+const TONE_COMB_SNAP: f64 = 0.2;
+/// [`xn_tone_comb`]: the comb's lines lie on a regular grid within this share of the step
+/// (X^N's lines are exact to a fraction of a hertz).
+const TONE_COMB_REGULAR: f64 = 0.01;
+
+/// MFSK tones from X^N's lines: a regular comb of lines of one order (at least
+/// [`TONE_COMB_LINE_DB`], spacing within [`TONE_COMB_REGULAR`] of a step), one per AOF tone,
+/// with a step within [`TONE_COMB_STEP`] of AOF's mean spacing and each AOF tone within
+/// [`TONE_COMB_SNAP`] of a step of its line — the lines of a continuous-phase keying at its
+/// tones (C4FM: `z⁴` of a 4-level CPFSK with h = ¼ has a line on each tone). AOF's estimate
+/// of a keying whose frequency never dwells is pulled towards the centre (C4FM at 48 kHz
+/// through flat fading: spacing 1068–1094 Hz instead of 1200), X^N's lines are exact.
+/// Returns the lines and their step (`None`: no such comb, or fewer than three AOF tones).
+fn xn_tone_comb(x: &super::XnSummary, tones: &[f64]) -> Option<(Vec<f64>, f64)> {
+    let k = tones.len();
+    if k < 3 {
+        return None;
+    }
+    let sp = (tones[k - 1] - tones[0]) / (k - 1) as f64;
+    if sp.is_nan() || sp <= 0.0 {
+        return None;
+    }
+    let mut orders: Vec<u32> = x.order_lines.iter().map(|l| l.n).collect();
+    orders.sort_unstable();
+    orders.dedup();
+    let mut best: Option<(f64, Vec<f64>, f64)> = None;
+    for n in orders {
+        let mut lines: Vec<f64> = x
+            .order_lines
+            .iter()
+            .filter(|l| l.n == n && l.prominence_db >= TONE_COMB_LINE_DB)
+            .map(|l| l.carrier)
+            .collect();
+        lines.sort_by(f64::total_cmp);
+        lines.dedup_by(|a, b| (*a - *b).abs() <= 1e-3 * sp);
+        // The line nearest each AOF tone; a comb of k of them.
+        let pick: Option<Vec<f64>> = tones
+            .iter()
+            .map(|&t| {
+                lines
+                    .iter()
+                    .copied()
+                    .min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs()))
+            })
+            .collect();
+        let Some(pick) = pick else { continue };
+        let step = (pick[k - 1] - pick[0]) / (k - 1) as f64;
+        if !(step >= TONE_COMB_STEP.0 * sp && step <= TONE_COMB_STEP.1 * sp) {
+            continue;
+        }
+        let regular = pick
+            .iter()
+            .enumerate()
+            .all(|(i, &l)| (l - (pick[0] + i as f64 * step)).abs() <= TONE_COMB_REGULAR * step);
+        let near = tones
+            .iter()
+            .zip(&pick)
+            .all(|(t, l)| (t - l).abs() <= TONE_COMB_SNAP * step);
+        if !(regular && near) {
+            continue;
+        }
+        let err: f64 = tones.iter().zip(&pick).map(|(t, l)| (t - l).abs()).sum();
+        if best.as_ref().is_none_or(|b| err < b.0) {
+            best = Some((err, pick, step));
+        }
+    }
+    best.map(|b| (b.1, b.2))
+}
+
 /// Whether AOF's tones are the four tones of the C4FM-like comb of `o` (carrier Br/8 from
 /// the line, tones at ±Br/8 and ±3·Br/8): four tones, each within 0.1·Br of its grid
 /// position.
@@ -3047,8 +3349,9 @@ fn parameters(class: SignalClass, label: &str, f: &Features, t: &Tools) -> Param
                 if let Some(m) = [2u32, 4, 8].into_iter().find(|&m| label == psk_label(m)) {
                     p.n_ary = Some(m);
                 }
-                // The QAM guess of ambiguous QAM evidence has no order.
-                if class == SignalClass::Qam && x.qam_unsettled.is_some() && !x.qam_hint {
+                // The QAM guess of ambiguous QAM evidence (or of symbols without the line's
+                // symmetry) has no order: only a QAM hint gives one.
+                if class == SignalClass::Qam && !x.qam_hint {
                     p.n_ary = None;
                 }
                 if let Some((fc, br, _, _)) = x.msk_like {
@@ -3163,6 +3466,13 @@ fn parameters(class: SignalClass, label: &str, f: &Features, t: &Tools) -> Param
                         p.tones = vec![l1, l2];
                         p.spacing_hz = Some(l2 - l1);
                     }
+                }
+                // An MFSK's tones as X^N's comb of exact lines on them.
+                if class == SignalClass::Mfsk
+                    && let Some((lines, step)) = xn.and_then(|x| xn_tone_comb(x, &a.tones))
+                {
+                    p.tones = lines;
+                    p.spacing_hz = Some(step);
                 }
                 p.shift_hz = p.tones.last().zip(p.tones.first()).map(|(h, l)| h - l);
                 p.tone_count = Some(if class == SignalClass::Fsk2 {

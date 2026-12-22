@@ -49,29 +49,17 @@ const CHANNELS: [(f64, f64, f64); 6] = [
     (0.2, 0.75, 0.6),
 ];
 
-/// Clean PSK cases that read only a guess, also on main baada8f (low / medium X^N line with
-/// an unsettled reason, rect 300 Bd at 8000 Hz, RRC 0.2 at 4 samples per symbol): a known gap,
-/// run by the ignored [`known_gap_clean_psk_not_confirmed`].
-const KNOWN_CLEAN_PSK: [&str; 10] = [
+/// Clean PSK cases that read only a guess (a known gap): rect BPSK at 300 Bd / 8000 Hz without
+/// an ADP clock (7011, 7012), QPSK whose X⁴ sideline leaves the π/4-DQPSK reading open (7022,
+/// 7035), PSK-8 RRC 0.2 at 4 samples per symbol read FSK-2 without an X^N line (7040). Run by
+/// the ignored [`known_gap_clean_psk_not_confirmed`]. (7029, 7033, 7041–7043 are confirmed
+/// since the line's order is checked on its symbols.)
+const KNOWN_CLEAN_PSK: [&str; 5] = [
     "--seed 7011 ",
     "--seed 7012 ",
     "--seed 7022",
-    "--seed 7029 ",
-    "--seed 7033 ",
     "--seed 7035 ",
     "--seed 7040",
-    "--seed 7041 ",
-    "--seed 7042 ",
-    "--seed 7043",
-];
-
-/// QAM cases read as a confirmed PSK (bug, also on main): [`bug_qam_read_as_confirmed_psk`].
-const KNOWN_QAM: [&str; 2] = ["--seed 7646 ", "--seed 7729 "];
-
-/// RTTY cases confidently wrong (bug, also on main): [`bug_rtty_75_bd_confidently_wrong`].
-const KNOWN_RTTY: [&str; 2] = [
-    "RTTY RY 75 Bd shift 170 Hz 30 dB",
-    "RTTY RY 75 Bd shift 425 Hz 30 dB",
 ];
 
 /// MFSK / MT63-like cases that lose their reading, also on main (known gap):
@@ -80,10 +68,6 @@ const KNOWN_MFSK: [&str; 2] = [
     "fsk --levels 4 --baud 100 --shift 200 --sr 8000 --freq 1500 --dur 10 --snr 30 ",
     "pseudo-ofdm",
 ];
-
-/// PSK-8 rect at 4 samples per symbol read as a confirmed QPSK (bug, also on main):
-/// [`bug_psk8_rect_4_sps_confirmed_qpsk`].
-const KNOWN_SUBHARMONIC: [&str; 1] = ["--seed 8518"];
 
 /// Clean BPSK / QPSK / PSK-8 (and at 15 / 30 dB) stay a confirmed PSK with the right order,
 /// Br within 0.1 % and the carrier within 0.01·Br.
@@ -140,7 +124,7 @@ fn clean_psk_stays_confirmed_with_its_parameters() {
 
 /// The cases of [`clean_psk_stays_confirmed_with_its_parameters`] that fail (see `KNOWN_CLEAN_PSK`).
 #[test]
-#[ignore = "known gap (also on main baada8f): clean PSK only a guess — X^N line low / medium with a π/4 or unsettled reason, rect 300 Bd at 8000 Hz, RRC 0.2 at 4 samples per symbol; see KNOWN_CLEAN_PSK"]
+#[ignore = "known gap: clean PSK only a guess — rect BPSK 300 Bd at 8000 Hz without an ADP clock, QPSK with the π/4-DQPSK reading open, PSK-8 RRC 0.2 at 4 samples per symbol read FSK-2; see KNOWN_CLEAN_PSK"]
 fn known_gap_clean_psk_not_confirmed() {
     assert_none(&run(only(clean_psk_cases(), &KNOWN_CLEAN_PSK)));
 }
@@ -188,7 +172,10 @@ fn psk_through_fading_and_echo_never_confidently_wrong() {
 
 /// QAM-16 / 32 / 64 clean, at 25 dB and through fading / echoes (14…30 dB) at two Br / SR
 /// ratios: never a confident PSK or other class; the QAM alternative when ambiguous; a QAM
-/// guess of ambiguous evidence has no n-Ary. Clean ones mostly read QAM.
+/// guess of ambiguous evidence has no n-Ary. Clean ones mostly read QAM. (QAM-32 clean at
+/// 25 dB with an X⁸ line, seed 7646, and QAM-64 at 4 samples per symbol through 0.2 Hz fading
+/// with a weak X⁴ line, seed 7729, read a confirmed PSK until the symbols at the line's Br and
+/// carrier, without the line's symmetry, left PSK or QAM open.)
 fn qam_cases() -> Vec<(String, sa_core::Signal, bool)> {
     let mut cases: Vec<(String, sa_core::Signal, bool)> = Vec::new();
     let mut seed = 7600u64;
@@ -236,10 +223,7 @@ fn qam_cases() -> Vec<(String, sa_core::Signal, bool)> {
 
 #[test]
 fn qam_clean_and_through_channels_never_a_confident_psk() {
-    let cases: Vec<_> = qam_cases()
-        .into_iter()
-        .filter(|c| !KNOWN_QAM.iter().any(|k| c.0.contains(k)))
-        .collect();
+    let cases = qam_cases();
     let out: Vec<_> = cases
         .par_iter()
         .map(|(n, s, clean)| (n, *clean, auto(s)))
@@ -279,31 +263,6 @@ fn qam_clean_and_through_channels_never_a_confident_psk() {
         clean_qam * 2 >= clean_n,
         "clean read QAM {clean_qam}/{clean_n}"
     );
-}
-
-/// The QAM cases of [`qam_clean_and_through_channels_never_a_confident_psk`] that read a
-/// confirmed PSK (`KNOWN_QAM`).
-#[test]
-#[ignore = "BUG (also on main baada8f): QAM-32 clean at 25 dB (8000 Hz, 1200 Bd) reads a \
-            confirmed PSK-8 0.65 (X^8 medium, kurtosis 1.45, no QAM evidence), QAM-64 through \
-            0.2 Hz two-path fading at 20 dB (9600 Hz, 2400 Bd) a confirmed QPSK 0.65 (kurtosis \
-            1.54, no qam_unsettled)"]
-fn bug_qam_read_as_confirmed_psk() {
-    let cases: Vec<_> = qam_cases()
-        .into_iter()
-        .filter(|c| KNOWN_QAM.iter().any(|k| c.0.contains(k)))
-        .collect();
-    assert_eq!(cases.len(), KNOWN_QAM.len());
-    let fails: Vec<String> = cases
-        .par_iter()
-        .filter_map(|(n, s, _)| {
-            let r = auto(s);
-            let v = qam_checks(&r);
-            println!("{n}: {v:?}: {}", summary(&r));
-            (!v.is_empty()).then(|| format!("{n}: {v:?}: {}", summary(&r)))
-        })
-        .collect();
-    assert_none(&fails);
 }
 
 /// PSK-3 / 6 / 16 (clean and 20 dB), and QPSK / BPSK through fading: no confirmed PSK order
@@ -388,16 +347,12 @@ fn rtty_cases() -> Vec<Case> {
     cases
 }
 
+/// Also the RY idles at 75 Bd, 170 / 425 Hz, 30 dB that repeat every 0.2 s (an image line's
+/// period) and read a confident analog FM until the keyed runs (their transitions on a grid of
+/// half bits) told them from an image.
 #[test]
 fn rtty_idle_ry_and_text_read_fsk2() {
-    assert_none(&run(without(rtty_cases(), &KNOWN_RTTY)));
-}
-
-/// The cases of [`rtty_idle_ry_and_text_read_fsk2`] that fail (see `KNOWN_RTTY`).
-#[test]
-#[ignore = "BUG: RY RTTY at 75 Bd, 170 / 425 Hz, 30 dB, is a confident Analog FM (fax-like) 0.49 (also on main): AOF's two-tone track repeats every two characters (0.2 s, an image line's period) and ADP's clock is weak"]
-fn bug_rtty_75_bd_confidently_wrong() {
-    assert_none(&run(only(rtty_cases(), &KNOWN_RTTY)));
+    assert_none(&run(rtty_cases()));
 }
 
 /// MFSK modes keep their reading after the keying-comb rule: the top class is MFSK-N with the
@@ -495,7 +450,7 @@ fn mfsk_modes_keep_their_reading() {
 
 /// The cases of [`mfsk_modes_keep_their_reading`] that fail (see `KNOWN_MFSK`).
 #[test]
-#[ignore = "known gap (also on main baada8f): 4-FSK 100 Bd / 200 Hz at 30 dB reads unknown (ADP 1100 Bd, 0.4), MT63-like 64-tone pseudo-OFDM reads noise-like (guess)"]
+#[ignore = "known gap: 4-FSK 100 Bd / 200 Hz at 30 dB reads unknown (ADP 1100 Bd, 0.4), MT63-like 64-tone pseudo-OFDM reads noise-like (guess)"]
 fn known_gap_mfsk_readings() {
     assert_none(&run(only(mfsk_cases(), &KNOWN_MFSK)));
 }
@@ -623,14 +578,9 @@ fn subharmonic_cases() -> Vec<Case> {
     cases
 }
 
+/// Also the PSK-8 rect at 9600 Hz, 35 dB (seed 8518) whose `z⁴/|z|³` has a clear X⁴ line and
+/// read a confirmed QPSK until its symbols (r₄ 0.05, r₈ 0.66) named the PSK-8.
 #[test]
 fn subharmonic_2400_bd_never_confirmed_at_1200() {
-    assert_none(&run(without(subharmonic_cases(), &KNOWN_SUBHARMONIC)));
-}
-
-/// The cases of [`subharmonic_2400_bd_never_confirmed_at_1200`] that fail (see `KNOWN_SUBHARMONIC`).
-#[test]
-#[ignore = "BUG (also on main baada8f): PSK-8 rect 2400 Bd at 9600 Hz, 35 dB, reads a confirmed QPSK 0.53 (X^N n-Ary 4 medium, nothing unsettles it)"]
-fn bug_psk8_rect_4_sps_confirmed_qpsk() {
-    assert_none(&run(only(subharmonic_cases(), &KNOWN_SUBHARMONIC)));
+    assert_none(&run(subharmonic_cases()));
 }

@@ -5,7 +5,8 @@
 //!   other wrong answer (the QAM hint's windowed `E|y|⁴`, the X⁴ comb under a PSK-8 reading,
 //!   the standard orders);
 //! * QAM-16 / QAM-64 through the same fading: never a confident PSK (rings that come and go
-//!   leave PSK or QAM open); C4FM through fading: never confidently wrong;
+//!   leave PSK or QAM open); C4FM through fading: never confidently wrong, an MFSK reading
+//!   with its tone spacing within 3 % (X^N's lines on the tones);
 //! * an idling RTTY (ITA-2 on a repeated character, reversals): never an MFSK of more tones
 //!   than an alphabet has (it read "MFSK-116"…"MFSK-234" from the line spectrum at the
 //!   character rate), never confidently wrong;
@@ -19,7 +20,7 @@ use k_common::*;
 use k4t_common::*;
 use rayon::prelude::*;
 use sa_analysis::classify::rules::MFSK_COMB_MAX_TONES;
-use sa_analysis::classify::{GUESS_CAP, SignalClass};
+use sa_analysis::classify::{ClassifyResult, GUESS_CAP, SignalClass};
 use sa_core::Signal;
 
 /// QPSK / PSK-8 through one static echo of ½…1¼ symbol at −3…−6 dB (gain ±0.5…0.7): no
@@ -205,14 +206,50 @@ fn c4fm_through_fading_is_never_confidently_wrong() {
     );
 }
 
-/// C4FM at 48 kHz under 0.5–2 Hz flat Rayleigh fading is a confirmed MFSK-4, but AOF reads
-/// its tone spacing (what Apply writes as the shift) 1068–1094 Hz instead of 1200 (also on
-/// main): the spacing must be within 3 %.
+/// C4FM at 48 kHz (10 samples per symbol) through flat Rayleigh fading 0.5 / 1 / 2 Hz at 15 /
+/// 25 dB. AOF reads the tones of a 4-level CPFSK whose frequency pulse never dwells pulled
+/// towards the centre (spacing 1068–1094 Hz instead of 1200, what Apply writes as the shift);
+/// X^N's X⁴ lines on the tones give them exactly. Every MFSK reading has its spacing within
+/// 3 % (and no other class is confirmed); at least four of the six read MFSK.
 #[test]
-#[ignore = "known issue (AOF): C4FM at 48 kHz under 0.5–2 Hz flat fading reads a tone \
-            spacing of 1068–1094 Hz instead of 1200"]
 fn c4fm_48k_tone_spacing_under_flat_fading() {
+    let out: Vec<(String, ClassifyResult)> = c4fm_fading_cases()
+        .into_par_iter()
+        .map(|(w, y)| (w, auto(&y)))
+        .collect();
     let mut fails = Vec::new();
+    let mut mfsk = 0;
+    for (w, r) in &out {
+        println!("{w}: {}", summary(r));
+        if r.class == SignalClass::Mfsk {
+            mfsk += 1;
+            if !r
+                .params
+                .spacing_hz
+                .is_some_and(|d| (d - 1200.0).abs() <= 0.03 * 1200.0)
+            {
+                fails.push(format!(
+                    "{w}: spacing {:?}: {}",
+                    r.params.spacing_hz,
+                    summary(r)
+                ));
+            }
+        } else if r.confidence > GUESS_CAP {
+            fails.push(format!("{w}: confident {}: {}", r.label, summary(r)));
+        }
+    }
+    assert!(
+        fails.is_empty(),
+        "{} failures:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+    assert!(mfsk >= 4, "only {mfsk} of {} read MFSK", out.len());
+}
+
+/// The C4FM cases of [`c4fm_48k_tone_spacing_under_flat_fading`] as `(name, signal)`.
+fn c4fm_fading_cases() -> Vec<(String, Signal)> {
+    let mut v = Vec::new();
     let mut seed = 900u64;
     for fd in [0.5f64, 1.0, 2.0] {
         for snr in [15.0, 25.0] {
@@ -220,22 +257,26 @@ fn c4fm_48k_tone_spacing_under_flat_fading() {
             let spec = format!("c4fm --sr 48000 --dur 5 --freq 6000 --seed {seed}");
             let a: Vec<&str> = spec.split_whitespace().collect();
             let y = noisy(&two_path_fading(&make(&a), fd, 0, 0.0, seed + 3), snr, seed);
-            let r = auto(&y);
-            let w = format!("{spec} flat fading {fd} Hz, {snr} dB");
-            println!("{w}: {}", summary(&r));
-            let ok = r.class == SignalClass::Mfsk
-                && r.params
-                    .spacing_hz
-                    .is_some_and(|d| (d - 1200.0).abs() <= 0.03 * 1200.0);
-            if !ok {
-                fails.push(format!(
-                    "{w}: spacing {:?}: {}",
-                    r.params.spacing_hz,
-                    summary(&r)
-                ));
-            }
+            v.push((format!("{spec} flat fading {fd} Hz, {snr} dB"), y));
         }
     }
+    v
+}
+
+/// Every C4FM case of [`c4fm_48k_tone_spacing_under_flat_fading`] reads MFSK-4.
+#[test]
+#[ignore = "known gap: C4FM at 48 kHz through 0.5 Hz (seed 901) and 2 Hz (seed 905) flat \
+            fading at 15 dB has no ADP clock: a QPSK guess on an X⁴ tone line / unknown (AOF's \
+            2 ms default block spans ten symbols)"]
+fn c4fm_48k_under_flat_fading_reads_mfsk4() {
+    let fails: Vec<String> = c4fm_fading_cases()
+        .into_par_iter()
+        .filter_map(|(w, y)| {
+            let r = auto(&y);
+            println!("{w}: {}", summary(&r));
+            (r.label != "MFSK-4").then(|| format!("{w}: {}", summary(&r)))
+        })
+        .collect();
     assert!(
         fails.is_empty(),
         "{} failures:\n{}",

@@ -28,8 +28,11 @@
 //!    * AOF ([`crate::fsk::aof`], A-1…A-3) on [`AOF_MAX_S`] s — for a near-constant envelope
 //!      (kurtosis below [`AOF_MAX_KURTOSIS`]), or when X^N saw an FSK-like pair of tones;
 //!    * the order of the data on the equalized symbols ([`symbol_order`], PhasePlane's blind
-//!      equalizer, P-46) — only when X^N's line is that of periodic symbols
-//!      ([`rules::periodic_symbols`]: a serial-tone modem's sync and probes);
+//!      equalizer, P-46) — when X^N's line is that of periodic symbols
+//!      ([`rules::periodic_symbols`]: a serial-tone modem's sync and probes), else to check
+//!      the order of an X⁸ line or of a weak or not-high X⁴ line
+//!      ([`rules::line_symbols_at`]: QAM-32's first line is at X⁸, a rect PSK-8 at 4 samples
+//!      per symbol has an X⁴ line);
 //!    * Find CT and ADP for OFDM ([`crate::ofdm`], O-1…O-11) on [`CT_MAX_S`] s — for a wide
 //!      ([`CT_MIN_BW_HZ`]), Gaussian-like (kurtosis ≥ [`CT_MIN_KURTOSIS`]), line-less band;
 //!    * pseudo-OFDM ([`crate::ofdm::pseudo_ofdm`], O-35) — for a comb of at least 3 lines in
@@ -457,6 +460,9 @@ pub struct AofSummary {
     /// image (facsimile 60–240 lines per minute, SSTV) repeat with the picture; random data
     /// does not.
     pub track_period: Option<TrackPeriod>,
+    /// The grid on which the intervals between the keying's transitions lie ([`run_grid`]):
+    /// keyed data dwell in runs of whole bits, an image's frequency in runs of any length.
+    pub run_grid: Option<RunGrid>,
     /// Block length, samples.
     pub block: usize,
     /// Seconds analysed.
@@ -558,6 +564,9 @@ pub struct Tools {
     /// The order of the data measured on the equalized symbols ([`symbol_order`], K-4): only
     /// for X^N's line of periodic symbols ([`rules::periodic_symbols`]).
     pub symbols: Option<symbol_order::SymbolOrder>,
+    /// The order of X^N's line checked on the equalized symbols ([`symbol_order`], K-4 /
+    /// H-4): an X⁸ line or a weak or not-high X⁴ line ([`rules::line_symbols_at`]).
+    pub line_order: Option<symbol_order::SymbolOrder>,
     /// Tools not run, or failed: `tool: reason`.
     pub skipped: Vec<String>,
 }
@@ -811,6 +820,130 @@ pub fn tone_run_p90s(r: &crate::fsk::aof::AofResult) -> Vec<Option<f64>> {
             })
         })
         .collect()
+}
+
+/// The grid of a keying's transitions in AOF's track ([`AofSummary::run_grid`], [`run_grid`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct RunGrid {
+    /// The grid step, s: every interval between two transitions is about a whole number of
+    /// it (keyed data: the bit or half a bit; ITA-2's 1.5 stop bits put its intervals on
+    /// half bits).
+    pub step_s: f64,
+    /// `|mean e^{j2π·d/step}|` over the intervals `d` (1: every interval a whole number of
+    /// steps; intervals of any length: about `1/√intervals`).
+    pub coherence: f64,
+    /// Intervals measured.
+    pub intervals: usize,
+}
+
+/// Fewest intervals of [`run_grid`].
+pub const RUN_GRID_MIN_INTERVALS: usize = 40;
+/// The smallest step [`run_grid`] tries, in AOF steps (the transition instants are known to
+/// about half a step).
+pub const RUN_GRID_MIN_STEPS: f64 = 4.0;
+/// Largest gap between the last good point on one tone and the first on the next for a
+/// transition of [`run_grid`], in AOF blocks (a keying passes in about a block; a gradient
+/// or a grey run of an image leaves a longer gap and gives no instant).
+pub const RUN_GRID_MAX_GAP_BLOCKS: f64 = 2.0;
+
+/// [`AofSummary::run_grid`]: points assigned to AOF's tones as in [`tone_run_quartile`] (runs
+/// of at least two points; a single point is a glitch), a transition where a run on one tone
+/// is followed by a run on another within [`RUN_GRID_MAX_GAP_BLOCKS`] blocks, at the midpoint
+/// of the gap (the block-centre times are biased the same way on both sides, so the midpoint
+/// is not); the intervals are those between the two transitions of each run that has one at
+/// both ends. The step is searched from [`RUN_GRID_MIN_STEPS`] AOF steps up to the lower
+/// decile of the intervals (a coarser step fits any narrow set of intervals), on a grid fine
+/// enough that the phase of the longest intervals (upper decile) moves by at most 0.05
+/// cycle, and the best coherence is reported. Keyed data dwell in runs of whole bits (an
+/// ITA-2 idling on RY at 75 Bd, 170 Hz, 30 dB: 0.9 or more); an image's runs have any length
+/// (the synthetic facsimile of the tests about 0.3). `None` with fewer than two tones or
+/// [`RUN_GRID_MIN_INTERVALS`] intervals.
+pub fn run_grid(r: &crate::fsk::aof::AofResult) -> Option<RunGrid> {
+    let tones = &r.tones.tones;
+    if tones.len() < 2 || r.sr <= 0.0 {
+        return None;
+    }
+    let d = tones
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .fold(f64::INFINITY, f64::min);
+    let assign = |f: f64, q: f32| -> Option<usize> {
+        if f64::from(q) < r.quality.used {
+            return None;
+        }
+        let (k, e) = tones
+            .iter()
+            .enumerate()
+            .map(|(k, &t)| (k, (f - t).abs()))
+            .min_by(|x, y| x.1.total_cmp(&y.1))?;
+        (e <= 0.3 * d).then_some(k)
+    };
+    // Runs: (tone, first point's time, last point's time, index of the last point).
+    let mut runs: Vec<(usize, f64, f64, usize)> = Vec::new();
+    let mut cur: Option<(usize, f64, f64, usize, usize)> = None;
+    let close = |c: Option<(usize, f64, f64, usize, usize)>, runs: &mut Vec<_>| {
+        if let Some((k, t0, t1, i1, n)) = c
+            && n >= 2
+        {
+            runs.push((k, t0, t1, i1));
+        }
+    };
+    for (i, p) in r.points.iter().enumerate() {
+        match (assign(p.f, p.q), cur) {
+            (Some(k), Some((ck, t0, _, i1, n))) if k == ck && i1 + 1 == i => {
+                cur = Some((ck, t0, p.t, i, n + 1));
+            }
+            (a, c) => {
+                close(c, &mut runs);
+                cur = a.map(|k| (k, p.t, p.t, i, 1));
+            }
+        }
+    }
+    close(cur, &mut runs);
+    let max_gap = RUN_GRID_MAX_GAP_BLOCKS * r.params.block as f64 / r.sr;
+    // The transition between runs j and j + 1 (None: same tone or a long gap).
+    let transition = |j: usize| -> Option<f64> {
+        let (a, b) = (runs.get(j)?, runs.get(j + 1)?);
+        (a.0 != b.0 && b.1 - a.2 <= max_gap).then_some(0.5 * (a.2 + b.1))
+    };
+    let mut iv: Vec<f64> = (1..runs.len().saturating_sub(1))
+        .filter_map(|j| Some(transition(j)? - transition(j - 1)?))
+        .filter(|v| *v > 0.0)
+        .collect();
+    if iv.len() < RUN_GRID_MIN_INTERVALS {
+        return None;
+    }
+    iv.sort_by(f64::total_cmp);
+    let p10 = iv[iv.len() / 10];
+    let p90 = iv[(iv.len() * 9 / 10).min(iv.len() - 1)];
+    let lo = RUN_GRID_MIN_STEPS * r.params.step.max(1) as f64 / r.sr;
+    if !(p10 > lo && p90 > 0.0) {
+        return None;
+    }
+    let coherence = |g: f64| {
+        let (mut c, mut s) = (0.0f64, 0.0f64);
+        for &v in &iv {
+            let ph = std::f64::consts::TAU * v / g;
+            c += ph.cos();
+            s += ph.sin();
+        }
+        (c * c + s * s).sqrt() / iv.len() as f64
+    };
+    let mut best = (lo, 0.0f64);
+    let mut g = lo;
+    while g <= p10 {
+        let c = coherence(g);
+        if c > best.1 {
+            best = (g, c);
+        }
+        // d(phase of p90) = p90 · dg / g² ≤ 0.05 cycle.
+        g *= 1.0 + 0.05 * g / p90;
+    }
+    Some(RunGrid {
+        step_s: best.0,
+        coherence: best.1,
+        intervals: iv.len(),
+    })
 }
 
 /// Periods of an image line read by [`track_period`], s: 0.2…1.1 s (facsimile at 240…60 lines
@@ -1338,6 +1471,7 @@ pub fn classify(
             run_p25_s: tone_run_quartile(&r),
             tone_run_p90_s: tone_run_p90s(&r),
             track_period: track_period(&r),
+            run_grid: run_grid(&r),
             block: r.params.block,
             seconds: osecs,
         });
@@ -1362,6 +1496,20 @@ pub fn classify(
                 Some(ps.frame_symbols),
                 &stage(progress, 0.7, 0.72),
             ),
+        )?;
+        timings.push(Timing {
+            stage: "symbol_order",
+            ms: ms(t),
+        });
+    } else if let Some(x) = &tools.harmonics
+        && let Some((br, fc)) = rules::line_symbols_at(&feats, x, &tools)
+    {
+        // The order of an X⁸ line or a weak X⁴ line, checked on the symbols (K-4 / H-4).
+        let t = Instant::now();
+        tools.line_order = tool(
+            &mut tools.skipped,
+            "symbol order",
+            symbol_order::measure(&frag, br, fc, None, &stage(progress, 0.7, 0.72)),
         )?;
         timings.push(Timing {
             stage: "symbol_order",
@@ -1539,4 +1687,71 @@ pub fn classify(
         timings,
         warnings,
     })
+}
+
+#[cfg(test)]
+mod run_grid_tests {
+    use super::*;
+    use crate::fsk::aof::{AofParams, AofPoint, analyse};
+
+    /// AOF points (step 4 samples at 8000 Hz) of a two-tone track whose runs last `runs` s in
+    /// turn, a transition block of low quality between them.
+    fn track(runs: &[f64]) -> crate::fsk::aof::AofResult {
+        let (sr, step) = (8000.0, 4usize);
+        let dt = step as f64 / sr;
+        let mut pts = Vec::new();
+        let mut t = 0.0;
+        for (i, &d) in runs.iter().enumerate() {
+            let f = if i % 2 == 0 { 1415.0 } else { 1585.0 };
+            let end = t + d;
+            // One low-quality block straddling the transition.
+            pts.push(AofPoint {
+                t,
+                f: 1500.0,
+                q: 0.2,
+            });
+            t += dt;
+            while t < end {
+                pts.push(AofPoint { t, f, q: 1.0 });
+                t += dt;
+            }
+        }
+        let p = AofParams {
+            block: 16,
+            step,
+            ..AofParams::default()
+        };
+        analyse(pts, (1300.0, 1700.0), (0, 1), sr, p)
+    }
+
+    /// Keyed runs (whole half bits of 75 Bd, an RY idle's 1, 1.5, 2, 2.5 bits) lie on a grid
+    /// of half a bit; runs of any length (2–32 ms, as an image's) do not.
+    #[test]
+    fn keyed_runs_lie_on_a_grid_image_runs_do_not() {
+        let bit = 1.0 / 75.0;
+        let pattern = [
+            2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.5, 1.0, 1.0, 1.0, 1.0, 1.0, 2.5,
+        ];
+        let keyed: Vec<f64> = pattern.iter().cycle().take(600).map(|k| k * bit).collect();
+        let g = run_grid(&track(&keyed)).expect("a grid");
+        assert!(g.coherence >= rules::RUN_GRID_KEYED, "{g:?}");
+        assert!(g.intervals >= RUN_GRID_MIN_INTERVALS, "{g:?}");
+        // The step is a whole fraction of half a bit.
+        let k = 0.5 * bit / g.step_s;
+        assert!((k - k.round()).abs() < 0.05, "{g:?}");
+        // Pseudo-random lengths 2–32 ms.
+        let mut x = 12345u64;
+        let image: Vec<f64> = (0..600)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                0.002 + 0.03 * ((x >> 11) as f64 / (1u64 << 53) as f64)
+            })
+            .collect();
+        let g = run_grid(&track(&image)).expect("a grid");
+        assert!(g.coherence < 0.5, "{g:?}");
+        // Too few transitions: none.
+        assert_eq!(run_grid(&track(&keyed[..20])), None);
+    }
 }

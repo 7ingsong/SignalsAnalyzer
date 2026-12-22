@@ -9,13 +9,14 @@
 //! nothing.
 //!
 //! `k4_never_confidently_wrong_400` asserts that the violations are a subset of [`KNOWN`]
-//! (30 before the K-4 fixes after 0.9.0, see the CHANGELOG; five remain, each with its
-//! reason). The channel is applied by `k5t_common::run`; the generator specs:
+//! (30 before the K-4 fixes after 0.9.0, see the CHANGELOG; four remain, each with its
+//! reason; #133, an RRC PSK-8 through a tilt and an echo whose X⁸ comb tooth 3·Br/8 off read
+//! a confirmed PSK-8, is no longer confirmed since the line's order is checked on its
+//! symbols). The channel is applied by `k5t_common::run`; the generator specs:
 //!   #41 Psk8 48000 16393 3600 Notch(5, 0.61) 12.5 dB: `psk8 --baud 3600 --pulse rect --sr 48000 --freq 16393 --dur 4 --seed 1794` -> PSK-8 (0.55) (carrier err 0.250·Br)
 //!   #51 Bpsk 24000 5160 2400 Notch(6, 0.73) 9 dB: `bpsk --baud 2400 --pulse rect --sr 24000 --freq 5160 --dur 4 --seed 1652` -> MSK/GMSK (0.78) (carrier err 0.250·Br)
 //!   #107 Bpsk 24000 5597 1200 Notch(10, 0.59) 26 dB: `bpsk --baud 1200 --pulse rrc --alpha 0.8 --sr 24000 --freq 5597 --dur 4 --seed 1936` -> MSK/OQPSK-like (0.52) (carrier err 0.250·Br)
 //!   #110 Pi4 8000 2114 2000 Notch(4, 0.65) 13 dB: `pi4-dqpsk --baud 2000 --pulse rrc --alpha 0.5 --sr 8000 --freq 2114 --dur 4 --seed 2123` -> QPSK (0.61) (carrier err 0.125·Br)
-//!   #133 Psk8 24000 10546 300 TiltEcho(0.48, 55, 0.44) 10 dB: `psk8 --baud 300 --pulse rrc --alpha 0.35 --sr 24000 --freq 10546 --dur 4 --seed 2655` -> PSK-8 (0.65) (carrier err 0.375·Br)
 
 mod k5t_common;
 mod k_common;
@@ -32,7 +33,7 @@ fn sweep(seed: u64, n: usize, deep: bool) -> Vec<Outcome> {
 
 /// The K-4 violations left in the 400 cases, with the reason no channel-robust evidence in
 /// the tools' summaries tells them apart (a fix needs a new measurement).
-const KNOWN: [(&str, &str); 5] = [
+const KNOWN: [(&str, &str); 4] = [
     (
         "#41",
         "rect PSK-8 through a notch at the band edge: X⁸'s comb teeth are equal, the auto band \
@@ -57,12 +58,6 @@ const KNOWN: [(&str, &str); 5] = [
          sideline as strong, no hump edges, and the notch raised the envelope kurtosis to 1.39 \
          — a multipath QPSK's (the π/4 reading is raised only below 1.3, or the multipath \
          QPSK goldens become guesses)",
-    ),
-    (
-        "#133",
-        "RRC PSK-8 through a tilt and an echo: X⁸ chose a comb tooth 3·Br/8 off with its \
-         sidelines 3.6 dB under it, as a multipath QPSK golden's carrier line (3.0 dB) whose \
-         centre estimate moved 0.21·Br",
     ),
 ];
 
