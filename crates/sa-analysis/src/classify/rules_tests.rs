@@ -3203,8 +3203,9 @@ fn clear_line_symbols_raise_only_a_trusted_line() {
         let r = support(&off);
         assert!(r.support < 0.85 - 1e-9, "{centre:?}: {r:?}");
     }
-    // A strong X² pair at ±0.326·Br (OQPSK's pair at ±Br/2 of its true Br): no raise; at
-    // ±0.5·Br (a rect pulse's clock lines) the Br explains it.
+    // A strong X² pair at ±0.326·Br (OQPSK's pair at ±Br/2 of its true Br): no raise. At
+    // ±0.5·Br an OQPSK's pair at its own Br (no raise) unless a rect pulse is established
+    // (its clock lines); at ±0.75·Br the Br explains it.
     let x2 = |off_br: f64| {
         let mut t = base();
         t.harmonics.as_mut().unwrap().order_lines = vec![
@@ -3224,7 +3225,11 @@ fn clear_line_symbols_raise_only_a_trusted_line() {
         t
     };
     assert!(support(&x2(0.326)).support < 0.85 - 1e-9);
-    assert!(support(&x2(0.5)).support >= 0.85 - 1e-9);
+    assert!(support(&x2(0.5)).support < 0.85 - 1e-9);
+    let mut rect = x2(0.5);
+    rect.harmonics.as_mut().unwrap().pair_sinc_nulls = true;
+    assert!(support(&rect).support >= 0.85 - 1e-9);
+    assert!(support(&x2(0.75)).support >= 0.85 - 1e-9);
 }
 
 /// K-1 / K-4: an X⁸ line whose X⁴ lines read as a notched QPSK, but whose symbols have the

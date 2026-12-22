@@ -457,7 +457,12 @@ fn multitone_confidence_holds_at_high_snr() {
 /// 12 kHz) gives clear QPSK symbols at a wrong Br or carrier and read a confident QPSK
 /// 0.71–0.78 (Br 2760 / 1800 / 600); an RRC PSK-8 through two-path fading whose X⁸ line is one
 /// comb tooth (−0.125·Br) off the carrier read a confirmed PSK-8 0.85 at 3156 Hz. None may be
-/// confident with a wrong class, Br or carrier.
+/// confident with a wrong class, Br or carrier, and no OQPSK's QPSK reading is raised to a
+/// strong line's support (rect OQPSK at its own Br 2400 Bd / 9600 Hz, X² pair at ±Br/2: main
+/// 0.51, raised to 0.71 before the ±Br/2 rule).
+///
+/// Note: the truth accepts a QPSK reading of an OQPSK, as the classifier gives it today
+/// (main too); K-1 asks for "MSK/OQPSK-like", which is not what this test checks.
 #[test]
 fn line_symbols_confirm_no_wrong_br_or_carrier() {
     let oqpsk = |br: f64, fc: f64| Truth {
@@ -482,6 +487,10 @@ fn line_symbols_confirm_no_wrong_br_or_carrier() {
             oqpsk(300.0, 2880.0),
         ),
         (
+            "qpsk --oqpsk --pulse rect --sr 9600 --baud 2400 --freq 2400 --snr 30 --seed 31026",
+            oqpsk(2400.0, 2400.0),
+        ),
+        (
             "psk --order 8 --pulse rrc --alpha 0.35 --multipath --sr 9600 --baud 2400 \
              --freq 3456 --snr 20 --seed 276",
             Truth::psk(8, 2400.0, 3456.0),
@@ -494,8 +503,20 @@ fn line_symbols_confirm_no_wrong_br_or_carrier() {
         let s = make(&a);
         (spec, t, s)
     })
-    .collect();
-    let fails = sweep(cases);
+    .collect::<Vec<_>>();
+    let raised: Vec<String> = cases
+        .par_iter()
+        .filter(|(spec, _, _)| spec.contains("--oqpsk"))
+        .filter_map(|(spec, _, s)| {
+            let r = auto(s);
+            r.ranked
+                .iter()
+                .any(|x| x.label == "QPSK" && x.support >= 0.85 - 1e-9)
+                .then(|| format!("{spec}: QPSK raised: {}", summary(&r)))
+        })
+        .collect();
+    let mut fails = sweep(cases);
+    fails.extend(raised);
     assert!(
         fails.is_empty(),
         "{} failures:\n{}",

@@ -2920,7 +2920,10 @@ const X2_PAIR_MIN_DB: f64 = 15.0;
 /// …and within this of each other, dB.
 const X2_PAIR_SPREAD_DB: f64 = 6.0;
 /// [`line_boost_ok`]: an X² pair's offset from the carrier on the `k·Br/4` grid within this
-/// × Br is explained by the Br (a rect pulse's clock lines, an MSK / OQPSK pair).
+/// × Br is explained by the Br (a rect pulse's clock lines, an MSK pair) — except a pair at
+/// ±Br/2 without an established rect pulse ([`super::XnSummary::pair_sinc_nulls`] or the
+/// hump's sinc nulls): the X² pair of an OQPSK at its own Br (rect OQPSK at 2400 Bd / 9600 Hz:
+/// 34.6 / 31.3 dB at ±0.5·Br, clear QPSK symbols, raised 0.51 → 0.71 without this).
 const X2_PAIR_GRID_TOL_BR: f64 = 0.03;
 
 /// X^N's line checked on the symbols ([`line_symbols_at`]) is within
@@ -2942,7 +2945,9 @@ fn line_on_centre(f: &Features, x: &super::XnSummary, t: &Tools) -> bool {
 ///   tooth next to the carrier gives clear symbols once the AFC moved there; a rect OQPSK at
 ///   300 Bd whose X⁴ line is 0.25·Br off the centre);
 /// * no strong X² pair symmetric about the carrier at an offset the Br does not explain (off
-///   the `k·Br/4` grid): the X² structure of an OQPSK / MSK whose Br X^N did not get.
+///   the `k·Br/4` grid: the X² structure of an OQPSK / MSK whose Br X^N did not get), nor at
+///   ±Br/2 without an established rect pulse (an OQPSK at its own Br,
+///   [`X2_PAIR_GRID_TOL_BR`]).
 ///
 /// Without these the reading is still a line note (the PSK may be confirmed at the line's own
 /// confidence); only the raise to a strong line's support is withheld.
@@ -2953,15 +2958,21 @@ fn line_boost_ok(f: &Features, x: &super::XnSummary, t: &Tools) -> bool {
     if !matches!(x.confidence, Some("medium" | "high")) || !line_on_centre(f, x, t) {
         return false;
     }
+    let rect = x.pair_sinc_nulls
+        || x.hump_carrier
+            .is_some_and(|h| h.method == super::hump::HumpMethod::Nulls);
     let x2: Vec<&super::XnLine> = x.order_lines.iter().filter(|l| l.n == 2).collect();
     let off_grid_pair = x2.iter().enumerate().any(|(i, a)| {
         x2[i + 1..].iter().any(|b| {
             let off = (a.carrier - fc).abs() / br;
             let q = off * 4.0;
+            let off_grid = (q - q.round()).abs() / 4.0 > X2_PAIR_GRID_TOL_BR;
+            // ±Br/2: an OQPSK's pair unless a rect pulse explains it.
+            let oqpsk_pair = !off_grid && q.round() == 2.0 && !rect;
             (a.carrier + b.carrier - 2.0 * fc).abs() <= LINE_CENTRE_AGREE_BR * br
                 && a.prominence_db.min(b.prominence_db) >= X2_PAIR_MIN_DB
                 && (a.prominence_db - b.prominence_db).abs() <= X2_PAIR_SPREAD_DB
-                && (q - q.round()).abs() / 4.0 > X2_PAIR_GRID_TOL_BR
+                && (off_grid || oqpsk_pair)
         })
     });
     !off_grid_pair
