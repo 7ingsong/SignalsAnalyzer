@@ -556,6 +556,12 @@ struct RawArgs {
     /// SigMF archive (.sigmf): recording to read, 1-based (default: the first).
     #[arg(long, value_name = "K", default_value_t = 1)]
     recording: usize,
+    /// Aaronia `.aid`: also read the contiguous following part files (`…_part0001_…`,
+    /// `…_part0002_…`) as one signal; parts that do not continue without a gap are never
+    /// joined (the gap in µs is reported). `--raw-sr` replaces the rate derived from the
+    /// header timer.
+    #[arg(long)]
+    join_parts: bool,
     /// Read only this segment (`--start` / `--duration` of the commands that have them).
     #[arg(skip)]
     seg: SegArgs,
@@ -626,6 +632,11 @@ impl RawArgs {
         !self.forced_raw() && sa_io::sigmf::is_sigmf(file)
     }
 
+    /// `true` if `file` is an Aaronia `.aid` (by its block header) read natively.
+    fn is_aid(&self, file: &std::path::Path) -> bool {
+        !self.forced_raw() && sa_io::aid::is_aid(file)
+    }
+
     /// 0-based index of the SigMF archive recording.
     fn recording_index(&self) -> Result<usize> {
         if self.recording == 0 {
@@ -633,6 +644,50 @@ impl RawArgs {
         }
         Ok(self.recording - 1)
     }
+}
+
+/// Open the Aaronia `.aid` recording `file` (`--join-parts`, `--raw-sr`).
+fn open_aid(file: &std::path::Path, r: &RawArgs) -> Result<sa_io::AidFile> {
+    let o = sa_io::aid::AidOptions {
+        sample_rate: r.raw_sr,
+        ..Default::default()
+    };
+    sa_io::AidFile::open_with(file, r.join_parts, &o)
+        .with_context(|| format!("opening {}", file.display()))
+}
+
+/// Peak and RMS of I and Q of an `.aid` recording, read in blocks.
+fn aid_stats(f: &sa_io::AidFile) -> Result<Vec<(f32, f32)>> {
+    const BLOCK: u64 = 1 << 20;
+    let (mut peak, mut sum) = ([0f32; 2], [0f64; 2]);
+    let mut start = 0;
+    while start < f.frames() {
+        if let Samples::Complex(v) = f.read_range(start, BLOCK)? {
+            for z in v.iter() {
+                peak[0] = peak[0].max(z.re.abs());
+                peak[1] = peak[1].max(z.im.abs());
+                sum[0] += f64::from(z.re) * f64::from(z.re);
+                sum[1] += f64::from(z.im) * f64::from(z.im);
+            }
+        }
+        start += BLOCK;
+    }
+    let n = f.frames().max(1) as f64;
+    Ok((0..2)
+        .map(|i| (peak[i], (sum[i] / n).sqrt() as f32))
+        .collect())
+}
+
+/// The `Label: value` lines of an `.aid` recording's metadata.
+fn write_aid_rows(out: &mut impl Write, f: &sa_io::AidFile) -> Result<()> {
+    for (k, v) in f.info().rows() {
+        if k.is_empty() {
+            writeln!(out, "  {v}")?;
+        } else {
+            writeln!(out, "{k}: {v}")?;
+        }
+    }
+    Ok(())
 }
 
 /// Open the SigMF recording `file` (`--recording`).
@@ -1811,6 +1866,11 @@ fn load_signal(file: &PathBuf, r: &RawArgs, channel: u16) -> Result<sa_core::Sig
         let rec = open_sigmf(file, r)?;
         return read_sigmf(&rec, r, channel, file);
     }
+    if r.is_aid(file) {
+        let f = open_aid(file, r)?;
+        let e = f.extent();
+        return Ok(f.read_segment_with_progress(r.segment(&e)?, go)?);
+    }
     if r.is_raw(file) {
         let f = RawFile::open(file, raw_format(file, r)?)
             .with_context(|| format!("opening {}", file.display()))?;
@@ -2024,6 +2084,9 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
 /// sonogram) without the UI.
 fn preview(a: &PreviewArgs, out: &mut impl Write) -> Result<()> {
     // A SigMF archive: the recording of --recording.
+    if a.raw.is_aid(&a.file) {
+        return preview_aid(a, out);
+    }
     let probe = if a.raw.is_sigmf(&a.file) {
         sa_io::FileProbe::probe_sigmf(&a.file, a.raw.recording_index()?)
     } else {
@@ -2109,6 +2172,110 @@ fn preview(a: &PreviewArgs, out: &mut impl Write) -> Result<()> {
         } else {
             "real"
         }
+    )?;
+    writeln!(out, "Envelope peak: {:.6} ({})", pv.peak, dbfs(pv.peak))?;
+    if let Some((f, db)) = pv.strongest() {
+        writeln!(out, "Strongest line: {f:.1} Hz, {db:.1} dB (SA dB)")?;
+    }
+    writeln!(
+        out,
+        "Level (SA dB): floor {:.1} dB, top {:.1} dB",
+        pv.floor_db, pv.top_db
+    )?;
+    if let Some(o) = &a.output
+        && pv.cols > 0
+    {
+        let img = sa_render::render_columns_scaled(
+            &pv.sono,
+            &pv.peaks,
+            pv.bins,
+            &sa_render::LevelMap {
+                top_db: pv.top_db,
+                range_db: pv.range_db,
+                alc: false,
+            },
+            sa_render::Palette::Sa,
+            pv.level_k,
+        );
+        img.save_png(o)
+            .with_context(|| format!("writing {}", o.display()))?;
+        writeln!(
+            out,
+            "Wrote {}x{} preview to {}",
+            img.width,
+            img.height,
+            o.display()
+        )?;
+    }
+    Ok(())
+}
+
+/// `sa preview` of an Aaronia `.aid`: the same bounded strided read and quick sonogram, from
+/// the block layout.
+fn preview_aid(a: &PreviewArgs, out: &mut impl Write) -> Result<()> {
+    let probe = sa_io::FileProbe::probe(&a.file)
+        .with_context(|| format!("opening {}", a.file.display()))?;
+    writeln!(out, "File: {}", a.file.display())?;
+    writeln!(out, "Detected: {}", probe.format_line())?;
+    if let Some(n) = &probe.note {
+        writeln!(out, "Note: {n}")?;
+    }
+    for l in probe.express_lines() {
+        writeln!(out, "  {l}")?;
+    }
+    let f = open_aid(&a.file, &a.raw)?;
+    let rate = f.sample_rate();
+    // The probe above is the cheap one the Open file dialog uses; the full scan follows.
+    writeln!(
+        out,
+        "Scanned: {} Hz, {}",
+        rate,
+        f.info()
+            .rows()
+            .iter()
+            .find(|(k, _)| k == "Gaps")
+            .map_or("", |(_, v)| v.as_str())
+    )?;
+    if a.raw.raw_sr.is_some() {
+        writeln!(out, "Sample rate: {rate} Hz (--raw-sr)")?;
+    }
+    let plan = sa_io::ReadPlan {
+        columns: a.columns.max(1),
+        min_frames: a.fft.max(8),
+        budget_bytes: a.budget_mb.max(1) << 20,
+    };
+    let t0 = std::time::Instant::now();
+    let read = sa_io::aid::read_strided(&f, &plan, &|| false)
+        .with_context(|| format!("reading {}", a.file.display()))?;
+    let pv = sa_analysis::preview::compute(
+        &read.chunks,
+        read.total_frames,
+        read.whole,
+        rate,
+        &sa_analysis::preview::PreviewParams {
+            fft_size: a.fft.max(8),
+            ..Default::default()
+        },
+        &|| false,
+    )
+    .map_err(|_| anyhow::anyhow!("cancelled"))?;
+    writeln!(
+        out,
+        "Read: {} bytes in {} columns ({}), {} ms",
+        read.bytes_read,
+        pv.cols,
+        if read.whole {
+            "whole file"
+        } else {
+            "decimated"
+        },
+        t0.elapsed().as_millis()
+    )?;
+    writeln!(
+        out,
+        "Frames: {} ({:.3} s, complex I/Q)",
+        pv.total_frames,
+        pv.duration_secs()
     )?;
     writeln!(out, "Envelope peak: {:.6} ({})", pv.peak, dbfs(pv.peak))?;
     if let Some((f, db)) = pv.strongest() {
@@ -2275,6 +2442,23 @@ fn info(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
         }
         return Ok(());
     }
+    if a.raw.is_aid(&a.file) {
+        let f = open_aid(&a.file, &a.raw)?;
+        let i = f.info();
+        writeln!(out, "Format: Aaronia .aid, 24 bit I/Q")?;
+        writeln!(out, "Kind: complex (I/Q)")?;
+        writeln!(out, "File size: {} bytes", i.file_len)?;
+        for p in i.files.iter().filter(|_| i.files.len() > 1) {
+            writeln!(out, "  part file: {}", p.display())?;
+        }
+        writeln!(out, "Sample rate: {} Hz", i.sample_rate)?;
+        writeln!(out, "Samples: {}", i.frames)?;
+        writeln!(out, "Duration: {:.6} s", i.duration_secs())?;
+        write_aid_rows(out, &f)?;
+        writeln!(out, "Statistics:")?;
+        print_component_stats(out, "data", &aid_stats(&f)?)?;
+        return Ok(());
+    }
     if a.raw.is_raw(&a.file) {
         let fmt = raw_format(&a.file, &a.raw)?;
         if let Some(c) = sa_io::RawHints::from_path(&a.file).center_hz {
@@ -2418,6 +2602,15 @@ fn info_segment(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
             parts.push((format!("channel {}", c + 1), s.samples));
         }
         (format!("SigMF {}", rec.meta.datatype), rec.extent(), parts)
+    } else if raw.is_aid(&a.file) {
+        let f = open_aid(&a.file, &raw)?;
+        let e = f.extent();
+        let s = f.read_segment_with_progress(raw.segment(&e)?, go)?;
+        (
+            "Aaronia .aid, 24 bit I/Q".to_string(),
+            e,
+            vec![("data".into(), s.samples)],
+        )
     } else if raw.is_raw(&a.file) {
         let fmt = raw_format(&a.file, &raw)?;
         let f =

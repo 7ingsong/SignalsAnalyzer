@@ -120,10 +120,23 @@ pub fn preview_job(
         bytes_read: 0,
         elapsed: Duration::ZERO,
     };
-    if let Some(fmt) = fmt {
-        let cancel = || ctx.is_cancelled();
+    let cancel = || ctx.is_cancelled();
+    // An Aaronia .aid is decoded by its block layout (the default format is only the raw
+    // view for Use options); with Use options on it is previewed as the data it is told to be.
+    let aid = format.is_none() && matches!(data.probe.kind, sa_io::ProbeKind::Aid(_));
+    let source = if aid {
+        Some(sa_io::aid::AidFile::open_preview(path).and_then(|a| {
+            sa_io::aid::read_strided(&a, plan, &cancel).map(|r| (r, a.sample_rate()))
+        }))
+    } else {
         // A SigMF pair's samples are in its .sigmf-data.
-        let read = match sa_io::read_strided(data.probe.data_path(), &fmt, plan, &cancel) {
+        fmt.map(|fmt| {
+            sa_io::read_strided(data.probe.data_path(), &fmt, plan, &cancel)
+                .map(|r| (r, fmt.sample_rate))
+        })
+    };
+    if let Some(source) = source {
+        let (read, rate) = match source {
             Ok(r) => r,
             Err(sa_io::Error::Cancelled) => return Err(Cancelled),
             Err(e) => return Ok(Err(format!("{}: {e}", path.display()))),
@@ -134,7 +147,7 @@ pub fn preview_job(
             &read.chunks,
             read.total_frames,
             read.whole,
-            fmt.sample_rate,
+            rate,
             &PreviewParams::default(),
             &cancel,
         )
@@ -328,6 +341,9 @@ pub fn file_kind(path: &Path) -> (String, bool) {
         };
         return (k.into(), true);
     }
+    if ext == "aid" {
+        return ("Aaronia .aid".into(), true);
+    }
     if sa_io::has_raw_extension(path) {
         let k = match sa_io::parse_raw_kind(&ext) {
             Some((t, true)) => format!("{t} I/Q"),
@@ -434,6 +450,9 @@ pub enum ExplorerAction {
         recording: usize,
         channel: u16,
     },
+    /// Open an Aaronia `.aid` recording by its block headers; `join_parts` reads the
+    /// contiguous following part files as one signal (the "Join parts" check box).
+    OpenAid { path: PathBuf, join_parts: bool },
 }
 
 /// Bits choices (SA: 8 / 16 / 24 / 32 / float; A/B is the byte order).
@@ -487,6 +506,9 @@ pub struct Explorer {
     pub use_options: bool,
     /// U-1 "Remove DC offset": open with the exact mean removed (off at start; not saved).
     pub remove_dc: bool,
+    /// F-9 "Join parts": an Aaronia `.aid` opens together with the contiguous parts after it
+    /// (off at start: one part, files can be 2 GB each; not saved).
+    pub join_parts: bool,
     pub opts: DataOptions,
     /// File the options were prefilled for, and whether it was a WAV.
     opts_for: Option<PathBuf>,
@@ -542,6 +564,7 @@ impl Explorer {
             auto_preview: true,
             use_options: false,
             remove_dc: false,
+            join_parts: false,
             opts: DataOptions::default(),
             opts_for: None,
             opts_from_wav: false,
@@ -646,6 +669,21 @@ impl Explorer {
             format,
             sigmf,
         })
+    }
+
+    /// Part files found next to the selected `.aid` (two or more), from its preview.
+    fn aid_part_count(&self) -> Option<usize> {
+        let sel = self.selected.as_ref()?;
+        let Some((k, Ok(d))) = self.preview.shown() else {
+            return None;
+        };
+        if &k.path != sel {
+            return None;
+        }
+        match &d.probe.kind {
+            sa_io::ProbeKind::Aid(i) => i.parts.as_ref().map(|p| p.files.len()).filter(|n| *n > 1),
+            _ => None,
+        }
     }
 
     /// Prefill the options for the selected file from its preview (header / guess), or keep
@@ -769,12 +807,13 @@ impl Explorer {
         // What the file is: from its preview, else (Ok / Enter before the preview arrived)
         // a quick header probe. `data`: the file the samples are read from (the .sigmf-data
         // of a SigMF pair whose metadata is selected).
-        let (by_header, default, data, sigmf) = match self.preview.shown() {
+        let (by_header, default, data, sigmf, aid) = match self.preview.shown() {
             Some((k, Ok(d))) if k.path == path => (
                 d.probe.opens_by_header(),
                 d.format,
                 d.probe.data_path().to_path_buf(),
                 matches!(d.probe.kind, sa_io::ProbeKind::Sigmf(_)),
+                matches!(d.probe.kind, sa_io::ProbeKind::Aid(_)),
             ),
             _ => match FileProbe::probe(&path) {
                 Ok(p) => (
@@ -782,6 +821,7 @@ impl Explorer {
                     p.default_format(),
                     p.data_path().to_path_buf(),
                     matches!(p.kind, sa_io::ProbeKind::Sigmf(_)),
+                    matches!(p.kind, sa_io::ProbeKind::Aid(_)),
                 ),
                 Err(_) => return Some(ExplorerAction::OpenHeader(path)),
             },
@@ -796,6 +836,12 @@ impl Explorer {
             if let Some(f) = default {
                 return Some(ExplorerAction::OpenData(data, f));
             }
+        }
+        if aid {
+            return Some(ExplorerAction::OpenAid {
+                path,
+                join_parts: self.join_parts,
+            });
         }
         if sigmf {
             let (recording, channel) = self.sigmf_pick;
@@ -1360,6 +1406,18 @@ impl Explorer {
                  I/Q). Only 0 Hz changes: no filter, no transient. Info shows the removed \
                  offset; the file itself is not modified.",
             );
+        // F-9: several part files of one Aaronia recording.
+        if let Some(n) = self.aid_part_count() {
+            ui.checkbox(&mut self.join_parts, "Join parts")
+                .on_hover_text(format!(
+                    "Aaronia .aid: read this part and the contiguous parts after it ({n} part \
+                     files in the folder) as one signal; parts that do not continue without a \
+                     gap are never joined. Off: only the selected part opens (files can be \
+                     2 GB). Memory does not grow with the number of parts: the files are \
+                     memory-mapped, a recording over 300 MB asks for a segment (Segment…) and \
+                     only that segment is decoded."
+                ));
+        }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if ui
@@ -1632,6 +1690,34 @@ mod tests {
     }
 
     /// U-1: "Remove DC offset" is off in a new explorer, also with a remembered folder.
+    /// F-9: an `.aid` opens by its block headers; "Join parts" is passed on, off by default,
+    /// and offered only when part files are found.
+    #[test]
+    fn aid_choice_carries_join_parts() {
+        let p = std::path::absolute(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../sa-io/tests/data/aaronia_part0000.aid"
+        ))
+        .unwrap();
+        let mut ex = Explorer::new(false);
+        ex.selected = Some(p.clone());
+        let want = |join_parts| {
+            Some(ExplorerAction::OpenAid {
+                path: p.clone(),
+                join_parts,
+            })
+        };
+        assert_eq!(ex.choice(), want(false));
+        ex.join_parts = true;
+        assert_eq!(ex.choice(), want(true));
+    }
+
+    #[test]
+    fn join_parts_is_off_by_default() {
+        assert!(!Explorer::new(false).join_parts);
+        assert!(!Explorer::new(true).join_parts);
+    }
+
     #[test]
     fn remove_dc_is_off_by_default() {
         assert!(!Explorer::new(false).remove_dc);

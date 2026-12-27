@@ -44,6 +44,13 @@ pub enum LoadSource {
     /// A SigMF recording (F-11): recording `recording` of an archive (0 for a pair), channel
     /// `channel` (0-based).
     Sigmf { recording: usize, channel: u16 },
+    /// An Aaronia `.aid` recording (F-9; unofficial layout): `join_parts` reads the
+    /// contiguous following part files as one signal, `sample_rate` replaces the rate derived
+    /// from the header timer.
+    Aid {
+        join_parts: bool,
+        sample_rate: Option<f64>,
+    },
 }
 
 /// Whether a file opens whole or as a segment (U-7).
@@ -381,6 +388,18 @@ pub fn probe(path: PathBuf, force_raw: bool, opts: LoadOptions, ctx: &JobContext
             ctx,
         );
     }
+    // An Aaronia .aid is recognised by its block header, whatever the extension.
+    if !force_raw && sa_io::aid::is_aid(&path) {
+        return load_with(
+            path,
+            LoadSource::Aid {
+                join_parts: false,
+                sample_rate: None,
+            },
+            opts,
+            ctx,
+        );
+    }
     if force_raw || sa_io::looks_raw(&path) {
         let hints = sa_io::RawHints::from_path(&path);
         // A WAV that cannot be read as data (compressed codec) is an error, never a byte-0
@@ -427,6 +446,13 @@ pub fn open_spec(source: LoadSource) -> sa_session::OpenSpec {
         LoadSource::Sigmf { recording, channel } => {
             sa_session::OpenSpec::Sigmf { recording, channel }
         }
+        LoadSource::Aid {
+            join_parts,
+            sample_rate,
+        } => sa_session::OpenSpec::Aid {
+            join_parts,
+            sample_rate,
+        },
     }
 }
 
@@ -639,6 +665,35 @@ pub fn load_with(
                 );
                 Ok((sig, op, details, r.meta.sa_meta.clone()))
             }),
+        LoadSource::Aid {
+            join_parts,
+            sample_rate,
+        } => {
+            let o = sa_io::aid::AidOptions {
+                sample_rate,
+                ..Default::default()
+            };
+            sa_io::aid::AidFile::open_cancellable(&path, join_parts, &o, &|| ctx.is_cancelled())
+                .and_then(|a| {
+                    let i = a.info();
+                    // Sample rate and samples are rows of the info panel already.
+                    let mut details =
+                        vec![("File size".to_string(), format!("{} bytes", i.file_len))];
+                    details.extend(i.rows());
+                    let sig = a.read_segment_with_progress(segment, &mut progress)?;
+                    let op = OpRecord::new(
+                        "open_aid",
+                        json!({
+                            "path": path,
+                            "join_parts": join_parts,
+                            "sample_rate": i.sample_rate,
+                            "sample_rate_source": i.rate_source.describe(),
+                            "frequency": i.center_hz,
+                        }),
+                    );
+                    Ok((sig, op, details, None))
+                })
+        }
     };
     let (mut signal, mut op, mut details, meta) = match res {
         Ok(v) => v,
@@ -710,7 +765,7 @@ pub fn load_with(
         params.hz_scale = false;
     }
     // A SigMF recording's RF centre (captures[0] core:frequency) follows the document.
-    if matches!(op.name.as_str(), "open_sigmf" | "open_wav")
+    if matches!(op.name.as_str(), "open_sigmf" | "open_wav" | "open_aid")
         && let Some(f) = op.params.get("frequency").and_then(|f| f.as_f64())
     {
         params.rf_centre = Some(f);
@@ -1915,6 +1970,57 @@ mod tests {
             }
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F-9: an Aaronia `.aid` opens straight from `probe` (no dialog): complex signal at the
+    /// rate of the header timer, centre frequency, the unofficial-layout Recorder row, a
+    /// session spec; the joined parts and the rate override reach the signal.
+    #[test]
+    fn aid_opens_directly() {
+        let p0 = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../sa-io/tests/data/aaronia_part0000.aid"
+        ));
+        let p = p0.clone();
+        let h = sa_jobs::spawn("probe", move |ctx| {
+            probe(p, false, LoadOptions::default(), ctx)
+        });
+        let Some(sa_jobs::JobOutcome::Done(Ok(JobResult::Loaded(l)))) = h.join() else {
+            panic!("an .aid must load without a dialog");
+        };
+        assert_eq!(l.signal.info.sample_rate, 10e6);
+        assert_eq!(l.signal.samples.len(), 24 * 1011);
+        assert!(l.signal.samples.as_complex().is_some());
+        assert_eq!(l.params.rf_centre, Some(789_884_542.0));
+        let row = |k: &str| {
+            l.details
+                .iter()
+                .find(|(a, _)| a == k)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(
+            row("Recorder").as_deref(),
+            Some("Aaronia .aid (reverse-engineered layout)")
+        );
+        assert!(row("Gaps").is_some_and(|g| g == "0 gaps"));
+        assert!(row("Part").is_some_and(|g| g.contains("part 1 of 2")));
+        assert_eq!(
+            l.source.unwrap().open,
+            sa_session::OpenSpec::Aid {
+                join_parts: false,
+                sample_rate: None
+            }
+        );
+        let src = LoadSource::Aid {
+            join_parts: true,
+            sample_rate: Some(8e6),
+        };
+        let h = sa_jobs::spawn("load", move |ctx| load(p0, src, ctx));
+        let Some(sa_jobs::JobOutcome::Done(Ok(JobResult::Loaded(l)))) = h.join() else {
+            panic!("joined load failed");
+        };
+        assert_eq!(l.signal.samples.len(), 48 * 1011);
+        assert_eq!(l.signal.info.sample_rate, 8e6);
     }
 
     /// Round 2 (minor 2): 50 Save As / open cycles keep the metadata the same size and the

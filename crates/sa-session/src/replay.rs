@@ -80,8 +80,20 @@ pub fn source_extent(path: &Path, spec: &OpenSpec) -> Result<Extent, String> {
         OpenHow::Sigmf { recording, .. } => {
             sa_io::sigmf::Recording::open(path, recording).map(|r| r.extent())
         }
+        OpenHow::Aid {
+            join_parts,
+            sample_rate,
+        } => sa_io::aid::AidFile::open_with(path, join_parts, &aid_options(sample_rate))
+            .map(|a| a.extent()),
     };
     r.map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn aid_options(sample_rate: Option<f64>) -> sa_io::aid::AidOptions {
+    sa_io::aid::AidOptions {
+        sample_rate,
+        ..Default::default()
+    }
 }
 
 fn open_source_inner(
@@ -99,6 +111,17 @@ fn open_source_inner(
             .and_then(|r| r.read_segment_with_progress(segment, &mut p)),
         OpenHow::Sigmf { recording, channel } => sa_io::sigmf::Recording::open(path, recording)
             .and_then(|r| r.read_segment_with_progress(channel, segment, &mut p)),
+        OpenHow::Aid {
+            join_parts,
+            sample_rate,
+        } => sa_io::aid::AidFile::open_cancellable(
+            path,
+            join_parts,
+            &aid_options(sample_rate),
+            // The header scan polls the progress callback for a stop request.
+            &|| progress(0.0).is_break(),
+        )
+        .and_then(|a| a.read_segment_with_progress(segment, &mut p)),
     };
     let r = r.map_err(|e| match e {
         sa_io::Error::Cancelled => StepError::Cancelled,
@@ -860,5 +883,36 @@ mod tests {
             None
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An `.aid` source (F-9) replays by its spec: whole, a segment, the joined parts, and a
+    /// rate override.
+    #[test]
+    fn aid_source_replays() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../sa-io/tests/data");
+        let p0 = std::path::Path::new(data).join("aaronia_part0000.aid");
+        let go = &|_: f32| std::ops::ControlFlow::Continue(());
+        let spec = |join_parts, sample_rate| OpenSpec::Aid {
+            join_parts,
+            sample_rate,
+        };
+        let one = open_source(&p0, &spec(false, None), go).unwrap();
+        assert_eq!((one.samples.len(), one.info.sample_rate), (24 * 1011, 10e6));
+        let both = open_source(&p0, &spec(true, None), go).unwrap();
+        assert_eq!(both.samples.len(), 48 * 1011);
+        let seg = open_source_segment(
+            &p0,
+            &spec(true, Some(5e6)),
+            Some(Segment::new(24_000, 500)),
+            go,
+        )
+        .unwrap();
+        assert_eq!((seg.samples.len(), seg.info.sample_rate), (500, 5e6));
+        assert_eq!(
+            seg.samples.as_complex().unwrap(),
+            &both.samples.as_complex().unwrap()[24_000..24_500]
+        );
+        let e = source_extent(&p0, &spec(true, None)).unwrap();
+        assert_eq!(e.frames, 48 * 1011);
     }
 }

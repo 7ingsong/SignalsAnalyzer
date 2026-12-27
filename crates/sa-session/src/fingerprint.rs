@@ -78,17 +78,23 @@ impl Fingerprint {
             .iter()
             .map(|p| Self::of_file(p))
             .collect::<std::io::Result<Vec<_>>>()?;
+        Ok(Self::combine(&parts))
+    }
+
+    /// One fingerprint of several files: sizes summed, hashes of the per-file hashes, the
+    /// latest modification time.
+    fn combine(parts: &[Fingerprint]) -> Fingerprint {
         let join = |f: &dyn Fn(&Fingerprint) -> &str| {
             let s: String = parts.iter().map(f).collect::<Vec<_>>().join(":");
             format!("{:016x}", fnv1a(s.as_bytes()))
         };
-        Ok(Fingerprint {
+        Fingerprint {
             size: parts.iter().map(|p| p.size).sum(),
             mtime_ns: parts.iter().filter_map(|p| p.mtime_ns).max(),
             head: join(&|p| p.head.as_str()),
             tail: join(&|p| p.tail.as_str()),
             segment: None,
-        })
+        }
     }
 
     /// Fingerprint of a source read as `open` and, if given, only its `segment` (U-7): the
@@ -100,6 +106,22 @@ impl Fingerprint {
         segment: Option<Segment>,
     ) -> std::io::Result<Fingerprint> {
         let mut fp = Self::of(path)?;
+        // An Aaronia .aid read with its following parts joined (F-9): every part file counts,
+        // so a changed later part is noticed (the part files that follow by number, whether or
+        // not they turn out contiguous).
+        if let OpenSpec::Aid {
+            join_parts: true, ..
+        } = open
+        {
+            let files = sa_io::aid::following_parts(path);
+            if files.len() > 1 {
+                let parts = files
+                    .iter()
+                    .map(|p| Self::of_file(p))
+                    .collect::<std::io::Result<Vec<_>>>()?;
+                fp = Self::combine(&parts);
+            }
+        }
         if let Some(seg) = segment {
             fp.segment = Some(segment_hash(path, open, seg).map_err(std::io::Error::other)?);
         }
@@ -354,5 +376,48 @@ mod tests {
         let e = Fingerprint::of(&p).unwrap();
         assert_eq!((e.size, e.head.len()), (0, 16));
         let _ = std::fs::remove_file(&p);
+    }
+
+    /// An `.aid` source read with its parts joined is fingerprinted over every part file; one
+    /// read alone over the first only.
+    #[test]
+    fn aid_joined_fingerprint_covers_all_parts() {
+        let data =
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../sa-io/tests/data"));
+        let d = tmp("aid-fp");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for n in ["aaronia_part0000.aid", "aaronia_part0001.aid"] {
+            std::fs::copy(data.join(n), d.join(n)).unwrap();
+        }
+        let p0 = d.join("aaronia_part0000.aid");
+        let one = OpenSpec::Aid {
+            join_parts: false,
+            sample_rate: None,
+        };
+        let joined = OpenSpec::Aid {
+            join_parts: true,
+            sample_rate: None,
+        };
+        let a1 = Fingerprint::of_source(&p0, &one, None).unwrap();
+        let aj = Fingerprint::of_source(&p0, &joined, None).unwrap();
+        assert_eq!(aj.size, 2 * a1.size);
+        // Change the second part: only the joined fingerprint notices.
+        let p1 = d.join("aaronia_part0001.aid");
+        let mut b = std::fs::read(&p1).unwrap();
+        let k = b.len() - 100;
+        b[k] ^= 0xFF;
+        std::fs::write(&p1, b).unwrap();
+        assert!(
+            Fingerprint::of_source(&p0, &one, None)
+                .unwrap()
+                .content_matches(&a1)
+        );
+        assert!(
+            !Fingerprint::of_source(&p0, &joined, None)
+                .unwrap()
+                .content_matches(&aj)
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

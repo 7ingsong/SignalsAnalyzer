@@ -5353,6 +5353,15 @@ impl eframe::App for SaApp {
                 crate::explorer::ExplorerAction::OpenData(p, f) => {
                     self.start_load_with(p, LoadSource::Raw(f), opts)
                 }
+                crate::explorer::ExplorerAction::OpenAid { path, join_parts } => self
+                    .start_load_with(
+                        path,
+                        LoadSource::Aid {
+                            join_parts,
+                            sample_rate: None,
+                        },
+                        opts,
+                    ),
                 crate::explorer::ExplorerAction::OpenSigmf {
                     path,
                     recording,

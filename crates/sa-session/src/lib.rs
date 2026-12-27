@@ -100,6 +100,17 @@ pub enum OpenSpec {
         #[serde(default)]
         channel: u16,
     },
+    /// As an Aaronia `.aid` recording (F-9; unofficial layout): optionally with the
+    /// contiguous following part files joined, optionally with the sample rate given by the
+    /// user instead of the one derived from the header timer.
+    Aid {
+        /// Read the contiguous parts after this file as one signal.
+        #[serde(default)]
+        join_parts: bool,
+        /// Sample rate override, Hz.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sample_rate: Option<f64>,
+    },
 }
 
 /// A decoded [`OpenSpec`].
@@ -111,6 +122,11 @@ pub enum OpenHow {
     Raw(RawFormat),
     /// A SigMF recording: (recording index, channel).
     Sigmf { recording: usize, channel: u16 },
+    /// An Aaronia `.aid` recording: (join parts, sample rate override).
+    Aid {
+        join_parts: bool,
+        sample_rate: Option<f64>,
+    },
 }
 
 impl OpenSpec {
@@ -184,6 +200,13 @@ impl OpenSpec {
                 recording: *recording,
                 channel: *channel,
             },
+            OpenSpec::Aid {
+                join_parts,
+                sample_rate,
+            } => OpenHow::Aid {
+                join_parts: *join_parts,
+                sample_rate: *sample_rate,
+            },
         })
     }
 
@@ -214,6 +237,19 @@ impl OpenSpec {
                 }
                 if channel > 0 {
                     s.push_str(&format!(", channel {}", channel + 1));
+                }
+                s
+            }
+            Ok(OpenHow::Aid {
+                join_parts,
+                sample_rate,
+            }) => {
+                let mut s = "Aaronia .aid".to_string();
+                if join_parts {
+                    s.push_str(", parts joined");
+                }
+                if let Some(r) = sample_rate {
+                    s.push_str(&format!(", {r} Hz"));
                 }
                 s
             }
@@ -733,6 +769,32 @@ mod tests {
             view: serde_json::Value::Null,
         });
         s
+    }
+
+    #[test]
+    fn aid_spec_round_trip() {
+        let spec = OpenSpec::Aid {
+            join_parts: true,
+            sample_rate: Some(2.5e6),
+        };
+        let back: OpenSpec = serde_json::from_str(&serde_json::to_string(&spec).unwrap()).unwrap();
+        assert_eq!(back, spec);
+        assert_eq!(
+            spec.how(),
+            Ok(OpenHow::Aid {
+                join_parts: true,
+                sample_rate: Some(2.5e6)
+            })
+        );
+        assert_eq!(spec.describe(), "Aaronia .aid, parts joined, 2500000 Hz");
+        let min: OpenSpec = serde_json::from_str(r#"{"kind": "aid"}"#).unwrap();
+        assert_eq!(
+            min,
+            OpenSpec::Aid {
+                join_parts: false,
+                sample_rate: None
+            }
+        );
     }
 
     #[test]
