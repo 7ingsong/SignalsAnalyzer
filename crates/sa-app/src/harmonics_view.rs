@@ -504,7 +504,7 @@ impl HarmonicsWin {
                 sono.control_hz = self
                     .bar
                     .control
-                    .then(|| f64::from(q.n) * (self.bar.carrier - q.carrier));
+                    .then_some(f64::from(q.n) * (self.bar.carrier - q.carrier));
                 sono.measure_block = if computing {
                     Some("Stⁿ is calculating a new signal".into())
                 } else if measuring {

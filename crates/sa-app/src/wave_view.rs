@@ -921,7 +921,7 @@ impl WaveView {
         let v = self.view?;
         let page = v.spp * self.visible_px;
         let whole = v.x0 <= 0.0 && v.x0 + page >= self.len as f64;
-        (!whole && self.sr > 0.0).then(|| (v.x0 / self.sr, (v.x0 + page) / self.sr))
+        (!whole && self.sr > 0.0).then_some((v.x0 / self.sr, (v.x0 + page) / self.sr))
     }
 
     /// Open showing `(t0, t1)` seconds (a derived window, U-4); clamped to the signal.
