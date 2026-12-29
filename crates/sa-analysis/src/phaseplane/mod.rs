@@ -1587,7 +1587,7 @@ impl SymbolSync {
     fn modulation_share(&self) -> Option<f64> {
         let mean_p = self.ac_mean.0.v.powi(2) + self.ac_mean.1.v.powi(2);
         let total = mean_p + self.ac_s.v;
-        (self.ac_s.v > 0.0 && mean_p > CARRIER_DOMINANT * total).then(|| self.ac_s.v / total)
+        (self.ac_s.v > 0.0 && mean_p > CARRIER_DOMINANT * total).then_some(self.ac_s.v / total)
     }
 
     /// Statistics of the symbols after `stats_from`.

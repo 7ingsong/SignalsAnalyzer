@@ -80,6 +80,30 @@ modified; Reopen and sessions read it the same way.
 WAV files are read with the program's own RIFF parser: PCM 8/16/24/32-bit, float 32/64 and
 WAVE_FORMAT_EXTENSIBLE. Stereo files load channel L, or both channels as I/Q.
 
+### Aaronia `.aid` recordings
+
+Aaronia RTSA / Spectran `.aid` I/Q files open directly (File ▸ Open file…, drop, or the
+command line): no question, no conversion. **The format is not documented by Aaronia**; the
+reader follows a reverse-engineered layout, and the Info panel says so in the Recorder row.
+
+* 24-bit I/Q, full scale ±1.0. The **centre frequency** comes from the file (0 = "not set"); the **sample
+  rate is not stored** in it: it is derived from the timer in the block headers (Info:
+  "derived from the header timer") and rounded to a round value (10 000 000 Hz for the
+  recordings it was built from). If it is wrong for your recording, use `--raw-sr` on the
+  command line; the app has no rate override for `.aid` yet.
+* Info shows the number of blocks, **N gaps** (lost blocks are filled with zeros so the time
+  axis stays right; where they are), the start time from the file name (local time of the
+  recorder, zone unknown) and the part: "part 2 of 3, contiguous with the previous and next
+  part", or the gap in µs when a neighbouring part does not continue.
+* A long recording is split into `…_part0000_…`, `…_part0001_…` files (2 GB each). By default
+  the selected part opens alone. The **Join parts** check box of the Open file dialog (shown
+  when part files are found next to the file; off at start) reads the selected part and the
+  contiguous parts after it (at most 256) as one signal; the command line has `--join-parts`.
+  Memory does not grow with the number of parts: the files are memory-mapped, and a recording
+  over 300 MB asks for a segment first (as every large file), so only that segment is decoded.
+* A centre frequency of 0 in the header is shown as "not set".
+* Use options (or `--raw`) reads the file as plain `i32` I/Q, headers included.
+
 ### SigMF recordings
 
 [SigMF](https://github.com/sigmf/SigMF) recordings open by their metadata, without any

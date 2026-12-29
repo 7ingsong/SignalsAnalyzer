@@ -234,6 +234,12 @@ impl RawHints {
     /// Hints from the extension and the file name of `path`.
     pub fn from_path(path: &Path) -> RawHints {
         let mut h = RawHints::default();
+        // An Aaronia .aid describes itself (header + `aid` module); its name is a date, a
+        // device id and a part number (`2020.01.02-03.04.05-AA.BB…-22_part0000_0.00s.aid`),
+        // none of it a rate or frequency.
+        if extension(path).as_deref() == Some("aid") {
+            return h;
+        }
         if let Some((t, iq)) = extension(path).as_deref().and_then(parse_raw_kind) {
             h.sample_type = Some(t);
             h.interleaved_iq = Some(iq);
@@ -552,5 +558,18 @@ mod tests {
         assert!(looks_raw(Path::new("/nonexistent/a.cf32")));
         assert!(!looks_raw(Path::new("/nonexistent/a.wav")));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Aaronia `.aid` names (date `03.04.05`, hex device `AA.BB…`, `-22`, `_part0000_0.00s`)
+    /// give no rate or centre: neither with the `.aid` extension (skipped) nor by the generic
+    /// name parser alone (same name under a raw extension).
+    #[test]
+    fn aid_names_are_no_hints() {
+        let stem = "2020.01.02-03.04.05-AA.BB.CC.DD.EE.FF-22_part0000_0.00s";
+        for ext in ["aid", "bin", "cf32"] {
+            let h = RawHints::from_path(Path::new(&format!("/d/{stem}.{ext}")));
+            assert_eq!((h.sample_rate, h.center_hz), (None, None), "{ext}");
+        }
+        assert!(RawHints::from_path(Path::new(&format!("{stem}.aid"))).is_empty());
     }
 }

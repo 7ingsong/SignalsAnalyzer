@@ -643,7 +643,7 @@ pub fn quick_freq(x: &Samples, sr: f64) -> Option<f64> {
                 den += di * di;
             }
             let period = num / den;
-            (period > 0.0).then(|| sr / period)
+            (period > 0.0).then_some(sr / period)
         }
         Samples::Complex(v) => {
             if v.len() < 2 {
