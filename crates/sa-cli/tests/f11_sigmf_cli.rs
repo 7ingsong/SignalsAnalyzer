@@ -1051,3 +1051,97 @@ fn info_statistics_skip_capture_headers() {
         "sa info statistics include the capture header bytes as samples: peaks {peaks:?}\n{t}"
     );
 }
+
+/// F-11: `sa info` of the WEFAX fixture prints the annotation's band relative to the centre,
+/// its width and the in-band power against the neighbourhood.
+#[test]
+fn info_prints_annotation_band_and_contrast() {
+    let f = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../sa-app/tests/data/wefax_northwood.sigmf-meta");
+    let t = ok(&["info", s(&f)]);
+    assert!(
+        t.contains("250 … 2550 Hz from the centre (width 2300 Hz)"),
+        "{t}"
+    );
+    let line = t
+        .lines()
+        .find(|l| l.contains("Annotation 1:") && l.contains("in-band"))
+        .unwrap_or_else(|| panic!("{t}"));
+    assert!(line.contains("width 2300 Hz"), "{line}");
+    let db: f64 = line
+        .split("in-band ")
+        .nth(1)
+        .and_then(|r| r.split(" dB").next())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("{line}"));
+    assert!(db > 3.0, "{line}");
+}
+
+/// F-11: `sa info` of a file with hostile annotation positions opens, lists the repair notes
+/// (at most 20, then "… and N more"), keeps listing the annotations it could place and does
+/// not touch the source files.
+#[test]
+fn info_shows_the_position_fix_notes_of_a_hostile_file() {
+    let d = tmp("hostile-info");
+    let anns: Vec<Value> = (0..300)
+        .map(|i| match i % 3 {
+            0 => json!({"core:sample_start": -3.5, "core:sample_count": 100.5,
+                        "core:freq_lower_edge": 1000.0, "core:freq_upper_edge": 2000.0}),
+            1 => json!({"core:sample_start": "nope", "core:sample_count": 10}),
+            _ => json!({"core:sample_start": 10.25, "core:sample_count": -1}),
+        })
+        .collect();
+    let m = d.join("h.sigmf-meta");
+    std::fs::write(
+        &m,
+        json!({"global": {"core:version": "1.2.0", "core:datatype": "cf32_le",
+                          "core:sample_rate": 8000.0},
+               "captures": [{"core:sample_start": 0, "core:frequency": 0.0}],
+               "annotations": anns})
+        .to_string(),
+    )
+    .unwrap();
+    let data = vec![0u8; 4000 * 8];
+    std::fs::write(d.join("h.sigmf-data"), &data).unwrap();
+    let before = (
+        std::fs::read(&m).unwrap(),
+        std::fs::read(d.join("h.sigmf-data")).unwrap(),
+    );
+    let t = ok(&["info", s(&m)]);
+    let notes: Vec<&str> = t
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.contains("annotation ") && l.contains(": ") && !l.starts_with("Annotation"))
+        .filter(|l| {
+            l.contains("clamped")
+                || l.contains("rounded")
+                || l.contains("taken as missing")
+                || l.contains("dropped")
+        })
+        .collect();
+    assert_eq!(notes.len(), 20, "{t}");
+    assert!(
+        notes[0].contains("annotation 1: negative core:sample_start clamped to 0"),
+        "{}",
+        notes[0]
+    );
+    assert!(
+        t.contains("… and ") && t.contains(" more annotation position fixes"),
+        "{t}"
+    );
+    // Each of the 300 annotations makes one or two fixes: 100 * (1 + 1 + 2) = 400 in all.
+    let more = t
+        .lines()
+        .find(|l| l.contains("more annotation position fixes"))
+        .and_then(|l| l.split("… and ").nth(1))
+        .and_then(|r| r.split(' ').next())
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or_else(|| panic!("{t}"));
+    assert_eq!(more, 400 - 20, "{t}");
+    // The placed annotations are still listed (200 of them; at most 50 checked, the rest counted).
+    assert!(t.contains("Annotation bands"), "{t}");
+    assert!(t.contains("… 150 more"), "{t}");
+    // The files are untouched.
+    assert_eq!(std::fs::read(&m).unwrap(), before.0);
+    assert_eq!(std::fs::read(d.join("h.sigmf-data")).unwrap(), before.1);
+}
