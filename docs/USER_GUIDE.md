@@ -107,7 +107,12 @@ or a `.sigmf` archive.
   The edges are absolute RF Hz; the plots use Hz from the centre, so the capture's
   `core:frequency` is subtracted (with several captures, the one that covers the annotation's
   start). A missing edge leaves the band open on that side, a missing `core:sample_count` runs to
-  the end, a count past the end is clipped, edges the wrong way round are swapped. Annotations
+  the end, a count past the end is clipped, edges the wrong way round are swapped. Odd positions
+  never stop a file from opening: a fractional start is rounded down and a fractional count up
+  (to cover), a negative start is clamped to 0 (the count shortened), a negative or non-numeric
+  count means "to the end", and an annotation whose start is not a number or that lies wholly
+  before sample 0 is dropped; each fix or drop is a **Note** in Signal info and `sa info`
+  ("annotation 3: negative core:sample_start clamped to 0"; the number is the annotation's position in the file, the same one the Info list and the plot show). Annotations
   outside the visible range are not drawn; a band that reaches past the view is clipped and its
   outline is open on that side. **Options ▸ Show annotations** (on by default, remembered) hides
   them; `--no-annotations` hides them for one run. `sa info` prints each annotation's band, width
@@ -119,7 +124,8 @@ or a `.sigmf` archive.
   seconds and Hz); **Shift spectrum** keeps them and moves them with the signal. Every other
   operation (Shift band down, Shift & resample, I/Q → Real, the inversions, detectors,
   correlations, Derivative, Correction of BR, ISD…) makes a window without annotations, since
-  the axes no longer mean the same. An opened segment ("Open a segment") keeps the annotations
+  the axes no longer mean the same; its Signal info says so
+  ("annotations not carried: … changes the frequency axis / time base"). An opened segment ("Open a segment") keeps the annotations
   that overlap it, with their times counted from the segment's start; a restored session reads
   them from the file again. In a real (`r…`) recording the edges are Hz from the capture's centre too
   (a centre of 0 uses them as given), drawn on the 0 … sample rate / 2 axis. A complex band moved past

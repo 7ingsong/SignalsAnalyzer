@@ -289,6 +289,17 @@ fn operations_keep_or_drop_annotations() {
         let d = r.run_op(src, Operation::new(kind));
         assert!(set(&r, d).is_none(), "{kind:?}");
         assert!(r.a.views[&d].sono.annotations.is_none());
+        // The Info of that window says why.
+        let note = r.a.views[&d]
+            .details
+            .iter()
+            .find(|(k, v)| k == "Note" && v.starts_with("annotations not carried: "))
+            .unwrap_or_else(|| panic!("{kind:?}: {:?}", r.a.views[&d].details));
+        assert!(
+            note.1.ends_with("changes the frequency axis / time base"),
+            "{note:?}"
+        );
+        assert!(note.1.contains(kind.label()), "{note:?}");
     }
     // The kept ones are drawn in their own windows.
     r.frames(2);
@@ -397,4 +408,192 @@ fn annotations_are_pruned_with_the_windows() {
     assert_eq!(r.a.annotations.len(), 1);
     r.a.close_all();
     assert!(r.a.annotations.is_empty());
+}
+
+/// The note appears only when the parent had annotations; a fragment holding none says so.
+#[test]
+fn not_carried_note_only_with_annotations() {
+    let mut r = Run::new();
+    let src = r.open();
+    r.frames(2);
+    let notes = |r: &Run, id: DocId| -> Vec<String> {
+        r.a.views[&id]
+            .details
+            .iter()
+            .filter(|(k, v)| k == "Note" && v.starts_with("annotations"))
+            .map(|(_, v)| v.clone())
+            .collect()
+    };
+    assert!(
+        notes(&r, src).is_empty(),
+        "the file itself: {:?}",
+        notes(&r, src)
+    );
+    // A result of a result without annotations: no second note.
+    let d = r.run_op(src, Operation::new(OpKind::Derivative));
+    assert_eq!(notes(&r, d).len(), 1);
+    let dd = r.run_op(d, Operation::new(OpKind::Derivative));
+    assert!(notes(&r, dd).is_empty(), "{:?}", notes(&r, dd));
+    // A kept operation adds none.
+    let k = r.run_op(src, Operation::new(OpKind::RemoveDc));
+    assert!(notes(&r, k).is_empty());
+}
+
+/// A cf32 SigMF file (3 s at 8 kHz, centre 100 kHz, zeros) with these annotations.
+fn write_sigmf(tag: &str, anns: serde_json::Value) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("sa-f11-app-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let m = d.join("t.sigmf-meta");
+    std::fs::write(
+        &m,
+        serde_json::json!({
+            "global": {"core:version": "1.2.0", "core:datatype": "cf32_le",
+                       "core:sample_rate": 8000.0},
+            "captures": [{"core:sample_start": 0, "core:frequency": 100000.0}],
+            "annotations": anns,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(d.join("t.sigmf-data"), vec![0u8; 24_000 * 8]).unwrap();
+    m
+}
+
+fn open_path(r: &mut Run, path: PathBuf) -> DocId {
+    let n = r.a.graph.len();
+    r.a.start_load(
+        path,
+        LoadSource::Sigmf {
+            recording: 0,
+            channel: 0,
+        },
+    );
+    r.pump("open", |a| a.graph.len() == n + 1);
+    *r.a.graph.ids().last().unwrap()
+}
+
+/// The `Note` rows of a document's Info that start with `prefix`.
+fn notes_of(r: &Run, id: DocId, prefix: &str) -> Vec<String> {
+    r.a.views[&id]
+        .details
+        .iter()
+        .filter(|(k, v)| k == "Note" && v.starts_with(prefix))
+        .map(|(_, v)| v.clone())
+        .collect()
+}
+
+/// Undo of the operation + Redo (a replay), and Close + Undo (a Reopen): the "annotations not
+/// carried" note is there once, not twice; the same for "none of them lies inside".
+#[test]
+fn not_carried_note_is_not_repeated_by_redo_or_reopen() {
+    let mut r = Run::new();
+    // One annotation in the first 0.1 s of a 3 s file.
+    let src = open_path(
+        &mut r,
+        write_sigmf(
+            "redo",
+            serde_json::json!([{"core:sample_start": 0, "core:sample_count": 800,
+                                "core:freq_lower_edge": 101000.0,
+                                "core:freq_upper_edge": 102000.0}]),
+        ),
+    );
+    r.frames(2);
+    assert!(r.a.annotations.contains_key(&src));
+    // A result that changes the axes, and a fragment (1 … 2 s) that holds none.
+    let d = r.run_op(src, Operation::new(OpKind::Derivative));
+    r.a.graph.get_mut(src).unwrap().selection = Selection::default().with_time(8000, 16000);
+    let cp = r.run_op(src, Operation::new(OpKind::Copy));
+    let nc = |r: &Run| notes_of(r, d, "annotations not carried: ");
+    let ni = |r: &Run| notes_of(r, cp, "annotations: none of them");
+    assert_eq!(nc(&r).len(), 1, "{:?}", r.a.views[&d].details);
+    assert_eq!(ni(&r).len(), 1, "{:?}", r.a.views[&cp].details);
+    let (dd, dc) = (
+        r.a.views[&d].details.clone(),
+        r.a.views[&cp].details.clone(),
+    );
+
+    // Undo twice (closes both results), Redo twice (replays them): one note each.
+    assert!(r.a.undo());
+    assert!(r.a.undo());
+    assert!(!r.a.graph.contains(d) && !r.a.graph.contains(cp));
+    assert!(r.a.redo());
+    r.pump("redo 1", |a| a.graph.contains(d));
+    assert!(r.a.redo());
+    r.pump("redo 2", |a| a.graph.contains(cp));
+    assert_eq!(nc(&r).len(), 1, "{:?}", r.a.views[&d].details);
+    assert_eq!(ni(&r).len(), 1, "{:?}", r.a.views[&cp].details);
+    assert_eq!(r.a.views[&d].details, dd);
+    assert_eq!(r.a.views[&cp].details, dc);
+
+    // Close + Undo (Reopen) of both, twice over.
+    for round in 0..2 {
+        r.a.close_docs(&[d, cp], Some("close results".into()));
+        assert!(!r.a.graph.contains(d) && !r.a.graph.contains(cp));
+        assert!(r.a.undo());
+        r.pump("reopen", |a| a.graph.contains(d) && a.graph.contains(cp));
+        assert_eq!(
+            nc(&r).len(),
+            1,
+            "round {round}: {:?}",
+            r.a.views[&d].details
+        );
+        assert_eq!(
+            ni(&r).len(),
+            1,
+            "round {round}: {:?}",
+            r.a.views[&cp].details
+        );
+        assert!(!r.a.annotations.contains_key(&d));
+    }
+    assert_eq!(r.a.views[&d].details, dd);
+}
+
+/// A file with hostile annotation positions: its Info has the fix notes (20 and "… and N
+/// more"), once; they are the same after Close + Undo and after Save / Open Session.
+#[test]
+fn position_fix_notes_survive_reopen_once() {
+    let mut r = Run::new();
+    let anns: Vec<serde_json::Value> = (0..200)
+        .map(|i| match i % 2 {
+            0 => serde_json::json!({"core:sample_start": -2.5, "core:sample_count": 800,
+                                    "core:freq_lower_edge": 100500.0,
+                                    "core:freq_upper_edge": 101500.0}),
+            _ => serde_json::json!({"core:sample_start": 100.5, "core:sample_count": "x"}),
+        })
+        .collect();
+    let id = open_path(
+        &mut r,
+        write_sigmf("hostile", serde_json::Value::Array(anns)),
+    );
+    r.frames(2);
+    let fix = |r: &Run, id: DocId| {
+        r.a.views[&id]
+            .details
+            .iter()
+            .filter(|(k, v)| {
+                k == "Note" && (v.starts_with("annotation ") || v.starts_with("… and "))
+            })
+            .map(|(_, v)| v.clone())
+            .collect::<Vec<_>>()
+    };
+    let first = fix(&r, id);
+    // 20 listed + the summary; the 200 annotations make 100 + 200 = 300 fixes.
+    assert_eq!(first.len(), 21, "{first:?}");
+    assert!(first[20].starts_with("… and 280 more"), "{}", first[20]);
+    assert_eq!(r.a.annotations[&id].len(), 200);
+
+    r.a.close_docs(&[id], Some("close".into()));
+    assert!(r.a.undo());
+    r.pump("reopen", |a| a.graph.contains(id));
+    assert_eq!(fix(&r, id), first, "after Close + Undo");
+    assert_eq!(r.a.annotations[&id].len(), 200, "the annotations came back");
+
+    let b = save_and_restore(&r);
+    let bid = b.a.graph.ids()[0];
+    // Open Session shows no file remarks at all (the restored window's Info is just
+    // "Restored from: session", as for every file type): the notes are not repeated, and
+    // the annotations are back.
+    assert!(fix(&b, bid).len() <= first.len(), "{:?}", fix(&b, bid));
+    assert_eq!(b.a.annotations[&bid].len(), 200);
 }

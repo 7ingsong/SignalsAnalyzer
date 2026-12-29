@@ -814,15 +814,31 @@ impl SaApp {
         // F-11: the annotations of the file; a result of an operation keeps those of its
         // parent when the operation keeps the time and frequency scales (see
         // `sa_analysis::annotations`), a Redo / Reopen its own.
+        let mut details = details;
         let annotations = annotations
             .or_else(|| reuse_id.and_then(|id| self.annotations.get(&id).cloned()))
             .or_else(|| {
                 let p = parent?;
                 let set = self.annotations.get(&p)?;
                 let sr = self.graph.get(p)?.signal.info.sample_rate;
-                sa_analysis::annotations::derive_for_op(set, &op, sr, info.duration_secs())
-                    .filter(|d| !d.is_empty())
-                    .map(std::sync::Arc::new)
+                match sa_analysis::annotations::derive_for_op(set, &op, sr, info.duration_secs()) {
+                    Some(d) if d.is_empty() => {
+                        push_note(
+                            &mut details,
+                            "annotations: none of them lies inside this fragment".to_string(),
+                        );
+                        None
+                    }
+                    Some(d) => Some(std::sync::Arc::new(d)),
+                    // The operation changes the axes: say why this window has none.
+                    None => {
+                        push_note(
+                            &mut details,
+                            sa_analysis::annotations::not_carried_note(&op),
+                        );
+                        None
+                    }
+                }
             });
         let id = match reuse_id {
             // Redo / Reopen / session: back under its own id (no new undo step).
@@ -5816,5 +5832,13 @@ mod wf_back_tests {
         // A closed parent ends the walk at the last live document.
         g.remove(lpf);
         assert_eq!(wf_back_target(&g, &wf, cp), Some(hpf));
+    }
+}
+
+/// Adds a `Note` row to a document's details unless the same note is already there (a Redo
+/// or Reopen must not repeat it).
+fn push_note(details: &mut Vec<(String, String)>, text: String) {
+    if !details.iter().any(|(k, v)| k == "Note" && *v == text) {
+        details.push(("Note".to_string(), text));
     }
 }

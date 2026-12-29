@@ -323,7 +323,11 @@ fn reopen_annotations(
     };
     let rec = sa_io::sigmf::Recording::open(path, *recording).ok()?;
     let set = rec.annotation_set(src.segment);
-    (!set.is_empty()).then(|| std::sync::Arc::new(set))
+    if set.is_empty() {
+        None
+    } else {
+        Some(std::sync::Arc::new(set))
+    }
 }
 
 /// File ▸ Open Session…: read the session and check its sources' fingerprints (reads ≤ 2 MiB
@@ -661,9 +665,11 @@ pub fn load_with(
         }),
         LoadSource::Sigmf { recording, channel } => sa_io::sigmf::Recording::open(&path, recording)
             .and_then(|r| {
-                let details = sigmf_details(&r, channel);
+                let mut details = sigmf_details(&r, channel);
                 let sig = r.read_segment_with_progress(channel, segment, &mut progress)?;
                 let set = r.annotation_set(segment);
+                // Remarks about the annotations (swapped edges, no centre, real data).
+                details.extend(set.notes.iter().map(|n| ("Note".to_string(), n.clone())));
                 if !set.is_empty() {
                     annotations = Some(std::sync::Arc::new(set));
                 }

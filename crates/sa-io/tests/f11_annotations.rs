@@ -81,54 +81,19 @@ fn sample_to_time_clipping_and_missing_fields() {
     );
     let s = r.annotation_set(None);
     let by = |n: usize| s.items().iter().find(|a| a.number == n).cloned();
-    // Sorted by start: 10(7th in file → number after sort), see numbers below.
     let nums: Vec<(usize, f64, f64)> = s.items().iter().map(|a| (a.number, a.t0, a.t1)).collect();
     assert_eq!(s.len(), 5, "{nums:?}");
     assert_eq!(s.dropped, 2);
-    // Numbers are the positions in the sorted list of the file (as Info prints them).
-    let a = r
-        .meta
-        .annotations
-        .iter()
-        .position(|a| a.sample_start == 100)
-        .unwrap()
-        + 1;
+    // Numbers are the 1-based positions in the file's annotations array (what the notes use).
+    let (a, b, c, e, h) = (1, 2, 3, 6, 7);
     assert_eq!(by(a).map(|a| (a.t0, a.t1)), Some((0.1, 0.3)));
-    let b = r
-        .meta
-        .annotations
-        .iter()
-        .position(|a| a.sample_start == 500)
-        .unwrap()
-        + 1;
     assert_eq!(
         by(b).map(|a| (a.t0, a.t1)),
         Some((0.5, 1.0)),
         "no count: to the end"
     );
-    let c = r
-        .meta
-        .annotations
-        .iter()
-        .position(|a| a.sample_start == 900)
-        .unwrap()
-        + 1;
     assert_eq!(by(c).map(|a| (a.t0, a.t1)), Some((0.9, 1.0)), "clipped");
-    let e = r
-        .meta
-        .annotations
-        .iter()
-        .position(|a| a.sample_start == 250)
-        .unwrap()
-        + 1;
     assert_eq!(by(e).map(|a| (a.t0, a.t1)), Some((0.25, 0.25)));
-    let h = r
-        .meta
-        .annotations
-        .iter()
-        .position(|a| a.sample_start == 10)
-        .unwrap()
-        + 1;
     assert_eq!(by(h).map(|a| (a.t0, a.t1)), Some((0.01, 1.0)));
     // Without edges the band is open on both sides.
     let x = by(a).unwrap();
@@ -410,4 +375,358 @@ fn real_data_annotations() {
         (Some(500.0), Some(1500.0))
     );
     assert!(s.notes.iter().any(|n| n.contains("real")), "{:?}", s.notes);
+}
+
+/// A value beyond the u64 range is saturated with a note (the annotation then lies past the end
+/// of the data and is dropped later), never silently.
+#[test]
+fn huge_positions_are_noted() {
+    let d = tmp("huge");
+    for (start, count) in [(json!(1e308), json!(5)), (json!(10), json!(1e308))] {
+        let mut o = serde_json::Map::new();
+        o.insert("core:sample_start".into(), start);
+        o.insert("core:sample_count".into(), count);
+        let r = open(&d, 1000.0, 1000, CAP(), json!([Value::Object(o)]));
+        assert!(
+            r.meta.notes.iter().any(|n| n.contains("saturated")),
+            "{:?}",
+            r.meta.notes
+        );
+    }
+}
+
+/// Annotation positions are repaired, not rejected: the span and the note of every rule.
+#[test]
+fn lenient_positions() {
+    let d = tmp("lenient");
+    let span = |anns: Value| {
+        let r = open(&d, 1000.0, 1000, CAP(), anns);
+        let v: Vec<(u64, Option<u64>)> = r
+            .meta
+            .annotations
+            .iter()
+            .map(|a| (a.sample_start, a.sample_count))
+            .collect();
+        (v, r.meta.notes.clone())
+    };
+    let one = |start: Value, count: Value| {
+        let mut o = serde_json::Map::new();
+        o.insert("core:sample_start".into(), start);
+        if !count.is_null() {
+            o.insert("core:sample_count".into(), count);
+        }
+        span(json!([Value::Object(o)]))
+    };
+    let has = |n: &[String], t: &str| {
+        n.iter()
+            .any(|x| x.starts_with("annotation 1: ") && x.contains(t))
+    };
+    // Fractional start: floored. Fractional count: rounded up to cover, at least 1.
+    let (v, n) = one(json!(10.7), json!(5));
+    assert_eq!(v, vec![(10, Some(6))], "{n:?}"); // 10.7 … 15.7 → 10 … 16
+    assert!(has(&n, "rounded"), "{n:?}");
+    let (v, n) = one(json!(10), json!(2.2));
+    assert_eq!(v, vec![(10, Some(3))]);
+    assert!(has(&n, "fractional"), "{n:?}");
+    let (v, _) = one(json!(10), json!(0.25));
+    assert_eq!(v, vec![(10, Some(1))], "positive count is at least 1");
+    let (v, _) = one(json!(10), json!(0.0));
+    assert_eq!(v, vec![(10, Some(0))], "zero stays zero");
+    // Negative start: clamped to 0, the count shortened; wholly before 0: dropped.
+    let (v, n) = one(json!(-10), json!(30));
+    assert_eq!(v, vec![(0, Some(20))]);
+    assert!(has(&n, "negative core:sample_start clamped to 0"), "{n:?}");
+    let (v, n) = one(json!(-10), Value::Null);
+    assert_eq!(v, vec![(0, None)], "no count: to the end");
+    assert!(has(&n, "clamped"));
+    let (v, n) = one(json!(-10), json!(10));
+    assert!(v.is_empty() && has(&n, "dropped"), "{v:?} {n:?}");
+    let (v, _) = one(json!(-1.5), json!(1));
+    assert!(v.is_empty());
+    // Negative or non-numeric count: missing (to the end).
+    for bad in [
+        json!(-5),
+        json!(-1e308),
+        json!("12"),
+        json!(true),
+        json!([1]),
+        json!({}),
+    ] {
+        let (v, n) = one(json!(100), bad.clone());
+        assert_eq!(v, vec![(100, None)], "{bad}");
+        assert!(has(&n, "taken as missing"), "{bad}: {n:?}");
+    }
+    // Start not a number: dropped.
+    for bad in [
+        json!("NaN"),
+        json!("-inf"),
+        json!("5"),
+        json!(true),
+        json!([]),
+        json!({"a": 1}),
+    ] {
+        let (v, n) = one(bad.clone(), Value::Null);
+        assert!(v.is_empty(), "{bad}");
+        assert!(has(&n, "not a number"), "{bad}: {n:?}");
+    }
+    // Hostile numbers: saturate, never fail.
+    let (v, _) = one(json!(1e308), json!(1));
+    assert_eq!(v, vec![(u64::MAX, Some(1))]);
+    let (v, n) = one(json!(-1e308), Value::Null);
+    assert_eq!(v, vec![(0, None)], "{n:?}");
+    let (v, _) = one(json!(-1e308), json!(1.5e308));
+    assert_eq!(v, vec![(0, Some(u64::MAX))]);
+    let (v, _) = one(json!(-1e308), json!(1e308));
+    assert!(v.is_empty(), "ends exactly at sample 0");
+    let (v, _) = one(json!(u64::MAX), json!(u64::MAX));
+    assert_eq!(v, vec![(u64::MAX, Some(u64::MAX))]);
+    let (v, _) = one(json!(0), json!(1e308));
+    assert_eq!(v, vec![(0, Some(u64::MAX))]);
+    // Exact integers (also 1000.0) are untouched and make no note.
+    let (v, n) = one(json!(1000.0), json!(5));
+    assert_eq!(v, vec![(1000, Some(5))]);
+    assert!(n.is_empty(), "{n:?}");
+    // The repaired annotations place sensibly; one past the end is dropped by the set.
+    let r = open(
+        &d,
+        1000.0,
+        1000,
+        CAP(),
+        json!([{"core:sample_start": -100, "core:sample_count": 300},
+               {"core:sample_start": 2000.5, "core:sample_count": 3.5},
+               {"core:sample_start": 900.5, "core:sample_count": "x"}]),
+    );
+    let s = r.annotation_set(None);
+    let t: Vec<_> = s.items().iter().map(|a| (a.t0, a.t1)).collect();
+    assert_eq!(t, vec![(0.0, 0.2), (0.9, 1.0)]);
+    assert_eq!(s.dropped, 1);
+    // Many bad ones make a few notes, not a note each.
+    let many: Vec<Value> = (0..5000)
+        .map(|_| json!({"core:sample_start": -1, "core:sample_count": 5}))
+        .collect();
+    let (v, n) = span(Value::Array(many));
+    assert_eq!(v.len(), 5000);
+    assert!(
+        n.len() <= 25 && n.iter().any(|x| x.contains("more")),
+        "{}",
+        n.len()
+    );
+    // Errors elsewhere stay errors: an annotation that is not an object, a bad edge.
+    let meta = json!({"global": {"core:datatype": "cf32_le", "core:sample_rate": 1.0},
+                      "captures": [], "annotations": [{"core:freq_lower_edge": "x"}]});
+    std::fs::write(d.join("e.sigmf-meta"), meta.to_string()).unwrap();
+    std::fs::write(d.join("e.sigmf-data"), [0u8; 8]).unwrap();
+    assert!(Recording::open(&d.join("e.sigmf-meta"), 0).is_err());
+}
+
+/// The notes are in the Info lines of the recording.
+#[test]
+fn position_notes_are_in_the_info() {
+    let d = tmp("infonote");
+    let r = open(
+        &d,
+        1000.0,
+        100,
+        CAP(),
+        json!([{"core:sample_start": 1}, {"core:sample_start": -4, "core:sample_count": 9}]),
+    );
+    let info = r.info_lines(10);
+    assert!(
+        info.iter()
+            .any(|(k, v)| k == "Note"
+                && v == "annotation 2: negative core:sample_start clamped to 0"),
+        "{info:?}"
+    );
+}
+
+/// An annotation with frequency edges only (no start, no count): the whole recording in time.
+/// Also an explicit `null` start and count. No position note is made for it.
+#[test]
+fn frequency_only_annotation_spans_the_whole_file() {
+    let d = tmp("freqonly");
+    let r = open(
+        &d,
+        1000.0,
+        500,
+        CAP(),
+        json!([{"core:freq_lower_edge": 11086600.0, "core:freq_upper_edge": 11086900.0,
+                "core:label": "f-only"},
+               {"core:sample_start": null, "core:sample_count": null,
+                "core:freq_lower_edge": 11086400.0, "core:freq_upper_edge": 11086450.0}]),
+    );
+    assert_eq!(
+        r.meta
+            .annotations
+            .iter()
+            .map(|a| (a.sample_start, a.sample_count))
+            .collect::<Vec<_>>(),
+        vec![(0, None), (0, None)]
+    );
+    assert!(
+        r.meta.notes.iter().all(|n| !n.starts_with("annotation ")),
+        "{:?}",
+        r.meta.notes
+    );
+    let s = r.annotation_set(None);
+    assert_eq!((s.len(), s.dropped), (2, 0));
+    for a in s.items() {
+        assert_eq!((a.t0, a.t1), (0.0, 0.5), "{a:?}");
+    }
+    let f: Vec<_> = s.items().iter().map(|a| (a.f_lo, a.f_hi)).collect();
+    assert!(f.contains(&(Some(100.0), Some(400.0))), "{f:?}");
+    assert!(f.contains(&(Some(-100.0), Some(-50.0))), "{f:?}");
+    // In a window of the file the span is the window.
+    let w = r.annotation_set(Some(Segment::new(100, 200)));
+    assert_eq!(w.len(), 2);
+    assert!(w.items().iter().all(|a| (a.t0, a.t1) == (0.0, 0.2)));
+}
+
+/// A start inside the file with a count that runs past the end (also a repaired fractional
+/// one and a saturated one): kept, clipped to the end of the data, not dropped.
+#[test]
+fn count_past_the_end_is_clipped_not_dropped() {
+    let d = tmp("pastend");
+    let r = open(
+        &d,
+        1000.0,
+        1000,
+        CAP(),
+        json!([{"core:sample_start": 900, "core:sample_count": 500},
+               {"core:sample_start": 999, "core:sample_count": 1e308},
+               {"core:sample_start": 950.5, "core:sample_count": 100.2},
+               {"core:sample_start": 999, "core:sample_count": 1},
+               {"core:sample_start": 100, "core:sample_count": u64::MAX}]),
+    );
+    let s = r.annotation_set(None);
+    assert_eq!(s.dropped, 0, "{:?}", s.items());
+    let t: Vec<_> = s.items().iter().map(|a| (a.t0, a.t1)).collect();
+    assert_eq!(t.len(), 5);
+    for (t0, t1) in &t {
+        assert!(*t1 <= 1.0 && t0 < t1, "{t:?}");
+    }
+    assert!(t.contains(&(0.9, 1.0)));
+    assert!(t.contains(&(0.999, 1.0)));
+    assert!(t.contains(&(0.95, 1.0)));
+    assert!(t.contains(&(0.1, 1.0)));
+    // The same through a window: clipped to its end, times from its start.
+    let w = r.annotation_set(Some(Segment::new(950, 50)));
+    assert_eq!(w.dropped, 0, "{:?}", w.items());
+    let t: Vec<_> = w.items().iter().map(|a| (a.t0, a.t1)).collect();
+    assert_eq!(t.len(), 5);
+    assert!(
+        t.iter()
+            .all(|x| x.0 >= 0.0 && x.1 <= 0.05 + 1e-12 && x.0 < x.1),
+        "{t:?}"
+    );
+    assert!(t.contains(&(0.0, 0.05)), "{t:?}");
+    // A window ending at 100: an annotation that begins at or after its end is dropped.
+    let w = r.annotation_set(Some(Segment::new(0, 100)));
+    assert_eq!((w.len(), w.dropped), (0, 5), "{:?}", w.items());
+}
+
+/// Thousands of annotations with every kind of violation: opens, does not panic or take long,
+/// the fix notes are capped (20 + one summary), the summary count is exact, and the set built
+/// from them stays consistent.
+#[test]
+fn thousands_of_violations_are_capped_and_cheap() {
+    let d = tmp("thousands");
+    let n = 30_000usize;
+    let kinds = 6;
+    let anns: Vec<Value> = (0..n)
+        .map(|i| match i % kinds {
+            0 => json!({"core:sample_start": -5.5, "core:sample_count": 50}),
+            1 => json!({"core:sample_start": 10.5, "core:sample_count": 2.5}),
+            2 => json!({"core:sample_start": 7, "core:sample_count": -3}),
+            3 => json!({"core:sample_start": "x", "core:sample_count": 3}),
+            4 => json!({"core:sample_start": 1e308, "core:sample_count": 1e308}),
+            _ => json!({"core:sample_start": 20, "core:sample_count": "bad"}),
+        })
+        .collect();
+    let t0 = std::time::Instant::now();
+    let r = open(&d, 1000.0, 1000, CAP(), Value::Array(anns));
+    let s = r.annotation_set(None);
+    let info = r.info_lines(10);
+    let took = t0.elapsed();
+    assert!(took.as_secs() < 20, "took {took:?}");
+    // One in six (start not a number) is dropped at parse time.
+    assert_eq!(r.meta.annotations.len(), n - n / kinds);
+    let ann_notes: Vec<&String> = r
+        .meta
+        .notes
+        .iter()
+        .filter(|x| x.starts_with("annotation ") || x.starts_with("… and "))
+        .collect();
+    assert_eq!(ann_notes.len(), 21, "{ann_notes:?}");
+    // Fixes per annotation: kind 0, 2, 3, 4, 5 one each, kind 1 two (start and span): the
+    // summary counts fixes (not annotations), 20 listed, the rest counted.
+    let more: usize = ann_notes
+        .last()
+        .unwrap()
+        .trim_start_matches("… and ")
+        .split(' ')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(more, n / kinds * 7 - 20, "{ann_notes:?}");
+    // The first notes are in file order and name the 1-based position in the file.
+    assert!(
+        ann_notes[0].starts_with("annotation 1: "),
+        "{}",
+        ann_notes[0]
+    );
+    assert!(
+        ann_notes[4].starts_with("annotation 4: "),
+        "{}",
+        ann_notes[4]
+    );
+    // Info carries the same, bounded.
+    let in_info = info
+        .iter()
+        .filter(|(k, v)| k == "Note" && (v.starts_with("annotation ") || v.starts_with("… and ")))
+        .count();
+    assert_eq!(in_info, 21);
+    // The set: the one starting at 1e308 (saturated) is dropped (past the end); the others are
+    // in the file and inside the data.
+    assert_eq!(s.dropped, n / kinds, "{}", s.dropped);
+    assert_eq!(s.len(), n - 2 * (n / kinds));
+    for a in s.items() {
+        assert!(a.t0 >= 0.0 && a.t0 <= a.t1 && a.t1 <= 1.0, "{a:?}");
+    }
+}
+
+/// The number of an annotation in the plot / `sa info` is its position in the file, the one
+/// the fix notes name, also when earlier ones were dropped or the list is not sorted.
+#[test]
+fn note_numbers_match_the_annotation_numbers() {
+    let d = tmp("numbers");
+    let r = open(
+        &d,
+        1000.0,
+        1000,
+        CAP(),
+        json!([{"core:sample_start": "bad"},
+               {"core:sample_start": 500, "core:sample_count": 10, "core:label": "late"},
+               {"core:sample_start": 5.5, "core:sample_count": 10, "core:label": "early"}]),
+    );
+    let note = r
+        .meta
+        .notes
+        .iter()
+        .find(|n| n.contains("fractional"))
+        .expect("a fractional note")
+        .clone();
+    assert!(note.starts_with("annotation 3: "), "{note}");
+    let s = r.annotation_set(None);
+    let early = s
+        .items()
+        .iter()
+        .find(|a| a.label.as_deref() == Some("early"))
+        .unwrap();
+    assert_eq!(
+        early.number,
+        3,
+        "the note says annotation 3: {:?}",
+        s.items()
+    );
 }

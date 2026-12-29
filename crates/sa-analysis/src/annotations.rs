@@ -68,6 +68,15 @@ pub fn derive_for_op(
         .then(|| source.derive(origin, duration, df))
 }
 
+/// The Info note of a result of `op` that does not carry its source's annotations
+/// ([`derive_for_op`] gave `None`): `annotations not carried: <operation> changes the
+/// frequency axis / time base`.
+pub fn not_carried_note(op: &OpRecord) -> String {
+    let what = crate::ops::OpKind::parse(&op.name)
+        .map_or_else(|| op.name.clone(), |k| k.label().to_string());
+    format!("annotations not carried: {what} changes the frequency axis / time base")
+}
+
 /// Mean power inside a band against the mean power just outside it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BandContrast {
@@ -228,6 +237,11 @@ mod tests {
                 "{n}"
             );
         }
+        assert_eq!(
+            not_carried_note(&rec("shift_down", json!({}))),
+            "annotations not carried: Shift band down changes the frequency axis / time base"
+        );
+        assert!(not_carried_note(&rec("whatever", json!({}))).contains("whatever"));
         // A copy without a usable range drops them.
         assert!(derive_for_op(&s, &rec("copy", json!({})), 8000.0, 1.0).is_none());
     }
