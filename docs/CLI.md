@@ -97,6 +97,36 @@ metadata (no `core:datatype` or `core:sample_rate`, an unknown datatype, a data 
 not a whole number of samples) stops with a message saying what is wrong. Data options
 (`--type`, `--raw`…) read a `.sigmf-data` as plain RAW instead.
 
+## Aaronia `.aid`
+
+Aaronia RTSA / Spectran `.aid` I/Q recordings are read natively by every command that takes
+a file (detected by the block header, not the extension). **The format is unofficial**: the
+layout was reverse-engineered, `sa info` prints "Recorder: Aaronia .aid (reverse-engineered
+layout)".
+
+```sh
+sa info 2020.01.02-03.04.05-AA.BB.CC.DD.EE.FF-1_part0000_0.00s.aid   # rate, centre, gaps, part 1 of 3, statistics
+sa info rec_part0000_0.00s.aid --join-parts   # parts 0000, 0001, … as one signal (while contiguous)
+sa info rec_part0000_0.00s.aid --raw-sr 10240000   # the rate is derived, not stored: override it
+sa preview rec_part0001_0.03s.aid -o p.png
+sa sonogram rec_part0000_0.00s.aid --join-parts --fft 4096 -o s.png
+```
+
+* Samples: 24-bit I/Q, full scale ±1.0 (as 24-bit WAV); 1011 complex samples per block.
+* Centre frequency from the header. Sample rate: derived from the header timer (whole file,
+  then snapped to the coarsest 1 MHz / 100 kHz / 10 kHz / 1 kHz value within
+  `max(100 ppm, 2 µs / span)`); `--raw-sr` wins. A file with fewer than two blocks is read at
+  10 MHz and says "assumed".
+* Gaps: a block counter / sample counter jump of up to 10 000 blocks is filled with zeros;
+  `info` prints `N gaps` and the first positions. Larger jumps, a repeated or backwards
+  counter, or more than 10 000 invalid blocks in a row stop decoding with a note. A partial
+  last block is ignored.
+* Parts: the start time (local time, zone unknown), part number and offset come from the
+  file name; `info` checks that the neighbouring parts continue without a gap (timer of the
+  next part = last timer + one block) and names the gap in µs if not. `--join-parts` joins
+  the contiguous following parts and stops, saying why, at the first that does not continue.
+* `--raw` / `--type` read the file as plain data (i32 I/Q, headers included).
+
 ## Generator
 
 `sa gen KIND` writes a test signal (the app's **File ▸ Generate signal...** dialog has the

@@ -3,6 +3,8 @@
 //! * [`wav`]: WAV reader with its own RIFF chunk parser (PCM 8u/16/24/32, IEEE float 32/64,
 //!   `WAVE_FORMAT_EXTENSIBLE`), robust to unknown chunks, odd-size padding and malformed input
 //!   (F-1, F-2 info only).
+//! * [`aid`]: Aaronia `.aid` I/Q recordings (RTSA / Spectran; unofficial reverse-engineered
+//!   layout), parts, gaps (F-9).
 //! * [`auxi`]: the SDR `auxi` chunk of WAV recordings (centre frequency, start time; F-9);
 //!   RF64/BW64 (`ds64`, > 4 GiB) is handled by [`wav`] (F-8).
 //! * [`raw`]: "Open As Data" reader for headerless sample streams (F-3).
@@ -18,6 +20,7 @@
 //!
 //! Source files are opened **read-only** through a memory map and never written (G-2).
 
+pub mod aid;
 pub mod auxi;
 mod decode;
 pub mod error;
@@ -31,6 +34,7 @@ mod source;
 pub mod wav;
 pub mod writer;
 
+pub use aid::{AidFile, AidInfo};
 pub use auxi::AuxiInfo;
 pub use error::{Error, Result};
 pub use hints::{
