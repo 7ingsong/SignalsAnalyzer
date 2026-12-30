@@ -84,6 +84,7 @@ const SPECTRUM: &str = "spectrum";
 const PHASEPLANE: &str = "phaseplane";
 const HARMONICS: &str = "harmonics";
 const AOF: &str = "aof";
+const MULTITONE: &str = "multitone";
 const FSK: &str = "fsk";
 const BITS: &str = "bits";
 const OFDM: &str = "ofdm";
@@ -121,7 +122,18 @@ impl SaApp {
         let view = self.views.get(&id)?;
         Some(DocState {
             selection: node.selection,
+            wave_h: view.wave.as_ref().map_or([None, None], |w| w.h_markers()),
+            wave_h_fixed: view.wave.as_ref().and_then(|w| w.h_fixed()),
             sono: (view.body == OpenAs::Sonogram).then(|| view.sono.settings()),
+            vmw_rows: view
+                .wave
+                .as_ref()
+                .and_then(|w| w.vmw_panel())
+                .and_then(|v| v.row_markers()),
+            wave_refined: view.wave.as_ref().map_or((None, Vec::new()), |w| {
+                let (k, r) = w.refinements();
+                (k, r.to_vec())
+            }),
         })
     }
 
@@ -192,6 +204,9 @@ impl SaApp {
         }
         for w in self.aofs.iter().filter(|w| on(w.doc)) {
             rec(AOF, w.doc, w.id, to_value(&w.session_state()));
+        }
+        for w in self.multitones.iter().filter(|w| on(w.doc)) {
+            rec(MULTITONE, w.doc, w.id, to_value(&w.session_state()));
         }
         // FSK windows before the bit viewers: a viewer reopens on the FSK window before it.
         for w in self.fsks.iter().filter(|w| on(w.doc)) {
@@ -379,6 +394,7 @@ impl SaApp {
             .iter()
             .map(|s| SourceChoice::Use(s.path.clone()))
             .collect();
+        self.note_recent(&path);
         self.session_path = Some(path);
         self.restore_session(session, choices);
     }
@@ -676,13 +692,11 @@ impl SaApp {
             .get("wave")
             .and_then(from_value::<crate::wave_view::WaveState>)
         {
-            let w = view.wave.get_or_insert_with(|| {
-                crate::wave_view::WaveView::new(
-                    id.0,
-                    &node.signal,
-                    crate::wave_view::WaveMode::Signal,
-                )
-            });
+            // The WaveForm of an ACF sonogram document is the ACF window (U-30).
+            let mode = super::wave_mode_of(node);
+            let w = view
+                .wave
+                .get_or_insert_with(|| crate::wave_view::WaveView::new(id.0, &node.signal, mode));
             w.restore_session(&st, &node.signal, &node.selection);
             if view.body == OpenAs::Sonogram {
                 view.wave_open = v.get("wave_open").and_then(Value::as_bool) == Some(true);
@@ -743,6 +757,19 @@ impl SaApp {
                     }
                     x.id
                 })
+            }
+            MULTITONE => {
+                self.handle_action(doc, crate::sonogram_view::ViewAction::Multitone);
+                let s = from_value(st);
+                self.multitones
+                    .last_mut()
+                    .filter(|x| x.doc == doc)
+                    .map(|x| {
+                        if let Some(s) = s {
+                            x.restore_session(&s);
+                        }
+                        x.id
+                    })
             }
             FSK => {
                 self.handle_action(
@@ -890,6 +917,7 @@ impl SaApp {
             return false;
         };
         let label = e.label().to_string();
+        let mut note = String::new();
         let done = match &e {
             UndoEntry::Created { docs, label } => {
                 let live: Vec<DocId> = docs
@@ -927,9 +955,16 @@ impl SaApp {
                 }
                 ok
             }
+            UndoEntry::Params { doc, change, .. } => {
+                let ok = self.restore_doc_params(*doc, change, true, &mut note);
+                if ok {
+                    self.history.push_redo(e.clone());
+                }
+                ok
+            }
         };
         self.status_msg = Some(if done {
-            format!("Undo {label}")
+            format!("Undo {label}{note}")
         } else {
             format!("Undo: \"{label}\" no longer applies (its windows are gone); step dropped")
         });
@@ -946,6 +981,7 @@ impl SaApp {
             return false;
         };
         let label = e.label().to_string();
+        let mut note = String::new();
         let done = match &e {
             UndoEntry::Created { docs, label } => {
                 let back: Vec<DocId> = docs
@@ -983,13 +1019,43 @@ impl SaApp {
                 }
                 ok
             }
+            UndoEntry::Params { doc, change, .. } => {
+                let ok = self.restore_doc_params(*doc, change, false, &mut note);
+                if ok {
+                    self.history.push_undone(e.clone());
+                }
+                ok
+            }
         };
         self.status_msg = Some(if done {
-            format!("Redo {label}")
+            format!("Redo {label}{note}")
         } else {
             format!("Redo: \"{label}\" no longer applies (its windows are gone); step dropped")
         });
         done
+    }
+
+    /// Undo (`undo`) / Redo of a [`UndoEntry::Params`] step: only the fields it changed, and
+    /// only those still holding the value it left (`false` if the document is gone). Fields
+    /// written since by another tool stay; `note` then names them for the status bar.
+    fn restore_doc_params(
+        &mut self,
+        doc: DocId,
+        change: &crate::history::ParamsChange,
+        undo: bool,
+        note: &mut String,
+    ) -> bool {
+        let Some(n) = self.graph.get_mut(doc) else {
+            return false;
+        };
+        let kept = change.restore(&mut n.params, undo);
+        if !kept.is_empty() {
+            *note = format!(
+                " ({} left as is: written since by another tool)",
+                kept.join(", ")
+            );
+        }
+        true
     }
 
     /// Reopen `ids` for the undo step `entry` (parked until the job reports). `false` if no
@@ -1025,18 +1091,61 @@ impl SaApp {
     }
 
     /// Write a tracked state into a document (live; or the record of a closed one).
-    fn apply_state(&mut self, doc: DocId, s: &DocState) -> bool {
+    pub(crate) fn apply_state(&mut self, doc: DocId, s: &DocState) -> bool {
         if let (Some(n), Some(v)) = (self.graph.get_mut(doc), self.views.get_mut(&doc)) {
             n.selection = s.selection;
             if let Some(st) = &s.sono {
                 v.sono.set_settings(st);
             }
+            if let Some(w) = v.wave.as_mut() {
+                // A step holds the fixed marker as it was when it was recorded (fixing /
+                // freeing is no step): it is taken only where the markers come back (they
+                // were off) or changed and lost their fix; otherwise a fix / free made
+                // since stays.
+                let was_off = w.h_markers() == [None, None];
+                let changed = w.h_markers() != s.wave_h;
+                w.set_h_markers(s.wave_h);
+                if was_off || (changed && w.h_fixed().is_none()) {
+                    w.set_h_fixed(s.wave_h_fixed);
+                }
+                if let Some(p) = w.vmw_mut() {
+                    p.set_row_markers(s.vmw_rows);
+                }
+                w.set_refinements(s.wave_refined.0, s.wave_refined.1.clone());
+            }
             self.history.set_committed(doc, s.clone());
+            // The window in front before the step (#36): when it belongs to this document
+            // (its WF / VMW window, a module window), the step was made there and it stays
+            // in front, above the document's sonogram; otherwise the sonogram comes up.
+            let front = self
+                .mdi
+                .top(&self.ctx)
+                .filter(|w| self.mdi.owner(*w) == Some(doc_window_id(doc)));
             self.focus = Some(doc);
+            // The document comes to the front; its open result windows (Classify, measurements)
+            // stay over it, so a maximized document does not bury the window the step came
+            // from (Apply to document, Show as markers).
+            self.raise.extend(
+                self.results
+                    .iter()
+                    .filter(|r| r.open && r.doc == doc)
+                    .map(|r| Id::unique(("result", r.id))),
+            );
+            self.raise.extend(front);
             return true;
         }
         if let Some(c) = self.history.closed.get_mut(&doc) {
             c.record.selection = s.selection;
+            // The WF window's H markers (U-25) live in its view state: a reopen restores them.
+            if let Some(w) = c.record.view.get_mut("wave").and_then(Value::as_object_mut) {
+                w.insert("hist_markers".into(), json!(s.wave_h));
+                w.insert("hist_fixed".into(), json!(s.wave_h_fixed));
+                w.insert("refined".into(), json!(s.wave_refined.1));
+                // The VMW row markers (V-12) live in its state.
+                if let Some(v) = w.get_mut("vmw").and_then(Value::as_object_mut) {
+                    v.insert("row_markers".into(), json!(s.vmw_rows));
+                }
+            }
             return true;
         }
         false
@@ -1212,6 +1321,7 @@ impl SaApp {
         if cancel {
             self.session_prompt = None;
         } else if restore && let Some(p) = self.session_prompt.take() {
+            self.note_recent(&p.path);
             self.session_path = Some(p.path.clone());
             let (session, choices) = p.resolve();
             self.restore_session(session, choices);
@@ -1328,6 +1438,8 @@ mod tests {
         pp.params.rrc = Some(0.25);
         pp.display = crate::phaseplane_view::Display::Transitions;
         pp.relative = true;
+        // SA's (B) checkbox (P-54), off: not the default.
+        pp.isd.b = false;
         a.shared.set_br(1199.75);
         let mut st = a.views[&rs].sono.settings();
         st.fft_size = 2048;
@@ -1340,6 +1452,28 @@ mod tests {
         a.save_session(path.to_path_buf());
         pump(a, "save", |_| path.exists());
         assert!(a.errors.is_empty(), "{:?}", a.errors);
+    }
+
+    /// GitHub #27: PLL Hard and the carrier range of a PhasePlane window come back from a
+    /// session.
+    #[test]
+    fn session_keeps_pll_hard_and_the_carrier_range() {
+        use sa_analysis::phaseplane::PllSpeed;
+        let d = tmp("pllhard");
+        let (mut a, _) = chain(&d);
+        let pp = a.phaseplanes.last_mut().unwrap();
+        pp.params.pll = PllSpeed::Hard;
+        pp.params.carrier_range = 12.5;
+        let file = d.join("s.sasession");
+        save(&mut a, &file);
+        let mut b = app();
+        b.open_session(file);
+        pump(&mut b, "restore", |b| !b.phaseplanes.is_empty());
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        let p = &b.phaseplanes[0].params;
+        assert_eq!(p.pll, PllSpeed::Hard);
+        assert_eq!(p.carrier_range, 12.5);
+        assert_eq!(*p, a.phaseplanes[0].params);
     }
 
     /// E-5 round trip: the replayed documents are sample-identical, markers, parameters,
@@ -1397,6 +1531,7 @@ mod tests {
         assert_eq!(p2.params, p1.params);
         assert_eq!(p2.display, p1.display);
         assert_eq!(p2.relative, p1.relative);
+        assert!(!p2.isd.b, "(B) round-trips");
         assert_eq!(b.shared, a.shared);
         // Reopen the closed Shift from the history: identical to the original.
         let e = UndoEntry::Created {

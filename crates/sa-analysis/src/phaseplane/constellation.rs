@@ -237,6 +237,17 @@ impl Constellation {
         self.kind == ConstellationKind::Psk && self.n == 1
     }
 
+    /// Smallest distance between two points (unit mean power; 2 for n = 1).
+    pub fn min_distance(&self) -> f32 {
+        let mut d = f32::INFINITY;
+        for (i, p) in self.points.iter().enumerate() {
+            for q in &self.points[i + 1..] {
+                d = d.min((p - q).norm());
+            }
+        }
+        if d.is_finite() { d } else { 2.0 }
+    }
+
     /// Index of the point nearest to `z`.
     pub fn decide(&self, z: Complex32) -> u32 {
         match self.kind {

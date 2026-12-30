@@ -10,6 +10,7 @@ mod aof_view;
 mod app;
 mod audio;
 mod bits_view;
+mod busy;
 mod color_strip;
 mod commands;
 mod explorer;
@@ -23,13 +24,18 @@ mod history;
 mod icon_style;
 mod info_overlay;
 mod loader;
+mod marker_tri;
 mod markers;
 mod mdi;
+mod multitone_view;
 mod ofdm_view;
 mod overview;
+mod palette_defaults;
 mod phaseplane_view;
 mod plot_cursor;
 mod plot_util;
+mod point_style;
+mod recent;
 mod results;
 mod sa_icons;
 mod scales;
@@ -38,6 +44,7 @@ mod segment_dialog;
 mod settings;
 mod sonogram_view;
 mod spectrum_view;
+mod tooltips;
 mod tour;
 mod ui_kit;
 mod view_state;
@@ -79,9 +86,16 @@ struct Args {
     /// Kaiser β for --win kaiser.
     #[arg(long, default_value_t = 8.0)]
     beta: f64,
-    /// Initial palette: sa, gray, viridis, inferno, green.
+    /// Palette of the sonogram windows opened in this run (Options ▸ Default palette ▸
+    /// Sonogram for this run, not remembered): sa, gray, viridis, inferno, green, sa-red,
+    /// sa-violet, bipolar.
     #[arg(long)]
     palette: Option<String>,
+    /// Palette of the VMW rasters opened in this run (Options ▸ Default palette ▸ VMW for
+    /// this run, not remembered): auto (SA's rule: sa-red, sa-violet on a Hz source) or a
+    /// palette name as for --palette.
+    #[arg(long, value_name = "NAME")]
+    vmw_palette: Option<String>,
     /// Initial Image (dynamic range, dB).
     #[arg(long)]
     image: Option<f32>,
@@ -121,6 +135,12 @@ struct Args {
     /// Draw stretched sonograms blocky (nearest) instead of bicubic.
     #[arg(long)]
     no_interp: bool,
+    /// Sonogram level scale: sa (default) or psd (dB/Hz, S-10).
+    #[arg(long, value_name = "SCALE")]
+    scale: Option<String>,
+    /// Sonogram Avg: Welch blocks per column, 1, 2, 4 or 8 (S-10).
+    #[arg(long, value_name = "K")]
+    avg: Option<usize>,
     /// Initial time zoom A:B seconds.
     #[arg(long, value_name = "A:B", value_parser = parse_pair, allow_hyphen_values = true)]
     view_time: Option<(f64, f64)>,
@@ -135,15 +155,18 @@ struct Args {
     #[arg(long = "op-arg", value_name = "KEY=VALUE")]
     op_args: Vec<String>,
     /// Screenshot mode: open a window on the target document (the --op result, or the first
-    /// file): spectrum, wf, acf, ccf, phaseplane, harmonics. Repeatable.
+    /// file): spectrum, wf, acf, ccf, phaseplane, harmonics, wfhist, aof, fsk2, mfsk, vmw, bits,
+    /// ofdm, multitone (mt). Repeatable.
     #[arg(long = "open", value_name = "WINDOW")]
     open: Vec<String>,
     /// Screenshot mode: run a measurement on the target document: freq (Measurement of
-    /// Freq), adp. Repeatable.
+    /// Freq), adp, classify. Repeatable.
     #[arg(long = "measure", value_name = "WHAT")]
     measure: Vec<String>,
     /// PhasePlane setting KEY=VALUE for --open phaseplane (fc, br, n, kind, display=points|
-    /// transitions|trajectory|angles|eye, relative=1, pll, rrc, clock=off, offset, mode=
+    /// transitions|trajectory|angles|eye, relative=1, pll=slow|medium|fast|hard,
+    /// carrier_range=HZ (0 = auto), rrc, clock=off, offset, eq=1 (the adaptive equalizer) with eq_taps=N (odd, 3…63), eq_mu=X and
+    /// eq_training=none|s4285, mode=
     /// spectrum, bits=1, isd=am|xn|both (Run to convergence), isd_steps=N (press Auto N times),
     /// isd_blocks, start_after_isd=1 (press Start after the ISD job), isd_degree, isd_before=1, then_n=N: re-demodulate with
     /// n-Ary N after the first result, life=0|1, nonstop=0|1, run=1: press Start, the Carrier /
@@ -151,10 +174,20 @@ struct Args {
     /// aof block/step; fsk2/mfsk br, levels, lo, hi, threshold, map=apco25, format, pos,
     /// display=levels|eye|trace|hist, bpp (bits per pixel), pd=1 (press "Phase detector on
     /// the selection" when the input is not a phase-detector output); vmw (the VMW mode of the WF
-    /// window) period (ms), detune, step, rows, start, align=1; bits width, pattern, errors;
-    /// ofdm tab=findct|adp|calck|channels, auto=findct|adp|channels, min_br, max_br,
-    /// symbols, klist=1, autocorrect=1, bin, relative=1, each, start_plus, symbol,
-    /// matrix=amp|phase|rel; harmonics n (N), fc (carrier field), br (the session's Br).
+    /// window) period (ms), detune, step, rows, start, align=1, palette, yzoom (px per row),
+    /// xview=A,W (left edge and span in lines), combine=mean|peak, more=1 (the More panel
+    /// open); bits width, pattern,
+    /// errors, cell (Zoom X px), cell_h (Zoom Y px), grid=0|1, reverse=1, code=5|7|8,
+    /// view=bits|hex|text, offset (bit slip), palette=grey|amber|ocean|paper, find=1 (the
+    /// Find period panel), decode=1 (the Decoder panel), decode_code=ita2|ascii7|ascii8,
+    /// decode_stop=1|1.5|2; ofdm tab=findct|adp|calck|channels, auto=findct|adp|channels, min_br, max_br,
+    /// symbols, klist=1, autocorrect=1 (Auto; blind without pilots), bin, relative (ignored:
+    /// both boxes are shown), equalised=1 (the Equalised absolute constellation), each,
+    /// start_plus, symbol, matrix=amp|phase|rel, survey=0|1, ct_start (Find CT start, samples
+    /// of the fragment), spectrum_scale=linear|db (the Channels spectrum's level scale),
+    /// from_selection=1 (Channels from the start of the selection),
+    /// first, last (constellation symbols), play_to (state after playing to a symbol), speed;
+    /// harmonics n (N), fc (carrier field), br (the session's Br).
     /// Repeatable.
     #[arg(long = "demod", value_name = "KEY=VALUE")]
     demod: Vec<String>,
@@ -172,13 +205,15 @@ struct Args {
     /// `open` (the Open file explorer with the first file selected and previewed; RAW options
     /// such as --raw / --sr / --data-start switch its Use options on) or
     /// `generator` (the File › Generate signal… dialog), `history` (the History panel),
+    /// `busy` (the busy indicator with sample jobs and a finish notice, U-38),
     /// `info` (the Signal info window), `metadata` (Signal info with its Metadata section
     /// expanded), `info-overlay` (Options › Info by default on for this run: the Info overlay
     /// of the sonogram, Harmonics and WF windows),
     /// `shortcuts` (Help › Keyboard Shortcuts), `help` (Help › User Guide, at
     /// `--help-section`) or `menu-file` / `menu-windows` / `menu-tools` /
     /// `menu-tools-sonogram` / `menu-tools-toolbar` / `menu-help` / `menu-help-tours` (that
-    /// menu of the menu bar, with its shortcuts). Repeatable.
+    /// menu of the menu bar, with its shortcuts) or `menu-options-palette` (Options ▸ Default
+    /// palette). Repeatable.
     #[arg(long = "show", value_name = "WHAT")]
     show: Vec<String>,
     /// Open a generated signal (File › Generate signal… › Open) with these `sa gen`
@@ -212,6 +247,10 @@ struct Args {
     /// Hide SigMF annotations for this run (Options ▸ Show annotations is not changed).
     #[arg(long)]
     no_annotations: bool,
+    /// Options ▸ Cursor marks for this run: `normal` (small plain triangles) or `large`
+    /// (twice as large, outlined); the remembered choice is not changed.
+    #[arg(long, value_name = "SIZE")]
+    cursor_marks: Option<String>,
     /// Section of Help ▸ User Guide shown by `--show help`: its anchor (e.g. `phaseplane`,
     /// `ofdm-analysis`) as in the guide's links.
     #[arg(long, value_name = "SLUG")]
@@ -293,6 +332,16 @@ fn main() -> eframe::Result {
         },
         None => None,
     };
+    let vmw_palette = match &args.vmw_palette {
+        Some(p) => match palette_defaults::parse_vmw(p) {
+            Some(k) => Some(k),
+            None => {
+                eprintln!("unknown VMW palette '{p}'");
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
     let op = match &args.op {
         Some(name) => {
             let mut kv = Vec::new();
@@ -329,10 +378,11 @@ fn main() -> eframe::Result {
             "vmw" => app::StartupOpen::Vmw,
             "bits" => app::StartupOpen::Bits,
             "ofdm" => app::StartupOpen::Ofdm,
+            "multitone" | "mt" => app::StartupOpen::Multitone,
             _ => {
                 eprintln!(
                     "unknown window '{o}' (spectrum, wf, acf, ccf, phaseplane, harmonics, \
-                     wfhist, aof, fsk2, mfsk, vmw, bits, ofdm)"
+                     wfhist, aof, fsk2, mfsk, vmw, bits, ofdm, multitone)"
                 );
                 std::process::exit(2);
             }
@@ -343,10 +393,12 @@ fn main() -> eframe::Result {
         (false, false, false, false);
     let (mut show_shortcuts, mut show_menu) = (false, None);
     let mut show_history = false;
+    let mut show_busy = false;
     let mut show_info = false;
     let mut show_metadata = false;
     let mut info_overlay = false;
     let mut show_help = None;
+    let mut show_palette_menu = false;
     for s in &args.show {
         let s = s.to_ascii_lowercase();
         let menu = s.strip_prefix("menu-").and_then(|m| {
@@ -369,20 +421,22 @@ fn main() -> eframe::Result {
             "open" | "explorer" => show_open = true,
             "generator" | "gen" => show_generator = true,
             "history" => show_history = true,
+            "busy" => show_busy = true,
             "info" => show_info = true,
             "metadata" => show_metadata = true,
             "info-overlay" | "overlay" => info_overlay = true,
             "shortcuts" | "keys" => show_shortcuts = true,
+            "menu-options-palette" | "menu-default-palette" => show_palette_menu = true,
             "help" | "guide" => {
                 show_help = Some(args.help_section.clone().unwrap_or_default());
             }
             _ if menu.is_some() => show_menu = menu,
             _ => {
                 eprintln!(
-                    "unknown --show '{s}' (popup, presets, open, generator, history, info, metadata, \
+                    "unknown --show '{s}' (popup, presets, open, generator, history, busy, info, metadata, \
                      info-overlay, shortcuts, \
                      help, menu-file, menu-windows, menu-tools, menu-tools-sonogram, \
-                     menu-tools-toolbar, menu-help, menu-help-tours)"
+                     menu-tools-toolbar, menu-help, menu-help-tours, menu-options-palette)"
                 );
                 std::process::exit(2);
             }
@@ -411,6 +465,20 @@ fn main() -> eframe::Result {
         Some(m) if m == "cascaded" => true,
         Some(m) => {
             eprintln!("unknown --new-windows '{m}' (maximized, cascaded)");
+            std::process::exit(2);
+        }
+    };
+    let cursor_marks = match args
+        .cursor_marks
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None => None,
+        Some("normal") => Some(marker_tri::MarkSize::Normal),
+        Some("large") => Some(marker_tri::MarkSize::Large),
+        Some(t) => {
+            eprintln!("unknown --cursor-marks '{t}' (normal, large)");
             std::process::exit(2);
         }
     };
@@ -453,11 +521,31 @@ fn main() -> eframe::Result {
         measure.push(match m.to_ascii_lowercase().as_str() {
             "freq" => app::StartupMeasure::Freq,
             "adp" => app::StartupMeasure::Adp,
+            "classify" => app::StartupMeasure::Classify,
             _ => {
-                eprintln!("unknown measurement '{m}' (freq, adp)");
+                eprintln!("unknown measurement '{m}' (freq, adp, classify)");
                 std::process::exit(2);
             }
         });
+    }
+    let psd = match args
+        .scale
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("sa") => false,
+        Some("psd") => true,
+        Some(other) => {
+            eprintln!("unknown scale '{other}' (sa, psd)");
+            std::process::exit(2);
+        }
+    };
+    if let Some(k) = args.avg
+        && !sa_dsp::AVG_CHOICES.contains(&k)
+    {
+        eprintln!("Avg must be 1, 2, 4 or 8, got {k}");
+        std::process::exit(2);
     }
     let view = sonogram_view::StartupView {
         fft_size: args.fft,
@@ -467,6 +555,8 @@ fn main() -> eframe::Result {
         alc: args.alc,
         hres: args.hres,
         no_interp: args.no_interp,
+        psd,
+        avg: args.avg,
         show_waveform: args.waveform,
         image_db: args.image,
         top_db: args.top,
@@ -502,6 +592,7 @@ fn main() -> eframe::Result {
         prescale: args.prescale.filter(|v| v.is_finite() && *v > 0.0),
         show_generator,
         show_history,
+        show_busy,
         show_info,
         show_metadata,
         info_overlay,
@@ -511,9 +602,13 @@ fn main() -> eframe::Result {
         theme,
         bright_icons: args.bright_icons,
         no_annotations: args.no_annotations,
+        cursor_marks,
+        sonogram_palette: palette,
+        vmw_palette,
         generate,
         show_shortcuts,
         show_menu,
+        show_palette_menu,
         show_help,
         tour,
         export_window: args.export_window,

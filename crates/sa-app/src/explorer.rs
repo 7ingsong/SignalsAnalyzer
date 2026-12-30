@@ -4,6 +4,15 @@
 //! * Directory navigation (Back, Up, Update, editable path), a file list with Name / Type /
 //!   Size / Date, fast search in the file name and a `Signals` / `All files` filter. The last
 //!   directory is remembered between sessions.
+//! * U-40 (GitHub #48): a click on a column header sorts the list by that column (again:
+//!   the other direction; ▲ / ▼ on the active one). Date and Size start newest / largest
+//!   first, Name and Type A → Z; folders stay above files; the order is remembered in
+//!   `settings.json`. The `This PC` level keeps the volumes in the system's order.
+//! * U-37 (GitHub #41): a `Drives ▾` menu next to ⬅ ⬆ with the volumes of the computer
+//!   (drive letters; `/` and `/Volumes/…`; `/` and `/media/$USER/…`, `/run/media/$USER/…`,
+//!   `/mnt/…`) and the home folder; ⬆ at a root goes to the `This PC` level, which lists the
+//!   same volumes (double-click or Enter opens one; ⬆ is disabled there). The volumes are
+//!   read by background jobs ([`volumes`]).
 //! * "Express data of file" box: the header info (`Wave tag`, `Channels`, `Freq rate`,
 //!   `Bits per sample`, `Data size`) in white for SA's standard records (PCM 16-bit mono) and
 //!   yellow for everything else; for data files the guessed format and where it came from.
@@ -17,7 +26,12 @@
 //!   channel (`All - I/Q`, `Ch - N`), Data start, Freq rate and the pre-scaler. Every change
 //!   updates the preview, so the right format / rate of an unknown record can be found by
 //!   looking at the sonogram. With Use options on, Ok opens the file as data with these
-//!   options; off, by its header (WAV) or the guessed data format.
+//!   options; off, by its header (WAV) or the data format of a raw extension, a Save As
+//!   sidecar or a file name with the sample type and the rate.
+//! * F-12: any other file is "Not a sound file" (info: `Not a sound file`, `Data size = N`;
+//!   the preview uses a guess): Ok / double-click do not open it but say "Please set / use
+//!   options.", switch Use options on and put the focus on its fields; Ok then opens it with
+//!   the options.
 //! * `Remove DC offset` (U-1, off by default, not remembered between runs): the opened
 //!   document has the exact mean of the record removed (I and Q separately); its open record
 //!   says so, so Reopen and sessions read the file the same way.
@@ -33,6 +47,12 @@ use sa_io::{
     ChannelPick, DataOptions, Endianness, FileProbe, MAX_CHANNELS, RawFormat, ReadPlan, SampleType,
 };
 use sa_jobs::{Cancelled, JobContext, JobHandle, JobOutcome};
+
+pub mod volumes;
+use volumes::Volume;
+
+/// Name of the level above the roots (U-37): the explorer's folder is then an empty path.
+pub const THIS_PC: &str = "This PC";
 
 /// How long the pointer rests on a file before Hot track previews it.
 const HOVER_DWELL: Duration = Duration::from_millis(120);
@@ -312,6 +332,8 @@ pub struct Entry {
     pub name: String,
     /// Lower-case name (fast search).
     pub lower: String,
+    /// The name folded for the Name order ([`name_sort_key`]: lower case, accents dropped).
+    pub sort_key: String,
     pub path: PathBuf,
     pub is_dir: bool,
     pub size: u64,
@@ -320,6 +342,10 @@ pub struct Entry {
     pub kind: String,
     /// A signal file (WAV by header, or a data extension).
     pub signal: bool,
+    /// Not a regular file nor a folder (a FIFO, socket or device) or not stat-able: never
+    /// opened — no header sniff, no preview, not selectable (`open` of a FIFO without a
+    /// writer blocks for ever).
+    pub special: bool,
 }
 
 /// Type column of a file: WAV by its RIFF header whatever the extension (as SA), SDR data
@@ -357,7 +383,13 @@ pub fn file_kind(path: &Path) -> (String, bool) {
     (ext, audio)
 }
 
+/// Type column of an entry that is not opened ([`Entry::special`]).
+pub const SPECIAL_KIND: &str = "Special";
+
 /// List `dir`: folders first, then files, by name (case-insensitive); hidden entries skipped.
+/// Only regular files are opened (the WAV header sniff): FIFOs, sockets and devices (the
+/// test runner's debugger pipes in the temp folder, `/dev`) and entries whose metadata cannot
+/// be read are listed as [`SPECIAL_KIND`] without touching them, so the listing always ends.
 pub fn list_dir(dir: &Path, cancel: &dyn Fn() -> bool) -> Result<Vec<Entry>, String> {
     let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut out = Vec::new();
@@ -373,13 +405,17 @@ pub fn list_dir(dir: &Path, cancel: &dyn Fn() -> bool) -> Result<Vec<Entry>, Str
         // Follow symlinks (folders' links count as folders).
         let md = std::fs::metadata(&path).ok();
         let is_dir = md.as_ref().is_some_and(|m| m.is_dir());
+        let special = !is_dir && !md.as_ref().is_some_and(|m| m.is_file());
         let (kind, signal) = if is_dir {
             ("Folder".to_string(), false)
+        } else if special {
+            (SPECIAL_KIND.to_string(), false)
         } else {
             file_kind(&path)
         };
         out.push(Entry {
             lower: name.to_lowercase(),
+            sort_key: name_sort_key(&name),
             name,
             path,
             is_dir,
@@ -387,9 +423,10 @@ pub fn list_dir(dir: &Path, cancel: &dyn Fn() -> bool) -> Result<Vec<Entry>, Str
             modified: md.and_then(|m| m.modified().ok()),
             kind,
             signal,
+            special,
         });
     }
-    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.lower.cmp(&b.lower)));
+    out.sort_by(|a, b| compare_entries(a, b, ListSort::default()));
     Ok(out)
 }
 
@@ -413,6 +450,295 @@ pub fn filter_indices(entries: &[Entry], query: &str, signals_only: bool) -> Vec
         .filter(|(_, e)| q.is_empty() || e.lower.contains(&q))
         .map(|(i, _)| i)
         .collect()
+}
+
+/// A column of the file list the rows can be sorted by (U-40, GitHub #48).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum SortKey {
+    /// File name, case-insensitive (the default).
+    #[default]
+    Name,
+    /// The Type/Ext column.
+    Type,
+    /// File size in bytes (folders by name: their size is not shown).
+    Size,
+    /// Modification time; entries without one go last in both directions.
+    Date,
+}
+
+impl SortKey {
+    /// The four columns in header order with their titles.
+    pub const ALL: [(SortKey, &'static str); 4] = [
+        (SortKey::Name, "Name"),
+        (SortKey::Type, "Type/Ext"),
+        (SortKey::Size, "Size"),
+        (SortKey::Date, "Date"),
+    ];
+
+    /// The direction of the first click on this column: newest / largest first for Date and
+    /// Size (what one looks for: the latest record), A → Z for Name and Type.
+    pub fn first_descending(self) -> bool {
+        matches!(self, SortKey::Size | SortKey::Date)
+    }
+}
+
+/// The order of the file list (U-40): a column and a direction. Remembered in
+/// `settings.json`; the default is Name ascending (SA's order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ListSort {
+    pub key: SortKey,
+    pub descending: bool,
+}
+
+impl ListSort {
+    /// The order after a click on the header of `key`: the active column flips its
+    /// direction, another column starts in its first direction
+    /// ([`SortKey::first_descending`]).
+    pub fn clicked(self, key: SortKey) -> ListSort {
+        if self.key == key {
+            ListSort {
+                key,
+                descending: !self.descending,
+            }
+        } else {
+            ListSort {
+                key,
+                descending: key.first_descending(),
+            }
+        }
+    }
+
+    /// The ▲ / ▼ shown after the title of the active column.
+    pub fn arrow(self) -> &'static str {
+        if self.descending { "▼" } else { "▲" }
+    }
+}
+
+/// The Name sort key of `name` (U-40): each character of the NFC form decomposed (NFD) with
+/// its combining marks dropped, then lower case, so a letter with a diacritic sorts with its
+/// base letter (`äpfel` and `Ärger` next to `apple`, `été` among the `e`, `ё` with `е`).
+/// Exception: the Cyrillic letters `й` and `ў` are letters of their own (Russian, Ukrainian,
+/// Belarusian alphabets), so they are kept (`Индия` < `Иран` < `Йемен`), also when the name
+/// is stored decomposed (`и` + U+0306, as macOS file systems may give it: NFC recomposes it
+/// first). A few letters without a decomposition fold to their base Latin letters too
+/// (`ø` → `o`, `ł` → `l`, `đ` → `d`, `ß` → `ss`, `æ` → `ae`, `œ` → `oe`). Other scripts keep
+/// their own letters (no transliteration).
+pub fn name_sort_key(name: &str) -> String {
+    use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+    let mut out = String::with_capacity(name.len());
+    let mut base = String::new();
+    for c in name.nfc() {
+        match c {
+            'й' | 'Й' => {
+                out.push('й');
+                continue;
+            }
+            'ў' | 'Ў' => {
+                out.push('ў');
+                continue;
+            }
+            _ => {}
+        }
+        base.clear();
+        base.extend(std::iter::once(c).nfd().filter(|&d| !is_combining_mark(d)));
+        for l in base.chars().flat_map(char::to_lowercase) {
+            match l {
+                'ø' => out.push('o'),
+                'ł' => out.push('l'),
+                'đ' | 'ð' => out.push('d'),
+                'ß' => out.push_str("ss"),
+                'æ' => out.push_str("ae"),
+                'œ' => out.push_str("oe"),
+                'ı' => out.push('i'),
+                _ => out.push(l),
+            }
+        }
+    }
+    out
+}
+
+/// Natural order of two folded names (U-40): runs of ASCII digits compare by their numeric
+/// value (`file2` < `file10`; leading zeros ignored at this level, any length — no overflow),
+/// everything else by code point of the folded text.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
+            let run = |s: &[u8], mut k: usize| {
+                while k < s.len() && s[k] == b'0' {
+                    k += 1;
+                }
+                let start = k;
+                while k < s.len() && s[k].is_ascii_digit() {
+                    k += 1;
+                }
+                (start, k)
+            };
+            let (sa, ea) = run(a, i);
+            let (sb, eb) = run(b, j);
+            let o = (ea - sa)
+                .cmp(&(eb - sb))
+                .then_with(|| a[sa..ea].cmp(&b[sb..eb]));
+            if o != Ordering::Equal {
+                return o;
+            }
+            (i, j) = (ea, eb);
+        } else {
+            // Byte order of UTF-8 is code point order; the digit runs start on char
+            // boundaries (ASCII), so comparing bytes outside them is safe.
+            if a[i] != b[j] {
+                return a[i].cmp(&b[j]);
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    (a.len() - i).cmp(&(b.len() - j))
+}
+
+/// Name order (U-40): natural order of the folded keys ([`name_sort_key`],
+/// [`natural_cmp`]), then the folded keys by code point (`a01` / `a1`), then the original
+/// names by code point (`A` before `a`, `e` before `é`), so the order is total.
+pub fn compare_names(ka: &str, a: &str, kb: &str, b: &str) -> std::cmp::Ordering {
+    natural_cmp(ka, kb)
+        .then_with(|| ka.cmp(kb))
+        .then_with(|| a.cmp(b))
+}
+
+/// Smallest size of the Open file window (points): the list column with its four columns,
+/// the side panel and the preview stay usable.
+const MIN_WIN_W: f32 = 720.0;
+const MIN_WIN_H: f32 = 480.0;
+
+/// Order of two rows under `sort` (U-40): folders always above files; within each group by
+/// the column in the chosen direction, ties by name (A → Z, whatever the direction, so the
+/// order is total and stable). Entries without a modified time go last when sorted by Date,
+/// in both directions; folders are sorted by name under Size (their size is not shown).
+pub fn compare_entries(a: &Entry, b: &Entry, sort: ListSort) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let by_name = |a: &Entry, b: &Entry| compare_names(&a.sort_key, &a.name, &b.sort_key, &b.name);
+    let dir = |o: Ordering| if sort.descending { o.reverse() } else { o };
+    b.is_dir.cmp(&a.is_dir).then_with(|| match sort.key {
+        SortKey::Name => dir(by_name(a, b)),
+        SortKey::Type => {
+            // Case-insensitive without allocating (this runs O(n log n) times).
+            let (ka, kb) = (
+                a.kind.chars().flat_map(char::to_lowercase),
+                b.kind.chars().flat_map(char::to_lowercase),
+            );
+            dir(ka.cmp(kb)).then_with(|| by_name(a, b))
+        }
+        SortKey::Size if a.is_dir => by_name(a, b),
+        SortKey::Size => dir(a.size.cmp(&b.size)).then_with(|| by_name(a, b)),
+        SortKey::Date => match (a.modified, b.modified) {
+            (Some(x), Some(y)) => dir(x.cmp(&y)),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        }
+        .then_with(|| by_name(a, b)),
+    })
+}
+
+/// Sort row indices into `entries` (the filtered rows) by [`compare_entries`]; the entries
+/// themselves are not touched nor re-read.
+pub fn sort_indices(entries: &[Entry], idx: &mut [usize], sort: ListSort) {
+    idx.sort_by(|&i, &j| compare_entries(&entries[i], &entries[j], sort));
+}
+
+/// A keyboard move in the file list (U-40 follow-up: Home / End / PageUp / PageDown next to
+/// the arrows of U-37).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListNav {
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+}
+
+impl ListNav {
+    /// The index this key selects among `len` selectable rows from `cur` (none selected: the
+    /// first row for Up / Down / Home / PageDown / PageUp, the last for End), `page` rows a
+    /// page; clamped at the ends. `None`: no row, or an arrow at the end of the list.
+    pub fn target(self, cur: Option<usize>, len: usize, page: usize) -> Option<usize> {
+        if len == 0 {
+            return None;
+        }
+        let last = len - 1;
+        match (self, cur) {
+            (ListNav::Home, _) => Some(0),
+            (ListNav::End, _) => Some(last),
+            (_, None) => Some(0),
+            (ListNav::Up, Some(i)) => i.checked_sub(1),
+            (ListNav::Down, Some(i)) => (i < last).then_some(i + 1),
+            (ListNav::PageUp, Some(i)) => Some(i.saturating_sub(page.max(1))),
+            (ListNav::PageDown, Some(i)) => Some(i.saturating_add(page.max(1)).min(last)),
+        }
+    }
+}
+
+/// The text of a folder in the path field and on the status line: `This PC` for the empty
+/// path of that level (U-37).
+pub fn dir_text(dir: &Path) -> String {
+    if dir.as_os_str().is_empty() {
+        THIS_PC.to_string()
+    } else {
+        dir.display().to_string()
+    }
+}
+
+/// A path typed in the path field, made absolute (`.`, `..` and relative paths resolved
+/// against the current directory), so ⬆ goes to its real parent and not to `This PC`
+/// (`Path::new(".").parent()` is the empty path).
+pub fn typed_path(t: &str) -> PathBuf {
+    let p = PathBuf::from(t);
+    if t.is_empty() {
+        return p;
+    }
+    let a = std::path::absolute(&p).unwrap_or(p);
+    // POSIX `absolute` keeps `..`; resolve them through the file system (Windows' already
+    // did, and its canonical form would be a `\\?\` path).
+    if cfg!(not(windows)) && a.components().any(|c| c == std::path::Component::ParentDir) {
+        std::fs::canonicalize(&a).unwrap_or(a)
+    } else {
+        a
+    }
+}
+
+/// The rows of the `This PC` level (U-37): one folder row per volume, in their order.
+pub fn volume_entries(v: &[Volume]) -> Vec<Entry> {
+    v.iter()
+        .map(|x| Entry {
+            lower: x.name.to_lowercase(),
+            sort_key: name_sort_key(&x.name),
+            name: x.name.clone(),
+            path: x.path.clone(),
+            is_dir: true,
+            size: 0,
+            modified: None,
+            kind: x.kind.label().to_string(),
+            signal: false,
+            special: false,
+        })
+        .collect()
+}
+
+/// The tour / test anchor of a column header (U-40).
+fn header_anchor(key: SortKey) -> &'static str {
+    match key {
+        SortKey::Name => "explorer:sort-name",
+        SortKey::Type => "explorer:sort-type",
+        SortKey::Size => "explorer:sort-size",
+        SortKey::Date => "explorer:sort-date",
+    }
 }
 
 /// File where the last directory is remembered.
@@ -453,6 +779,8 @@ pub enum ExplorerAction {
     /// Open an Aaronia `.aid` recording by its block headers; `join_parts` reads the
     /// contiguous following part files as one signal (the "Join parts" check box).
     OpenAid { path: PathBuf, join_parts: bool },
+    /// An entry or `Clear list` of the `Recent ▾` list (U-31).
+    Recent(crate::recent::RecentAction),
 }
 
 /// Bits choices (SA: 8 / 16 / 24 / 32 / float; A/B is the byte order).
@@ -488,10 +816,13 @@ pub struct Explorer {
     path_text: String,
     back: Vec<PathBuf>,
     entries: Arc<Vec<Entry>>,
-    /// Filtered rows (indices into `entries`) and what they were computed for (search,
-    /// filter, listing generation).
+    /// Filtered and sorted rows (indices into `entries`) and what they were computed for
+    /// (search, filter, listing generation, order).
     filtered: Arc<Vec<usize>>,
-    filtered_for: Option<(String, bool, u64)>,
+    filtered_for: Option<(String, bool, u64, Option<ListSort>)>,
+    /// U-40 (GitHub #48): the order of the file list, chosen by a click on a column header
+    /// (the app remembers it in `settings.json`).
+    pub sort: ListSort,
     list_gen: u64,
     listing: Option<JobHandle<Result<Vec<Entry>, String>>>,
     list_error: Option<String>,
@@ -519,12 +850,29 @@ pub struct Explorer {
     tex: Option<(PreviewKey, egui::TextureHandle)>,
     /// Remember the directory between sessions (off in screenshot mode and tests).
     persist: bool,
+    /// The Open Recent list for the `Recent ▾` button (U-31; the app keeps it current).
+    pub recent: crate::recent::RecentFiles,
     /// Scroll the list to the selected row once.
     scroll_to_selected: bool,
+    /// The rows (indices into the shown rows) painted in the last frame (tests).
+    painted_rows: std::ops::Range<usize>,
+    /// Height of the side panel's content (last frame): the list row is made at least this
+    /// tall while the preview can give way, so the side panel scrolls only in a low window.
+    side_content_h: f32,
     /// SigMF picker of the selected file: (recording of an archive, channel), 0-based.
     pub sigmf_pick: (usize, u16),
     /// The last choice came from Segment… (U-7).
     segment_requested: bool,
+    /// F-12: "Please set / use options." shown for this file (Ok on a file that is not a
+    /// sound file).
+    options_message: Option<PathBuf>,
+    /// F-12: put the keyboard focus on Data start once.
+    focus_options: bool,
+    /// U-37: the volumes for the `Drives ▾` menu (read in the background) and their job.
+    volumes: Arc<Vec<Volume>>,
+    volumes_job: Option<JobHandle<Vec<Volume>>>,
+    /// U-37: the highlighted row of the `This PC` level (Enter opens it).
+    pc_selected: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for Explorer {
@@ -554,6 +902,7 @@ impl Explorer {
             entries: Arc::new(Vec::new()),
             filtered: Arc::new(Vec::new()),
             filtered_for: None,
+            sort: ListSort::default(),
             list_gen: 0,
             listing: None,
             list_error: None,
@@ -572,9 +921,17 @@ impl Explorer {
             preview: PreviewCtl::default(),
             tex: None,
             persist,
+            recent: crate::recent::RecentFiles::default(),
             scroll_to_selected: false,
+            painted_rows: 0..0,
+            side_content_h: 0.0,
             sigmf_pick: (0, 0),
             segment_requested: false,
+            options_message: None,
+            focus_options: false,
+            volumes: Arc::new(Vec::new()),
+            volumes_job: None,
+            pc_selected: None,
         }
     }
 
@@ -582,6 +939,52 @@ impl Explorer {
     pub fn show(&mut self) {
         self.open = true;
         self.refresh();
+        self.refresh_volumes();
+    }
+
+    /// The `This PC` level (U-37) is shown: the folder is the empty path.
+    pub fn at_this_pc(&self) -> bool {
+        self.dir.as_os_str().is_empty()
+    }
+
+    /// The folder shown (empty at the `This PC` level; tests).
+    #[cfg(test)]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The volumes of the `Drives ▾` menu (U-37; tests).
+    #[cfg(test)]
+    pub fn volumes(&self) -> &[Volume] {
+        &self.volumes
+    }
+
+    /// Re-read the volumes of the `Drives ▾` menu in the background (U-37).
+    fn refresh_volumes(&mut self) {
+        if self.volumes_job.is_none() {
+            self.volumes_job = Some(sa_jobs::spawn("List volumes", |ctx| {
+                let v = volumes::list_volumes();
+                ctx.check()?;
+                Ok(v)
+            }));
+        }
+    }
+
+    /// ⬆ (U-37): the parent folder; from a root the `This PC` level, with that root
+    /// highlighted. Nothing at `This PC`.
+    fn go_up(&mut self) {
+        if self.at_this_pc() {
+            return;
+        }
+        match self.dir.parent() {
+            Some(p) => self.go(p.to_path_buf()),
+            None => {
+                // The volumes are listed in the plain form (`C:\`): a verbatim root
+                // (`\\?\C:\`, from a canonical path) is highlighted as that drive.
+                self.pc_selected = Some(crate::recent::plain(self.dir.clone()));
+                self.go(PathBuf::new());
+            }
+        }
     }
 
     /// Open the window with `file` selected (drag-and-drop of a data file, `--show open`),
@@ -609,7 +1012,13 @@ impl Explorer {
         if remember && dir != self.dir {
             self.back.push(self.dir.clone());
         }
-        self.path_text = dir.display().to_string();
+        if dir != self.dir {
+            // A file of the folder left is no longer the selection (Ok / Enter would open it,
+            // the status line would show it).
+            self.selected = None;
+            self.hover = None;
+        }
+        self.path_text = dir_text(&dir);
         self.dir = dir;
         self.search.clear();
     }
@@ -621,6 +1030,14 @@ impl Explorer {
 
     /// Re-read the directory (SA's Update).
     pub fn refresh(&mut self) {
+        if self.at_this_pc() {
+            self.listing = Some(sa_jobs::spawn("List volumes", |ctx| {
+                let v = volumes::list_volumes();
+                ctx.check()?;
+                Ok(Ok(volume_entries(&v)))
+            }));
+            return;
+        }
         let dir = self.dir.clone();
         self.listing = Some(sa_jobs::spawn("List folder", move |ctx| {
             let cancel = || ctx.is_cancelled();
@@ -628,6 +1045,27 @@ impl Explorer {
             ctx.check()?;
             Ok(r)
         }));
+    }
+
+    /// F-12: the message for a file that is not a sound file: "Please set / use options.",
+    /// Use options on (prefilled with the preview guess) and the focus on its fields.
+    pub fn ask_options(&mut self) {
+        let Some(sel) = self.selected.clone() else {
+            return;
+        };
+        self.use_options = true;
+        if self.opts_for.as_ref() != Some(&sel) {
+            // Options of another file (or none): prefill from this file's preview guess.
+            self.opts_for = None;
+            self.sync_options();
+        }
+        self.options_message = Some(sel);
+        self.focus_options = true;
+    }
+
+    /// The "Please set / use options." message is shown (tests, screenshots).
+    pub fn asks_options(&self) -> bool {
+        self.options_message.is_some() && self.options_message == self.selected
     }
 
     fn select(&mut self, path: PathBuf) {
@@ -641,7 +1079,7 @@ impl Explorer {
 
     /// `true` while the listing or a preview runs (screenshot mode waits for it).
     pub fn busy(&self) -> bool {
-        self.open && (self.listing.is_some() || self.preview.busy())
+        self.open && (self.listing.is_some() || self.volumes_job.is_some() || self.preview.busy())
     }
 
     /// The preview key the explorer wants now: the hovered file (Auto preview, after a short
@@ -748,6 +1186,14 @@ impl Explorer {
                 JobOutcome::Panicked(m) => self.list_error = Some(m),
             }
         }
+        if let Some(h) = &mut self.volumes_job
+            && let Some(o) = h.take_result()
+        {
+            self.volumes_job = None;
+            if let JobOutcome::Done(v) = o {
+                self.volumes = Arc::new(v);
+            }
+        }
         self.preview.poll();
         // The options always show the selected file's format (greyed while Use options is
         // off), so switching them on starts from what the file is.
@@ -775,6 +1221,9 @@ impl Explorer {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
+            // The list column (four columns, 290 px of fixed ones), the 250 px side panel and
+            // the preview stay usable; `body` clamps its sizes for the frames of a resize.
+            .min_size(Vec2::new(MIN_WIN_W, MIN_WIN_H))
             .default_size(size)
             .default_pos(screen.center() - size / 2.0)
             .show(ctx, |ui| action = self.body(ui));
@@ -792,24 +1241,36 @@ impl Explorer {
 
     /// Close the window (Ok, Cancel, Escape, the title bar's ×); the folder is remembered.
     fn close(&mut self) {
-        if self.open && self.persist {
+        if self.open && self.persist && !self.at_this_pc() {
             save_last_dir(&self.dir);
         }
         self.open = false;
         self.preview.cancel();
         self.listing = None;
+        self.volumes_job = None;
         self.hover = None;
     }
 
-    /// The choice for Ok on the selected file.
-    fn choice(&self) -> Option<ExplorerAction> {
+    /// The choice for Ok on the selected file. A file that is not a sound file (F-12) with
+    /// Use options off opens nothing: [`Explorer::ask_options`] instead.
+    fn choice(&mut self) -> Option<ExplorerAction> {
         let path = self.selected.clone()?;
+        let action = self.choice_for(path)?;
+        if action.is_none() {
+            self.ask_options();
+        }
+        action
+    }
+
+    /// [`Explorer::choice`] without side effects: `Some(None)` if the file needs Use options.
+    fn choice_for(&self, path: PathBuf) -> Option<Option<ExplorerAction>> {
         // What the file is: from its preview, else (Ok / Enter before the preview arrived)
         // a quick header probe. `data`: the file the samples are read from (the .sigmf-data
         // of a SigMF pair whose metadata is selected).
-        let (by_header, default, data, sigmf, aid) = match self.preview.shown() {
+        let (by_header, confirmed, default, data, sigmf, aid) = match self.preview.shown() {
             Some((k, Ok(d))) if k.path == path => (
                 d.probe.opens_by_header(),
+                d.probe.format_confirmed(),
                 d.format,
                 d.probe.data_path().to_path_buf(),
                 matches!(d.probe.kind, sa_io::ProbeKind::Sigmf(_)),
@@ -818,44 +1279,51 @@ impl Explorer {
             _ => match FileProbe::probe(&path) {
                 Ok(p) => (
                     p.opens_by_header(),
+                    p.format_confirmed(),
                     p.default_format(),
                     p.data_path().to_path_buf(),
                     matches!(p.kind, sa_io::ProbeKind::Sigmf(_)),
                     matches!(p.kind, sa_io::ProbeKind::Aid(_)),
                 ),
-                Err(_) => return Some(ExplorerAction::OpenHeader(path)),
+                Err(_) => return Some(Some(ExplorerAction::OpenHeader(path))),
             },
         };
         if self.use_options && self.opts_for.as_ref() == Some(&path) {
-            return Some(ExplorerAction::OpenData(data, self.opts.to_format()));
+            return Some(Some(ExplorerAction::OpenData(data, self.opts.to_format())));
         }
         if self.use_options {
             if self.keeps_options(&path, by_header) {
-                return Some(ExplorerAction::OpenData(data, self.opts.to_format()));
+                return Some(Some(ExplorerAction::OpenData(data, self.opts.to_format())));
             }
-            if let Some(f) = default {
-                return Some(ExplorerAction::OpenData(data, f));
+            // Not for a file that is not a sound file: its guess is not on show in the
+            // options yet (F-12).
+            if confirmed && let Some(f) = default {
+                return Some(Some(ExplorerAction::OpenData(data, f)));
             }
         }
         if aid {
-            return Some(ExplorerAction::OpenAid {
+            return Some(Some(ExplorerAction::OpenAid {
                 path,
                 join_parts: self.join_parts,
-            });
+            }));
+        }
+        // F-12: not a sound file — the guess is not opened; ask for the options.
+        if !confirmed {
+            return Some(None);
         }
         if sigmf {
             let (recording, channel) = self.sigmf_pick;
-            return Some(ExplorerAction::OpenSigmf {
+            return Some(Some(ExplorerAction::OpenSigmf {
                 path,
                 recording,
                 channel,
-            });
+            }));
         }
-        // A data file (no WAV header / SigMF metadata) opens with its guessed format.
-        match default {
+        // A data file with a known format (raw extension, sidecar, file name) opens with it.
+        Some(match default {
             Some(f) if !by_header => Some(ExplorerAction::OpenData(data, f)),
             _ => Some(ExplorerAction::OpenHeader(path)),
-        }
+        })
     }
 
     fn body(&mut self, ui: &mut egui::Ui) -> Option<ExplorerAction> {
@@ -871,10 +1339,55 @@ impl Explorer {
                 self.set_dir(d, false);
                 self.refresh();
             }
-            if ui.button("⬆").on_hover_text("Up one folder").clicked()
-                && let Some(p) = self.dir.parent()
-            {
-                self.go(p.to_path_buf());
+            let r = ui
+                .add_enabled(!self.at_this_pc(), egui::Button::new("⬆"))
+                .on_hover_text("Up one folder; from a drive's root: This PC (the drives)");
+            crate::tour::anchor(ui, "explorer:up", r.rect);
+            if r.clicked() {
+                self.go_up();
+            }
+            // The volumes (U-37, GitHub #41).
+            let vols = Arc::clone(&self.volumes);
+            let reading = self.volumes_job.is_some();
+            let mut to = None;
+            let r = ui.menu_button("Drives ▾", |ui| {
+                if vols.is_empty() {
+                    ui.weak(if reading {
+                        "Reading…"
+                    } else {
+                        "No drives found"
+                    });
+                }
+                for v in vols.iter() {
+                    let icon = match v.kind {
+                        volumes::VolumeKind::Home => "🏠",
+                        _ => "💽",
+                    };
+                    if ui
+                        .button(format!("{icon} {}", v.name))
+                        .on_hover_text(v.path.display().to_string())
+                        .clicked()
+                    {
+                        to = Some(v.path.clone());
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui.button(format!("💻 {THIS_PC}")).clicked() {
+                    to = Some(PathBuf::new());
+                    ui.close();
+                }
+            });
+            crate::tour::anchor(ui, "explorer:drives", r.response.rect);
+            if r.response.clicked() {
+                // Opened: read them again (a pen drive plugged in meanwhile).
+                self.refresh_volumes();
+            }
+            r.response.on_hover_text(
+                "The drives / volumes of the computer and the home folder; This PC lists them",
+            );
+            if let Some(d) = to {
+                self.go(d);
             }
             if ui
                 .button("⟳")
@@ -885,66 +1398,94 @@ impl Explorer {
                 self.tex = None;
                 self.refresh();
             }
+            // The Open Recent list of the File menu (U-31).
+            let recent = &self.recent;
+            let r = ui.menu_button("Recent ▾", |ui| recent.menu_items(ui));
+            if let Some(Some(a)) = r.inner {
+                action = Some(ExplorerAction::Recent(a));
+            }
+            crate::tour::anchor(ui, "explorer:recent", r.response.rect);
+            r.response
+                .on_hover_text("The last files and sessions opened (File ▸ Open Recent)");
             let r = ui.add(
                 egui::TextEdit::singleline(&mut self.path_text).desired_width(ui.available_width()),
             );
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                let p = PathBuf::from(self.path_text.trim());
-                if p.is_dir() {
+                // This Enter is the path field's: the file list must not see it (it would
+                // open the selection).
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                let p = typed_path(self.path_text.trim());
+                if self.path_text.trim().eq_ignore_ascii_case(THIS_PC) {
+                    self.go(PathBuf::new());
+                } else if p.is_dir() {
                     self.go(p);
                 } else if p.is_file() {
                     self.show_file(&p, None);
                 } else {
-                    self.path_text = self.dir.display().to_string();
+                    self.path_text = dir_text(&self.dir);
                 }
             }
         });
         ui.separator();
         let total_h = ui.available_height();
-        let graph_h = (total_h * 0.38).clamp(150.0, 300.0);
-        let top_h = (total_h - graph_h - 58.0).max(160.0);
+        // The preview takes 30 % (150…300 px): at the default size the side panel fits above
+        // it without scrolling, and a taller window gives the list most of the extra height.
+        let mut graph_h = (total_h * 0.30).clamp(150.0, 300.0);
+        let mut top_h = (total_h - graph_h - 58.0).max(160.0);
+        // The preview gives way (down to 150) before the side panel has to scroll.
+        let want = self.side_content_h.min(total_h - 150.0 - 58.0);
+        if want > top_h {
+            top_h = want;
+            graph_h = (total_h - top_h - 58.0).max(150.0);
+        }
         let side_w = 250.0;
         ui.horizontal_top(|ui| {
-            ui.allocate_ui(
-                Vec2::new(
-                    ui.available_width() - side_w - 2.0 * ui.spacing().item_spacing.x,
-                    top_h,
-                ),
-                |ui| {
-                    ui.set_min_height(top_h);
-                    ui.vertical(|ui| {
-                        let list_h = top_h - 30.0;
-                        action = self.file_list(ui, list_h).or(action.take());
-                        ui.horizontal(|ui| {
-                            ui.set_max_width(ui.available_width());
-                            ui.label("Search");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.search)
-                                    .desired_width((ui.available_width() - 130.0).max(60.0))
-                                    .hint_text("part of the file name"),
-                            );
-                            egui::ComboBox::from_id_salt("explorer_filter")
-                                .width(100.0)
-                                .selected_text(if self.signals_only {
-                                    "wav & data"
-                                } else {
-                                    "All files"
-                                })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.signals_only, true, "wav & data");
-                                    ui.selectable_value(&mut self.signals_only, false, "All files");
-                                });
-                        });
+            // Never negative (egui's debug assertion), also in the frames of a resize.
+            let list_w =
+                (ui.available_width() - side_w - 2.0 * ui.spacing().item_spacing.x).max(0.0);
+            ui.allocate_ui(Vec2::new(list_w, top_h), |ui| {
+                ui.set_min_height(top_h);
+                ui.vertical(|ui| {
+                    let list_h = top_h - 30.0;
+                    action = self.file_list(ui, list_h).or(action.take());
+                    ui.horizontal(|ui| {
+                        ui.set_max_width(ui.available_width());
+                        ui.label("Search");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.search)
+                                .desired_width((ui.available_width() - 130.0).max(60.0))
+                                .hint_text("part of the file name"),
+                        );
+                        egui::ComboBox::from_id_salt("explorer_filter")
+                            .width(100.0)
+                            .selected_text(if self.signals_only {
+                                "wav & data"
+                            } else {
+                                "All files"
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.signals_only, true, "wav & data");
+                                ui.selectable_value(&mut self.signals_only, false, "All files");
+                            });
                     });
-                },
-            );
+                });
+            });
             ui.allocate_ui(Vec2::new(side_w, top_h), |ui| {
                 ui.set_width(side_w);
-                ui.vertical(|ui| {
-                    if let Some(a) = self.side_panel(ui) {
-                        action = Some(a);
-                    }
-                });
+                // The side panel scrolls when the window is made lower than it, instead of
+                // holding the window at its height (the list and preview then shrink).
+                let out = egui::ScrollArea::vertical()
+                    .id_salt("explorer-side")
+                    .max_height(top_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            if let Some(a) = self.side_panel(ui) {
+                                action = Some(a);
+                            }
+                        });
+                    });
+                self.side_content_h = out.content_size.y;
             });
         });
         ui.separator();
@@ -965,7 +1506,7 @@ impl Explorer {
             .hover_path()
             .or(self.selected.clone())
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| self.dir.display().to_string());
+            .unwrap_or_else(|| dir_text(&self.dir));
         let line = match self.preview.shown() {
             Some((k, Ok(d))) => {
                 let mut s = match (&k.format, &d.format) {
@@ -1008,42 +1549,73 @@ impl Explorer {
 
     fn file_list(&mut self, ui: &mut egui::Ui, height: f32) -> Option<ExplorerAction> {
         let mut action = None;
-        // Filtered rows are recomputed only when the listing, the search or the filter change.
-        let key = (self.search.clone(), self.signals_only, self.list_gen);
-        if self.filtered_for.as_ref() != Some(&key) {
-            self.filtered = Arc::new(filter_indices(
-                &self.entries,
-                &self.search,
-                self.signals_only,
-            ));
-            self.filtered_for = Some(key);
+        let row_h = 18.0;
+        let w = ui.available_width().max(0.0);
+        let cols = [(w - 300.0).max(0.0), 90.0, 90.0, 110.0];
+        // Header painted in exactly the list width (widgets with spacing would widen the
+        // window a little on every frame).
+        // U-40: a click on a title sorts by that column (again: the other direction); the
+        // `This PC` level keeps the volumes in the system's order, without arrows.
+        let (hr, _) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
+        let at_pc = self.at_this_pc();
+        let mut x = hr.left();
+        let mut clicked = None;
+        for ((key, t), cw) in SortKey::ALL.into_iter().zip(cols) {
+            let r = egui::Rect::from_min_size(egui::pos2(x, hr.top()), Vec2::new(cw, row_h));
+            let resp = ui.interact(
+                r,
+                ui.scope_id().with(("explorer-sort", key)),
+                Sense::click(),
+            );
+            crate::tour::anchor(ui, header_anchor(key), r);
+            let v = ui.visuals();
+            if !at_pc && resp.hovered() {
+                ui.painter()
+                    .rect_filled(r, 4.0, v.widgets.hovered.weak_bg_fill);
+            }
+            let text = if !at_pc && self.sort.key == key {
+                format!("{t} {}", self.sort.arrow())
+            } else {
+                t.to_string()
+            };
+            ui.painter().with_clip_rect(r).text(
+                egui::pos2(x + 4.0, hr.center().y),
+                egui::Align2::LEFT_CENTER,
+                text,
+                egui::FontId::proportional(13.0),
+                v.strong_text_color(),
+            );
+            if !at_pc {
+                let resp = resp.on_hover_text(match key {
+                    SortKey::Name | SortKey::Type => {
+                        "Sort by this column (click again: the other direction)"
+                    }
+                    SortKey::Size | SortKey::Date => {
+                        "Sort by this column, largest / newest first (click again: the other \
+                         direction)"
+                    }
+                });
+                if resp.clicked() {
+                    clicked = Some(key);
+                }
+            }
+            x += cw;
         }
+        // The header is handled before the rows are built, so a click re-sorts them in this
+        // frame and the scroll to the selection uses the new order.
+        if let Some(k) = clicked {
+            self.click_header(k);
+        }
+        self.update_rows();
         let entries = Arc::clone(&self.entries);
         let idx = Arc::clone(&self.filtered);
         let rows: Vec<&Entry> = idx.iter().map(|&i| &entries[i]).collect();
-        // Fast search: the first match becomes the selection.
+        // Fast search: the first match in the shown order becomes the selection.
         if !self.search.trim().is_empty()
             && !rows.iter().any(|e| Some(&e.path) == self.selected.as_ref())
-            && let Some(first) = rows.iter().find(|e| !e.is_dir)
+            && let Some(first) = rows.iter().find(|e| !e.is_dir && !e.special)
         {
             self.select(first.path.clone());
-        }
-        let row_h = 18.0;
-        let w = ui.available_width();
-        let cols = [w - 300.0, 90.0, 90.0, 110.0];
-        // Header painted in exactly the list width (widgets with spacing would widen the
-        // window a little on every frame).
-        let (hr, _) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
-        let mut x = hr.left() + 4.0;
-        for (t, cw) in ["Name", "Type/Ext", "Size", "Date"].iter().zip(cols) {
-            ui.painter().text(
-                egui::pos2(x, hr.center().y),
-                egui::Align2::LEFT_CENTER,
-                *t,
-                egui::FontId::proportional(13.0),
-                ui.visuals().strong_text_color(),
-            );
-            x += cw;
         }
         let mut hovered_now = None;
         let mut enter_dir = None;
@@ -1062,12 +1634,19 @@ impl Explorer {
                     .iter()
                     .position(|e| Some(&e.path) == self.selected.as_ref())
             {
-                sa = sa.vertical_scroll_offset((i as f32 * row_h - 3.0 * row_h).max(0.0));
+                // `show_rows` places the rows one row height plus the item spacing apart.
+                let stride = row_h + ui.spacing().item_spacing.y;
+                sa = sa.vertical_scroll_offset((i as f32 - 3.0).max(0.0) * stride);
                 self.scroll_to_selected = false;
             }
             sa.show_rows(ui, row_h, rows.len(), |ui, range| {
+                self.painted_rows = range.clone();
                 for e in &rows[range] {
-                    let sel = Some(&e.path) == self.selected.as_ref();
+                    let sel = if at_pc {
+                        Some(&e.path) == self.pc_selected.as_ref()
+                    } else {
+                        Some(&e.path) == self.selected.as_ref()
+                    };
                     let (rect, resp) = ui.allocate_exact_size(
                         Vec2::new(ui.available_width(), row_h),
                         Sense::click(),
@@ -1118,11 +1697,13 @@ impl Explorer {
                             .text(pos, align, t, font.clone(), color);
                         x += cw;
                     }
-                    if resp.hovered() && !e.is_dir {
+                    if resp.hovered() && !e.is_dir && !e.special {
                         hovered_now = Some(e.path.clone());
                     }
                     if resp.clicked() {
-                        if e.is_dir {
+                        if at_pc {
+                            self.pc_selected = Some(e.path.clone());
+                        } else if e.is_dir || e.special {
                             self.selected = None;
                         } else {
                             self.select(e.path.clone());
@@ -1131,7 +1712,7 @@ impl Explorer {
                     if resp.double_clicked() {
                         if e.is_dir {
                             enter_dir = Some(e.path.clone());
-                        } else {
+                        } else if !e.special {
                             self.select(e.path.clone());
                             action = self.choice();
                         }
@@ -1164,24 +1745,66 @@ impl Explorer {
             (Some(p), _) => self.hover = Some((p.clone(), Instant::now())),
             (None, _) => self.hover = None,
         }
-        // Keyboard: arrows move the selection, Enter opens.
-        let (up, down, enter) = ui.input(|i| {
-            (
-                i.key_pressed(egui::Key::ArrowUp),
-                i.key_pressed(egui::Key::ArrowDown),
-                i.key_pressed(egui::Key::Enter),
-            )
+        // Keyboard: arrows, Home / End and PageUp / PageDown move the selection, Enter opens.
+        let (nav, enter) = ui.input(|i| {
+            let k = |key| i.key_pressed(key);
+            let nav = if k(egui::Key::ArrowUp) {
+                Some(ListNav::Up)
+            } else if k(egui::Key::ArrowDown) {
+                Some(ListNav::Down)
+            } else if k(egui::Key::Home) {
+                Some(ListNav::Home)
+            } else if k(egui::Key::End) {
+                Some(ListNav::End)
+            } else if k(egui::Key::PageUp) {
+                Some(ListNav::PageUp)
+            } else if k(egui::Key::PageDown) {
+                Some(ListNav::PageDown)
+            } else {
+                None
+            };
+            (nav, k(egui::Key::Enter))
         });
-        if (up || down) && !ui.ctx().egui_wants_keyboard_input() {
-            let files: Vec<&Entry> = rows.iter().copied().filter(|e| !e.is_dir).collect();
+        // A page: the rows the list area shows in full (at least one).
+        let page = {
+            let spacing = ui.spacing().item_spacing.y;
+            let stride = row_h + spacing;
+            // n rows take n·row_h + (n−1)·spacing of the list area's height.
+            (((height - row_h - 8.0 + spacing) / stride).floor() as usize).max(1)
+        };
+        if self.at_this_pc() {
+            // U-37: the keys move among the volumes, Enter opens the highlighted one.
+            if ui.ctx().egui_wants_keyboard_input() {
+                return action;
+            }
+            let cur = rows
+                .iter()
+                .position(|e| Some(&e.path) == self.pc_selected.as_ref());
+            let next = nav.and_then(|n| n.target(cur, rows.len(), page));
+            if let Some(n) = next.and_then(|n| rows.get(n)) {
+                self.pc_selected = Some(n.path.clone());
+            }
+            // Not before the volumes are listed (an Enter in the path field that led here).
+            if enter
+                && self.listing.is_none()
+                && let Some(p) = self.pc_selected.clone()
+            {
+                self.go(p);
+            }
+            return action;
+        }
+        if let Some(nav) = nav.filter(|_| !ui.ctx().egui_wants_keyboard_input()) {
+            // Only files are selectable; folders are listed above them, so a move by a page
+            // over the files is a move by a page over the shown rows.
+            let files: Vec<&Entry> = rows
+                .iter()
+                .copied()
+                .filter(|e| !e.is_dir && !e.special)
+                .collect();
             let cur = files
                 .iter()
                 .position(|e| Some(&e.path) == self.selected.as_ref());
-            let next = match (cur, up) {
-                (None, _) => Some(0),
-                (Some(i), true) => i.checked_sub(1),
-                (Some(i), false) => (i + 1 < files.len()).then_some(i + 1),
-            };
+            let next = nav.target(cur, files.len(), page);
             if let Some(n) = next.and_then(|n| files.get(n)) {
                 self.select(n.path.clone());
                 self.scroll_to_selected = true;
@@ -1191,6 +1814,40 @@ impl Explorer {
             action = self.choice();
         }
         action
+    }
+
+    /// Recompute the shown rows (filter, then order) when the listing, the search, the filter
+    /// or the order changed; the directory is not re-read. The `This PC` level keeps the
+    /// volumes in the order the system lists them (U-40 sorts folders' contents only).
+    fn update_rows(&mut self) {
+        let sort = (!self.at_this_pc()).then_some(self.sort);
+        let key = (self.search.clone(), self.signals_only, self.list_gen, sort);
+        if self.filtered_for.as_ref() != Some(&key) {
+            let mut idx = filter_indices(&self.entries, &self.search, self.signals_only);
+            if let Some(s) = sort {
+                sort_indices(&self.entries, &mut idx, s);
+            }
+            self.filtered = Arc::new(idx);
+            self.filtered_for = Some(key);
+        }
+    }
+
+    /// A click on the header of `key` (U-40): sort by it, or flip the direction of the active
+    /// column. The selection stays on the same file (rows are matched by path) and is
+    /// scrolled into view.
+    fn click_header(&mut self, key: SortKey) {
+        self.sort = self.sort.clicked(key);
+        self.scroll_to_selected = self.selected.is_some();
+    }
+
+    /// The shown rows in order (tests).
+    #[cfg(test)]
+    fn shown_names(&mut self) -> Vec<String> {
+        self.update_rows();
+        self.filtered
+            .iter()
+            .map(|&i| self.entries[i].name.clone())
+            .collect()
     }
 
     /// SigMF picker under the info box: the recording of an archive with several and the
@@ -1284,6 +1941,26 @@ impl Explorer {
         ui.add_space(4.0);
         self.sigmf_picker(ui);
         let can = self.selected.is_some();
+        if self.asks_options() {
+            // F-12: SA's "Please set/use options." for a file that is not a sound file.
+            egui::Frame::new()
+                .stroke(egui::Stroke::new(1.0, warn))
+                .corner_radius(RADIUS)
+                .inner_margin(6.0)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Please set / use options.")
+                            .strong()
+                            .color(warn),
+                    )
+                    .on_hover_text(
+                        "This is not a sound file: its format is unknown. Set Data start, \
+                             Channels, Bits and Freq rate (check them on the preview), then Ok",
+                    );
+                });
+            ui.add_space(2.0);
+        }
         let r = ui.add_enabled(
             can,
             egui::Checkbox::new(&mut self.use_options, "Use options"),
@@ -1297,6 +1974,9 @@ impl Explorer {
             self.opts_for = None;
             self.sync_options();
         }
+        if r.changed() && !self.use_options {
+            self.options_message = None;
+        }
         let before = self.opts;
         let mut new = self.opts;
         ui.add_enabled_ui(self.use_options && can, |ui| {
@@ -1306,7 +1986,7 @@ impl Explorer {
                 .show(ui, |ui| {
                     ui.label("Data start");
                     let mut ds = new.data_start as f64;
-                    let (ch, _) = crate::ui_kit::num_field(
+                    let (ch, r) = crate::ui_kit::num_field(
                         ui,
                         "explorer_data_start",
                         &mut ds,
@@ -1314,6 +1994,10 @@ impl Explorer {
                         110.0,
                         false,
                     );
+                    if std::mem::take(&mut self.focus_options) {
+                        // F-12: the options to set start here.
+                        r.request_focus();
+                    }
                     if ch && ds.is_finite() && ds >= 0.0 {
                         new.data_start = ds.round() as u64;
                         // A new start changes the data: read to the end of the file.
@@ -1323,7 +2007,7 @@ impl Explorer {
                     ui.label("Channels");
                     ui.horizontal(|ui| {
                         ui.add(
-                            egui::DragValue::new(&mut new.channels)
+                            crate::ui_kit::NumDrag::new(&mut new.channels)
                                 .range(1..=MAX_CHANNELS)
                                 .speed(0.05),
                         )
@@ -1388,6 +2072,12 @@ impl Explorer {
                         ui.add(
                             egui::Slider::new(&mut new.prescale, 0.01..=1000.0)
                                 .logarithmic(true)
+                                .show_value(false),
+                        );
+                        ui.add(
+                            crate::ui_kit::NumDrag::new(&mut new.prescale)
+                                .range(0.01..=1000.0)
+                                .speed(0.01)
                                 .max_decimals(3),
                         );
                     });
@@ -1459,8 +2149,10 @@ impl Explorer {
         let w = ui.available_width();
         let env_h = (height * 0.42).max(50.0);
         let (env_rect, _) = ui.allocate_exact_size(Vec2::new(w, env_h), Sense::hover());
-        let (sono_rect, sono_resp) =
-            ui.allocate_exact_size(Vec2::new(w, height - env_h - 4.0), Sense::hover());
+        let (sono_rect, sono_resp) = ui.allocate_exact_size(
+            Vec2::new(w, (height - env_h - 4.0).max(0.0)),
+            Sense::hover(),
+        );
         let p = ui.painter();
         p.rect_filled(env_rect, RADIUS, GRAPH_BG);
         // Faint zero line on the envelope panel.
@@ -1609,11 +2301,15 @@ impl Explorer {
                     pv.bin_freq(0) + f64::from(fy) * (pv.bin_freq(pv.bins - 1) - pv.bin_freq(0));
                 let t =
                     f64::from((pos.x - sono_rect.left()) / sono_rect.width()) * pv.duration_secs();
-                sono_resp.on_hover_text(format!(
-                    "{} Hz, {} s",
-                    crate::info_overlay::num(f.round(), 9),
-                    crate::info_overlay::num(t, 4)
-                ));
+                // A read-out, not a tooltip: shown with Help ▸ Show tooltips off too (U-36).
+                crate::tooltips::readout_at_pointer(
+                    &sono_resp,
+                    format!(
+                        "{} Hz, {} s",
+                        crate::info_overlay::num(f.round(), 9),
+                        crate::info_overlay::num(t, 4)
+                    ),
+                );
             }
         }
     }
@@ -1674,6 +2370,15 @@ fn date_text(t: SystemTime) -> String {
         rem % 3600 / 60
     )
 }
+
+#[cfg(test)]
+mod f12_tester_tests;
+/// Tester's U-40 follow-up tests: Home / End / PageUp / PageDown, the Name collation.
+#[cfg(test)]
+mod u40f_tester_tests;
+/// Tester's U-40 tests: the list sorted by a column (GitHub #48).
+#[cfg(test)]
+mod u40t_tester_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1953,6 +2658,71 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// U-37 / F-1: a FIFO (the CI runner's debugger pipes live in the temp folder) is listed
+    /// without being opened — `open` of a FIFO without a writer never returns, which left the
+    /// listing of the temp folder busy for ever. Its row is `Special`, not a signal, and the
+    /// arrows / fast search never select it (no preview, no probe on Ok).
+    #[cfg(unix)]
+    #[test]
+    fn fifo_is_listed_without_opening_it() {
+        let d = tmp("fifo");
+        let fifo = d.join("a_pipe.wav");
+        let st = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(st.success(), "mkfifo");
+        let s = sa_gen::tone(8000.0, 100, 100.0, 0.5, 0.0);
+        let wav = d.join("b.wav");
+        sa_io::write_wav_file(&wav, &s, 8000.0, sa_io::WavSampleFormat::Pcm16).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dd = d.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(list_dir(&dd, &|| false));
+        });
+        let v = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("list_dir blocked on the FIFO")
+            .unwrap();
+        let names: Vec<&str> = v.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["a_pipe.wav", "b.wav"]);
+        assert_eq!(v[0].kind, SPECIAL_KIND);
+        assert!(v[0].special && !v[0].signal && !v[0].is_dir);
+        assert_eq!(v[1].kind, "wav");
+        assert!(!v[1].special && v[1].signal);
+        let shown: Vec<&str> = filter_entries(&v, "", true)
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(shown, ["b.wav"], "wav & data leaves the FIFO out");
+        // The explorer: the listing ends; ArrowDown and the fast search skip the FIFO.
+        let mut ex = Explorer::new(false);
+        let mut h = crate::ui_kit::harness::Harness::new();
+        ex.show();
+        ex.go(d.clone());
+        let settle = |h: &mut crate::ui_kit::harness::Harness, ex: &mut Explorer| {
+            wait(|| {
+                h.frame(Vec::new(), &mut |ui| {
+                    let _ = ex.ui(ui.ctx());
+                });
+                (!ex.busy()).then_some(())
+            })
+        };
+        settle(&mut h, &mut ex);
+        assert_eq!(ex.entries.len(), 2);
+        ex.signals_only = false;
+        h.key(egui::Key::ArrowDown, &mut |ui| {
+            let _ = ex.ui(ui.ctx());
+        });
+        settle(&mut h, &mut ex);
+        assert_eq!(ex.selected.as_ref(), Some(&wav), "ArrowDown: the WAV");
+        ex.selected = None;
+        ex.search = "pipe".into();
+        settle(&mut h, &mut ex);
+        assert_eq!(ex.selected, None, "the search does not select the FIFO");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn listing_kinds_filter_and_search() {
         let d = tmp("list");
@@ -2029,6 +2799,67 @@ mod tests {
         assert_eq!(p, raw);
         assert_eq!(f.sample_rate, 50_000.0);
         assert!(f.interleaved_iq);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// F-12: Ok / double-click on a file that is not a sound file opens nothing: the message,
+    /// Use options on (prefilled with the preview guess), focus on the fields; Ok again opens
+    /// it with the options. Also before the preview arrived (quick probe).
+    #[test]
+    fn ok_on_not_a_sound_file_asks_for_options() {
+        let d = tmp("f12");
+        let txt = std::path::absolute(d.join("notes.txt")).unwrap();
+        std::fs::write(&txt, b"Just some text.\nNo samples here.\n").unwrap();
+        let mut ex = Explorer::new(false);
+        ex.show_file(&txt, None);
+        wait(|| {
+            ex.poll();
+            (!ex.busy() && ex.preview.shown().is_some_and(|(k, _)| k.path == txt)).then_some(())
+        });
+        // The info box: SA's "Not sound file" / "Data size = N".
+        let Some((_, Ok(pd))) = ex.preview.shown() else {
+            panic!()
+        };
+        let lines = pd.probe.express_lines();
+        assert_eq!(lines[0], "Not a sound file");
+        assert_eq!(lines[1], "Data size = 33");
+        assert!(pd.preview.is_some(), "the guess is previewed");
+        assert!(!ex.use_options);
+        assert_eq!(ex.choice(), None);
+        assert!(ex.use_options && ex.asks_options() && ex.focus_options);
+        assert_eq!(ex.opts_for.as_ref(), Some(&txt));
+        // The user sets the options; Ok opens with them.
+        ex.opts.sample_type = SampleType::U8;
+        ex.opts.sample_rate = 11_025.0;
+        let Some(ExplorerAction::OpenData(p, f)) = ex.choice() else {
+            panic!()
+        };
+        assert_eq!(p, txt);
+        assert_eq!((f.sample_type, f.sample_rate), (SampleType::U8, 11_025.0));
+        // Use options off again: asks again. Another file: no message.
+        ex.use_options = false;
+        ex.options_message = None;
+        assert_eq!(ex.choice(), None);
+        assert!(ex.asks_options());
+        // Before the preview: the quick probe gives the same answer.
+        let other = std::path::absolute(d.join("other.log")).unwrap();
+        std::fs::write(&other, b"more text").unwrap();
+        let mut ex = Explorer::new(false);
+        ex.selected = Some(other.clone());
+        assert_eq!(ex.choice(), None);
+        assert!(ex.use_options && ex.asks_options());
+        ex.select(txt.clone());
+        assert!(!ex.asks_options(), "the message belongs to the other file");
+        // Use options on for another file (a .cs16), Ok on the text file before its preview:
+        // the hidden guess is not opened, the explorer asks.
+        let cs16 = std::path::absolute(d.join("rec.cs16")).unwrap();
+        std::fs::write(&cs16, [0u8; 64]).unwrap();
+        let mut ex = Explorer::new(false);
+        ex.use_options = true;
+        ex.opts_for = Some(cs16);
+        ex.selected = Some(other.clone());
+        assert_eq!(ex.choice(), None);
+        assert!(ex.use_options && ex.asks_options());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -2203,9 +3034,558 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// U-37 (GitHub #41): ⬆ at a root goes to `This PC`, which lists the volumes (the root
+    /// highlighted); ⬆ is disabled there; Enter / Back / the path field; the `Drives ▾` menu's
+    /// volumes are read in the background.
+    #[test]
+    fn u37_this_pc_level_and_drives() {
+        let root = std::env::temp_dir()
+            .ancestors()
+            .last()
+            .unwrap()
+            .to_path_buf();
+        let mut ex = Explorer::new(false);
+        let mut h = crate::ui_kit::harness::Harness::new();
+        crate::tour::set_active(&h.ctx, true);
+        ex.show();
+        ex.go(root.clone());
+        let settle = |h: &mut crate::ui_kit::harness::Harness, ex: &mut Explorer| {
+            let t0 = Instant::now();
+            loop {
+                h.frame(Vec::new(), &mut |ui| {
+                    let _ = ex.ui(ui.ctx());
+                });
+                if !ex.busy() {
+                    break;
+                }
+                assert!(t0.elapsed() < Duration::from_secs(20), "listing");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        settle(&mut h, &mut ex);
+        assert!(!ex.volumes().is_empty(), "the Drives menu's volumes");
+        assert!(ex.volumes().iter().any(|v| v.path == root));
+        // ⬆ at the root: This PC.
+        let up = crate::tour::find_anchor(&h.ctx, "explorer:up", None).expect("up");
+        h.click(up.center(), egui::PointerButton::Primary, &mut |ui| {
+            let _ = ex.ui(ui.ctx());
+        });
+        settle(&mut h, &mut ex);
+        assert!(ex.at_this_pc());
+        assert_eq!(ex.path_text, THIS_PC);
+        assert_eq!(
+            ex.pc_selected.as_ref(),
+            Some(&root),
+            "the root is highlighted"
+        );
+        let want: Vec<PathBuf> = volumes::list_volumes()
+            .into_iter()
+            .map(|v| v.path)
+            .collect();
+        let got: Vec<PathBuf> = ex.entries.iter().map(|e| e.path.clone()).collect();
+        assert_eq!(got, want);
+        assert!(ex.entries.iter().all(|e| e.is_dir && !e.kind.is_empty()));
+        // ⬆ disabled there: a click does nothing.
+        h.click(up.center(), egui::PointerButton::Primary, &mut |ui| {
+            let _ = ex.ui(ui.ctx());
+        });
+        ex.go_up();
+        assert!(ex.at_this_pc());
+        // Enter opens the highlighted volume.
+        h.key(egui::Key::Enter, &mut |ui| {
+            let _ = ex.ui(ui.ctx());
+        });
+        settle(&mut h, &mut ex);
+        assert_eq!(ex.dir(), root.as_path());
+        assert!(!ex.entries.is_empty());
+        // Back returns to This PC and lists the volumes again.
+        let b = ex.back.pop().unwrap();
+        ex.set_dir(b, false);
+        ex.refresh();
+        settle(&mut h, &mut ex);
+        assert!(ex.at_this_pc());
+        assert_eq!(ex.entries.len(), want.len());
+        // The arrows move the highlight.
+        let i = want.iter().position(|p| Some(p) == ex.pc_selected.as_ref());
+        if let Some(i) = i.filter(|i| i + 1 < want.len()) {
+            h.key(egui::Key::ArrowDown, &mut |ui| {
+                let _ = ex.ui(ui.ctx());
+            });
+            assert_eq!(ex.pc_selected.as_ref(), Some(&want[i + 1]));
+        }
+        // The path field: a folder leaves This PC, "This PC" comes back.
+        ex.go(root.clone());
+        assert!(!ex.at_this_pc());
+        ex.go(PathBuf::new());
+        assert_eq!(ex.path_text, THIS_PC);
+        assert_eq!(ex.status_lines().1, THIS_PC, "the status line's path");
+        assert_eq!(dir_text(&root), root.display().to_string());
+        // The window closes at This PC without trouble (nothing remembered there).
+        ex.close();
+        assert!(!ex.open && ex.volumes_job.is_none());
+    }
+
+    /// Typed paths are absolute: `.` / `..` / a relative folder, then ⬆ goes to the real
+    /// parent (not to This PC); a change of folder drops the selected file.
+    #[test]
+    fn typed_paths_are_absolute_and_a_new_folder_drops_the_selection() {
+        let cwd = std::env::current_dir().unwrap();
+        let dot = typed_path(".");
+        assert!(dot.is_absolute());
+        assert_eq!(dot.canonicalize().unwrap(), cwd.canonicalize().unwrap());
+        let up = typed_path("..");
+        assert!(
+            up.is_absolute()
+                && !up
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+        );
+        assert_eq!(
+            up.canonicalize().unwrap(),
+            cwd.parent().unwrap().canonicalize().unwrap()
+        );
+        assert_eq!(typed_path(""), PathBuf::new());
+        let mut ex = Explorer::new(false);
+        ex.go(dot.clone());
+        ex.go_up();
+        assert!(!ex.at_this_pc(), "⬆ from `.` is its parent");
+        assert_eq!(
+            ex.dir().canonicalize().unwrap(),
+            cwd.parent().unwrap().canonicalize().unwrap()
+        );
+        ex.select(cwd.join("x.wav"));
+        ex.go(PathBuf::new());
+        assert_eq!(ex.selected, None, "This PC: no file selected");
+    }
+
+    /// A row with the given fields (U-40 sort tests).
+    fn row(name: &str, is_dir: bool, size: u64, mtime: Option<u64>, kind: &str) -> Entry {
+        Entry {
+            name: name.into(),
+            lower: name.to_lowercase(),
+            sort_key: name_sort_key(name),
+            path: PathBuf::from("/x").join(name),
+            is_dir,
+            size,
+            modified: mtime.map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s)),
+            kind: kind.into(),
+            signal: !is_dir,
+            special: false,
+        }
+    }
+
+    fn sorted(v: &[Entry], key: SortKey, descending: bool) -> Vec<&str> {
+        let mut idx: Vec<usize> = (0..v.len()).collect();
+        sort_indices(v, &mut idx, ListSort { key, descending });
+        idx.iter().map(|&i| v[i].name.as_str()).collect()
+    }
+
+    /// U-40 (GitHub #48): every column in both directions; folders above files; entries
+    /// without a modified time last in both directions; ties by name A → Z.
+    #[test]
+    fn u40_sort_by_each_column() {
+        let v = vec![
+            row("b.wav", false, 300, Some(20), "wav"),
+            row("Zeta", true, 4096, Some(50), "Folder"),
+            row("a.cf32", false, 100, Some(30), "cf32 I/Q"),
+            row("C.wav", false, 300, None, "wav"),
+            row("alpha", true, 64, None, "Folder"),
+            row("d.cu8", false, 200, Some(30), "u8 I/Q"),
+            row("Beta", true, 128, Some(10), "Folder"),
+        ];
+        use SortKey::*;
+        let dirs_asc = ["alpha", "Beta", "Zeta"];
+        let cat = |d: &[&'static str], f: &[&'static str]| [d, f].concat();
+        assert_eq!(
+            sorted(&v, Name, false),
+            cat(&dirs_asc, &["a.cf32", "b.wav", "C.wav", "d.cu8"])
+        );
+        assert_eq!(
+            sorted(&v, Name, true),
+            cat(
+                &["Zeta", "Beta", "alpha"],
+                &["d.cu8", "C.wav", "b.wav", "a.cf32"]
+            )
+        );
+        // Type: cf32 I/Q < u8 I/Q < wav; the wav tie by name.
+        assert_eq!(
+            sorted(&v, Type, false),
+            cat(&dirs_asc, &["a.cf32", "d.cu8", "b.wav", "C.wav"])
+        );
+        assert_eq!(
+            sorted(&v, Type, true),
+            cat(&dirs_asc, &["b.wav", "C.wav", "d.cu8", "a.cf32"])
+        );
+        // Size: folders by name (their size is not shown); the 300 tie by name.
+        assert_eq!(
+            sorted(&v, Size, true),
+            cat(&dirs_asc, &["b.wav", "C.wav", "d.cu8", "a.cf32"])
+        );
+        assert_eq!(
+            sorted(&v, Size, false),
+            cat(&dirs_asc, &["a.cf32", "d.cu8", "b.wav", "C.wav"])
+        );
+        // Date: newest first; the tie at 30 by name; no time last in both directions.
+        assert_eq!(
+            sorted(&v, Date, true),
+            cat(
+                &["Zeta", "Beta", "alpha"],
+                &["a.cf32", "d.cu8", "b.wav", "C.wav"]
+            )
+        );
+        assert_eq!(
+            sorted(&v, Date, false),
+            cat(
+                &["Beta", "Zeta", "alpha"],
+                &["b.wav", "a.cf32", "d.cu8", "C.wav"]
+            )
+        );
+        // The listing itself stays folders first, then A → Z.
+        assert_eq!(
+            ListSort::default(),
+            ListSort {
+                key: Name,
+                descending: false
+            }
+        );
+        assert_eq!(sorted(&[], Date, true), Vec::<&str>::new());
+    }
+
+    /// U-40: a click on another column starts descending for Date / Size and ascending for
+    /// Name / Type; a click on the active column flips it.
+    #[test]
+    fn u40_header_click_toggles() {
+        use SortKey::*;
+        let s = ListSort::default();
+        assert_eq!(s.arrow(), "▲");
+        let d = s.clicked(Date);
+        assert_eq!((d.key, d.descending, d.arrow()), (Date, true, "▼"));
+        let d2 = d.clicked(Date);
+        assert_eq!((d2.key, d2.descending), (Date, false));
+        assert!(d2.clicked(Date).descending);
+        let z = d2.clicked(Size);
+        assert_eq!((z.key, z.descending), (Size, true));
+        let t = z.clicked(Type);
+        assert_eq!((t.key, t.descending), (Type, false));
+        let n = t.clicked(Name);
+        assert_eq!((n.key, n.descending), (Name, false));
+        assert_eq!(
+            n.clicked(Name),
+            ListSort {
+                key: Name,
+                descending: true
+            }
+        );
+        // Name descending then Date: Date's own first direction, not the previous one.
+        assert!(n.clicked(Name).clicked(Date).descending);
+    }
+
+    /// U-40 review: a header click scrolls to the selection in the new order in the same
+    /// frame (it used the old row index, so the file ended off-screen in a long folder).
+    #[test]
+    fn u40_header_click_scrolls_to_the_selection_in_the_new_order() {
+        let d = tmp("u40scroll");
+        let now = SystemTime::now();
+        for k in 0..200u64 {
+            let p = d.join(format!("f{k:03}.cu8"));
+            std::fs::write(&p, [0u8; 16]).unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            // f199 newest: Date ▼ is the reverse of the name order.
+            f.set_modified(now - Duration::from_secs(1000 - k)).unwrap();
+        }
+        let mut ex = Explorer::new(false);
+        let mut h = crate::ui_kit::harness::Harness::new();
+        crate::tour::set_active(&h.ctx, true);
+        ex.show();
+        ex.go(d.clone());
+        let t0 = Instant::now();
+        loop {
+            h.frame(Vec::new(), &mut |ui| {
+                let _ = ex.ui(ui.ctx());
+            });
+            if !ex.busy() {
+                break;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(20), "listing");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let visible = |ex: &mut Explorer, name: &str| {
+            let i = ex.shown_names().iter().position(|n| n == name).unwrap();
+            (ex.painted_rows.contains(&i), i, ex.painted_rows.clone())
+        };
+        ex.select(d.join("f005.cu8"));
+        assert!(visible(&mut ex, "f005.cu8").0, "near the top by Name");
+        assert!(ex.painted_rows.len() < 150, "the list scrolls");
+        for (key, row) in [(SortKey::Date, 194), (SortKey::Date, 5), (SortKey::Size, 5)] {
+            let r = crate::tour::find_anchor(&h.ctx, header_anchor(key), None).expect("header");
+            h.click(r.center(), egui::PointerButton::Primary, &mut |ui| {
+                let _ = ex.ui(ui.ctx());
+            });
+            let (shown, i, range) = visible(&mut ex, "f005.cu8");
+            assert_eq!(i, row, "{key:?}");
+            assert!(
+                shown,
+                "{key:?}: row {i} painted after the click ({range:?})"
+            );
+            h.frame(Vec::new(), &mut |ui| {
+                let _ = ex.ui(ui.ctx());
+            });
+            let (shown, _, range) = visible(&mut ex, "f005.cu8");
+            assert!(shown, "{key:?}: row {i} still painted ({range:?})");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// U-40 on a real folder through the window: clicks on the headers re-sort the rows (the
+    /// folder is not re-read), the selection stays on the same file, the arrows follow the
+    /// shown order, the search filters the sorted rows, and the `This PC` level is not sorted.
+    #[test]
+    fn u40_header_clicks_sort_keep_selection_and_filter() {
+        let d = tmp("u40");
+        std::fs::create_dir(d.join("Sub")).unwrap();
+        let now = SystemTime::now();
+        // Sizes and times not in name order: c newest / smallest, a oldest / largest.
+        for (name, n, age) in [
+            ("a.wav", 4000, 300),
+            ("b.wav", 2000, 200),
+            ("c.wav", 100, 100),
+        ] {
+            let p = d.join(name);
+            sa_io::write_wav_file(
+                &p,
+                &sa_gen::tone(8000.0, n, 100.0, 0.5, 0.0),
+                8000.0,
+                sa_io::WavSampleFormat::Pcm16,
+            )
+            .unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(now - Duration::from_secs(age)).unwrap();
+        }
+        std::fs::write(d.join("x_signal.cu8"), vec![0u8; 50_000]).unwrap();
+        let mut ex = Explorer::new(false);
+        let mut h = crate::ui_kit::harness::Harness::new();
+        crate::tour::set_active(&h.ctx, true);
+        ex.show();
+        ex.go(d.clone());
+        let settle = |h: &mut crate::ui_kit::harness::Harness, ex: &mut Explorer| {
+            let t0 = Instant::now();
+            loop {
+                h.frame(Vec::new(), &mut |ui| {
+                    let _ = ex.ui(ui.ctx());
+                });
+                if !ex.busy() {
+                    break;
+                }
+                assert!(t0.elapsed() < Duration::from_secs(20), "listing");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        settle(&mut h, &mut ex);
+        assert_eq!(
+            ex.shown_names(),
+            ["Sub", "a.wav", "b.wav", "c.wav", "x_signal.cu8"]
+        );
+        ex.select(d.join("b.wav"));
+        let gen0 = ex.list_gen;
+        let click = |h: &mut crate::ui_kit::harness::Harness, ex: &mut Explorer, key| {
+            let r = crate::tour::find_anchor(&h.ctx, header_anchor(key), None).expect("header");
+            h.click(r.center(), egui::PointerButton::Primary, &mut |ui| {
+                let _ = ex.ui(ui.ctx());
+            });
+        };
+        // Date: newest first.
+        click(&mut h, &mut ex, SortKey::Date);
+        assert_eq!(
+            ex.sort,
+            ListSort {
+                key: SortKey::Date,
+                descending: true
+            }
+        );
+        let names = ex.shown_names();
+        assert_eq!(names[0], "Sub");
+        assert_eq!(&names[2..], ["c.wav", "b.wav", "a.wav"]);
+        assert_eq!(ex.selected.as_deref(), Some(d.join("b.wav").as_path()));
+        // Again: oldest first.
+        click(&mut h, &mut ex, SortKey::Date);
+        assert!(!ex.sort.descending);
+        assert_eq!(&ex.shown_names()[1..4], ["a.wav", "b.wav", "c.wav"]);
+        // Size: largest first.
+        click(&mut h, &mut ex, SortKey::Size);
+        assert_eq!(
+            ex.shown_names(),
+            ["Sub", "x_signal.cu8", "a.wav", "b.wav", "c.wav"]
+        );
+        assert_eq!(ex.selected.as_deref(), Some(d.join("b.wav").as_path()));
+        // The arrows move in the shown order.
+        h.key(egui::Key::ArrowUp, &mut |ui| {
+            let _ = ex.ui(ui.ctx());
+        });
+        assert_eq!(ex.selected.as_deref(), Some(d.join("a.wav").as_path()));
+        h.key(egui::Key::ArrowUp, &mut |ui| {
+            let _ = ex.ui(ui.ctx());
+        });
+        assert_eq!(
+            ex.selected.as_deref(),
+            Some(d.join("x_signal.cu8").as_path())
+        );
+        // Search + order: the matches in the chosen order, the selection kept when it matches.
+        ex.select(d.join("b.wav"));
+        ex.search = ".wav".into();
+        assert_eq!(ex.shown_names(), ["a.wav", "b.wav", "c.wav"]);
+        click(&mut h, &mut ex, SortKey::Size);
+        assert!(!ex.sort.descending);
+        assert_eq!(ex.shown_names(), ["c.wav", "b.wav", "a.wav"]);
+        assert_eq!(ex.selected.as_deref(), Some(d.join("b.wav").as_path()));
+        // The Signals filter with the order.
+        ex.search.clear();
+        std::fs::write(d.join("notes.md"), b"hello").unwrap();
+        assert_eq!(
+            ex.list_gen, gen0,
+            "the header clicks did not re-read the folder"
+        );
+        ex.refresh();
+        settle(&mut h, &mut ex);
+        assert!(ex.signals_only);
+        assert!(!ex.shown_names().contains(&"notes.md".to_string()));
+        ex.signals_only = false;
+        assert_eq!(ex.shown_names()[1], "notes.md", "the smallest file first");
+        // This PC: the volumes keep the system's order whatever the order chosen.
+        ex.sort = ListSort {
+            key: SortKey::Name,
+            descending: true,
+        };
+        ex.go(PathBuf::new());
+        settle(&mut h, &mut ex);
+        let want: Vec<String> = ex.entries.iter().map(|e| e.name.clone()).collect();
+        assert_eq!(ex.shown_names(), want);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// U-40 follow-up: the keys' targets (Home / End / pages clamped, arrows stop at the
+    /// ends, nothing selected: the first row, End: the last; no rows: nothing).
+    #[test]
+    fn u40_list_nav_targets() {
+        use ListNav::*;
+        assert_eq!(Home.target(Some(7), 10, 4), Some(0));
+        assert_eq!(End.target(None, 10, 4), Some(9));
+        assert_eq!(Home.target(None, 10, 4), Some(0));
+        assert_eq!(PageDown.target(None, 10, 4), Some(0));
+        assert_eq!(PageDown.target(Some(2), 10, 4), Some(6));
+        assert_eq!(PageDown.target(Some(7), 10, 4), Some(9));
+        assert_eq!(PageUp.target(Some(6), 10, 4), Some(2));
+        assert_eq!(PageUp.target(Some(2), 10, 4), Some(0));
+        assert_eq!(
+            PageUp.target(Some(5), 10, 0),
+            Some(4),
+            "a page is at least a row"
+        );
+        assert_eq!(PageDown.target(Some(5), 10, usize::MAX), Some(9));
+        assert_eq!(Up.target(Some(0), 10, 4), None);
+        assert_eq!(Down.target(Some(9), 10, 4), None);
+        assert_eq!(Down.target(Some(3), 10, 4), Some(4));
+        for k in [Up, Down, Home, End, PageUp, PageDown] {
+            assert_eq!(k.target(None, 0, 4), None, "{k:?} with no rows");
+        }
+    }
+
+    /// U-40 follow-up: the Name collation — accents and case folded to the base letter,
+    /// natural number order, and ties broken so the order stays total.
+    #[test]
+    fn u40_name_collation() {
+        assert_eq!(name_sort_key("Ärger"), "arger");
+        assert_eq!(name_sort_key("ÉTÉ_ñ"), "ete_n");
+        assert_eq!(name_sort_key("Ørsted Łódź straße"), "orsted lodz strasse");
+        assert_eq!(name_sort_key("Ёлка"), "елка");
+        // й / ў are letters of their own, precomposed or decomposed (macOS).
+        assert_eq!(name_sort_key("Йемен"), "йемен");
+        assert_eq!(name_sort_key("И\u{306}емен"), "йемен");
+        assert_eq!(name_sort_key("и\u{306}"), "й");
+        assert_eq!(name_sort_key("Ўладзімір"), "ўладзімір");
+        assert_eq!(name_sort_key("у\u{306}"), "ў");
+        assert_eq!(name_sort_key("Е\u{308}лка"), "елка");
+        let cy: Vec<Entry> = [
+            "Йемен",
+            "Иран",
+            "И\u{306}ордания",
+            "Индия",
+            "Узбекистан",
+            "Ўзбекістан",
+        ]
+        .iter()
+        .map(|n| row(n, false, 0, None, "wav"))
+        .collect();
+        assert_eq!(
+            sorted(&cy, SortKey::Name, false),
+            [
+                "Индия",
+                "Иран",
+                "Йемен",
+                "И\u{306}ордания",
+                "Узбекистан",
+                "Ўзбекістан"
+            ]
+        );
+        assert_eq!(name_sort_key("日本"), "日本");
+        let v: Vec<Entry> = [
+            "Zebra.wav",
+            "file10.wav",
+            "été.wav",
+            "file2.wav",
+            "äpfel.wav",
+            "apple.wav",
+            "file02.wav",
+            "Apfel.wav",
+            "file1.wav",
+            "e.wav",
+            "日本.wav",
+            "file.wav",
+        ]
+        .iter()
+        .map(|n| row(n, false, 0, None, "wav"))
+        .collect();
+        assert_eq!(
+            sorted(&v, SortKey::Name, false),
+            [
+                "Apfel.wav",
+                "äpfel.wav",
+                "apple.wav",
+                "e.wav",
+                "été.wav",
+                "file.wav",
+                "file1.wav",
+                "file02.wav",
+                "file2.wav",
+                "file10.wav",
+                "Zebra.wav",
+                "日本.wav"
+            ]
+        );
+        // Long digit runs: no overflow, compared by value.
+        let big = "9".repeat(40);
+        assert_eq!(
+            natural_cmp(&format!("a{big}"), &format!("a1{big}")),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(natural_cmp("a007b", "a7b"), std::cmp::Ordering::Equal);
+        assert_eq!(
+            compare_names("a007b", "a007b", "a7b", "a7b"),
+            std::cmp::Ordering::Less,
+            "folded text breaks the tie"
+        );
+        assert_eq!(
+            compare_names("e", "E", "e", "e"),
+            std::cmp::Ordering::Less,
+            "then the original name"
+        );
+    }
+
     #[test]
     fn dates() {
         let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         assert_eq!(date_text(t), "2023-11-14 22:13");
     }
 }
+
+#[cfg(test)]
+mod u37_tester_tests;

@@ -319,17 +319,28 @@ pub fn mfsk_clock_from(
 /// Modulated signals without a carrier (PSK/QAM, MSK, FSK with non-integer index) have no such
 /// line and are left unchanged.
 pub fn remove_carriers(z: &mut [Complex32], sr: f64, band: (f64, f64), max: usize) -> Vec<f64> {
-    strip_lines(z, sr, band, max, 0.1)
+    strip_lines(z, sr, band, max, 0.1, false)
 }
 
 /// Frequencies of up to `max` significant stationary lines of `z` within `band`: lines found
-/// by Measurement of Freq with status `Ok` and an SNR ≥ 30 dB in their bin, *whatever their
-/// share of the power* (unlike [`remove_carriers`]); each is subtracted (on a copy) before
-/// the next is looked for. Used by ADP to build the tone grid of integer-index FSK.
+/// by Measurement of Freq with status `Ok`, an SNR ≥ 30 dB in their bin and at least
+/// [`SIGNIFICANT_LINE_SHARE`] of the power (far less than [`remove_carriers`]), and coherent
+/// over the record (its complex amplitudes in the two halves within [`LINE_COHERENCE`]); each
+/// is subtracted (on a copy) before the next is looked for. Used by ADP to build the tone grid
+/// of integer-index FSK.
 pub fn significant_lines(z: &[Complex32], sr: f64, band: (f64, f64), max: usize) -> Vec<f64> {
     let mut w = z.to_vec();
-    strip_lines(&mut w, sr, band, max, 0.0)
+    strip_lines(&mut w, sr, band, max, SIGNIFICANT_LINE_SHARE, true)
 }
+
+/// Least power share of a [`significant_lines`] line.
+pub const SIGNIFICANT_LINE_SHARE: f64 = 0.003;
+
+/// Largest `|c₁ − c₂|` over the mean `|c|` of a [`significant_lines`] line's complex amplitudes
+/// in the two halves of the record: a steady tone (carrier, pilot, integer-index FSK tone)
+/// keeps its amplitude and phase; the "lines" a slow PSK's finite random data shows in fine
+/// bins at high SNR (its symbols' mean at the carrier) do not.
+pub const LINE_COHERENCE: f64 = 0.2;
 
 /// Remove up to `max` lines with status `Ok`, SNR ≥ 30 dB and a power of at least
 /// `min_share` of the power of `z` before any removal.
@@ -339,6 +350,7 @@ fn strip_lines(
     band: (f64, f64),
     max: usize,
     min_share: f64,
+    coherent_only: bool,
 ) -> Vec<f64> {
     let mut removed = Vec::new();
     let n = z.len();
@@ -356,12 +368,16 @@ fn strip_lines(
         if !m.status.is_ok() || m.snr_db < 30.0 || m.amp * m.amp < min_share * power {
             break;
         }
-        let mut acc = crate::fir::C64::new(0.0, 0.0);
+        let half = n / 2;
+        let mut acc = [crate::fir::C64::new(0.0, 0.0); 2];
         for (i, v) in z.iter().enumerate() {
             let p = crate::spectral::phasor(i, -m.freq, sr);
-            acc += crate::fir::C64::new(f64::from(v.re), f64::from(v.im)) * p;
+            acc[usize::from(i >= half)] +=
+                crate::fir::C64::new(f64::from(v.re), f64::from(v.im)) * p;
         }
-        let c = acc / n as f64;
+        let c = (acc[0] + acc[1]) / n as f64;
+        let (c1, c2) = (acc[0] / half as f64, acc[1] / (n - half) as f64);
+        let coherent = (c1 - c2).norm() <= LINE_COHERENCE * 0.5 * (c1.norm() + c2.norm());
         for (i, v) in z.iter_mut().enumerate() {
             let p = c * crate::spectral::phasor(i, m.freq, sr);
             *v = Complex32::new(
@@ -369,7 +385,9 @@ fn strip_lines(
                 (f64::from(v.im) - p.im) as f32,
             );
         }
-        removed.push(m.freq);
+        if coherent || !coherent_only {
+            removed.push(m.freq);
+        }
     }
     removed
 }
@@ -590,5 +608,28 @@ mod tests {
             .iter()
             .fold((f32::MAX, f32::MIN), |a, &v| (a.0.min(v), a.1.max(v)));
         assert!(mx - mn < 2e-6, "{mn}..{mx}");
+    }
+
+    /// A steady tone is a significant line; a tone whose phase turns by π half-way (no steady
+    /// line: the halves' amplitudes cancel) is not.
+    #[test]
+    fn significant_lines_are_coherent() {
+        let sr = 8000.0;
+        let n = 64_000;
+        let tone = |flip: bool| -> Vec<Complex32> {
+            (0..n)
+                .map(|i| {
+                    let s = if flip && i >= n / 2 { -1.0 } else { 1.0 };
+                    let ph = std::f64::consts::TAU * 1234.5 * i as f64 / sr;
+                    Complex32::new((s * ph.cos()) as f32, (s * ph.sin()) as f32)
+                })
+                .collect()
+        };
+        let f = significant_lines(&tone(false), sr, (1000.0, 1500.0), 2);
+        assert!(
+            f.first().is_some_and(|f| (f - 1234.5).abs() < 1e-3),
+            "{f:?}"
+        );
+        assert!(significant_lines(&tone(true), sr, (1000.0, 1500.0), 2).is_empty());
     }
 }

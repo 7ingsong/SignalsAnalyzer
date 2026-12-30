@@ -15,6 +15,7 @@ const ALL: [WindowKind; 8] = WindowKind::ALL;
 
 fn params(n: usize, hop: usize, window: WindowKind) -> StftParams {
     StftParams {
+        avg: 1,
         fft_size: n,
         hop,
         window,

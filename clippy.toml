@@ -1,0 +1,9 @@
+# U-39 (GitHub #47): every drag-number control is ui_kit::NumDrag (the no-drag option and the
+# per-digit wheel / arrows). Only ui_kit/num_drag.rs may build an egui::DragValue.
+disallowed-types = [
+    { path = "egui::DragValue", reason = "use crate::ui_kit::NumDrag (U-39)" },
+]
+disallowed-methods = [
+    { path = "egui::DragValue::new", reason = "use crate::ui_kit::NumDrag (U-39)" },
+    { path = "egui::DragValue::from_get_set", reason = "use crate::ui_kit::NumDrag (U-39)" },
+]

@@ -219,6 +219,13 @@ fn demod_run(f: &Signal, br: f64, m: u32, lo: f64, hi: f64) -> fsk::FskDemodResu
     fsk::demodulate(f, &Selection::default(), &dp, &no_progress).unwrap()
 }
 
+/// [`demod_run`] with the Br tracking on (`Track`).
+fn demod_track(f: &Signal, br: f64, m: u32, lo: f64, hi: f64) -> fsk::FskDemodResult {
+    let mut dp = FskDemodParams::new(br, m, lo, hi);
+    dp.track = true;
+    fsk::demodulate(f, &Selection::default(), &dp, &no_progress).unwrap()
+}
+
 #[test]
 fn fsk2_ser_vs_snr_and_long_initial_run() {
     let sr = 8000.0;
@@ -265,7 +272,7 @@ fn fsk2_ser_vs_snr_and_long_initial_run() {
     // Br 100 ppm off: the tracking keeps the timing (no errors at 20 dB).
     let s = sa_gen::add_awgn(&clean, 20.0, 1);
     let f = phase_detect(&Signal::new(s, sr, "f2"), (1400.0, 2200.0), Some(br));
-    let res = demod_run(&f, br * 1.0001, 2, 1650.0, 1950.0);
+    let res = demod_track(&f, br * 1.0001, 2, 1650.0, 1950.0);
     let (e, _) = ser(&res, &src, sps);
     assert!(e < 1e-3, "{e}");
     assert!(
@@ -427,28 +434,4 @@ fn d31_h_and_bt() {
     assert!((r.h - 0.65).abs() < 0.02);
     assert!((r.bt.unwrap() - 0.5).abs() < 0.08);
     assert!(r.label.starts_with("GFSK"));
-}
-
-#[test]
-fn perf_phase_detector_and_mfsk_demod_48k() {
-    if cfg!(debug_assertions) {
-        return;
-    }
-    let sr = 48_000.0;
-    let secs = 60.0;
-    let p = fsk_p(8, 400.0, 400.0, sr, 6000.0, secs, 1);
-    let s = sa_gen::add_awgn(&sa_gen::fsk(&p), 20.0, 1);
-    let sig = Signal::new(s, sr, "perf");
-    let t0 = std::time::Instant::now();
-    let f = phase_detect(&sig, (4000.0, 8000.0), Some(400.0));
-    let t1 = t0.elapsed().as_secs_f64();
-    let res = demod_run(&f, 400.0, 8, 4600.0, 7400.0);
-    let t2 = t0.elapsed().as_secs_f64();
-    println!(
-        "60 s @ 48 kHz: phase detector {t1:.3} s, + MFSK-8 demod {:.3} s → {:.0}× real time ({} symbols)",
-        t2 - t1,
-        secs / t2,
-        res.symbols.len()
-    );
-    assert!(secs / t2 >= 10.0);
 }

@@ -350,7 +350,7 @@ fn fixed_marker_keeps_its_time() {
     assert_eq!(r.sel(id).time.unwrap().0, 20_000);
     // Right click on the edge mark: freed, back at 25 % of the width.
     r.right_click(pos2(
-        plot.left() + crate::sonogram_view::FIXED_EDGE_INSET,
+        plot.left() + crate::sonogram_view::fixed_edge_inset(),
         y,
     ));
     assert_eq!(r.a.views[&id].sono.fixed_marker(), None);
@@ -503,6 +503,146 @@ fn markers_move_only_by_their_triangles() {
     r.drag(pos2(xl, y_of(1500.0)), pos2(xl, y_of(1500.0) - 60.0));
     let (lo, hi) = r.sel(id).freq.unwrap();
     assert!((hi - lo - 1000.0).abs() < 1e-6 && lo > 1100.0, "{lo} {hi}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// U-34 (Large cursor marks): the doubled, outlined triangles grab over their whole drawn area — a press at the
+/// outer edge of the ▼ (its outline, beside the line) and at the bottom of the band moves
+/// that V marker alone, the outer edge of an ▶ that H marker; just past the outer edge on
+/// the outside it is a plain plot press (a new pair).
+#[test]
+fn triangles_grab_at_their_outer_edge() {
+    use crate::marker_tri::{MarkSize, set_mark_size};
+    let d = tmp("tri_edge");
+    let mut r = Run::new();
+    // Options ▸ Cursor marks ▸ Large (the app sets Normal at start).
+    set_mark_size(MarkSize::Large);
+    let tri = crate::marker_tri::marker();
+    let id = r.open(&wav(&d, "a.wav", 6, 16_000));
+    r.frames(3);
+    r.set_range(id, [0.0, 2.0, 0.0, 4000.0]);
+    let orig = Selection::default()
+        .with_time(4000, 8000)
+        .with_freq(1000.0, 2000.0);
+    r.settle_sel(id, orig);
+    let plot = r.plot(id);
+    let [_, _, f0, f1] = r.range(id);
+    let y_of = |f: f64| plot.bottom() - ((f - f0) / (f1 - f0)) as f32 * plot.height();
+    // Doubled: 10 × 16 fill, ≈ 12.4 × 19.8 with the 2 pt outline.
+    assert!(tri.outer_half() > 12.0 && tri.band() >= 19.0);
+    let edge = tri.outer_half() - 0.5;
+    // ▼ of the right V marker at its outer edge, outside the pair (old size: 5 pt).
+    let xe = r.x_of(id, 8000);
+    let p = pos2(xe + edge, plot.top() + 1.0);
+    r.drag(p, p + egui::vec2(60.0, 0.0));
+    let (s, e) = r.sel(id).time.unwrap();
+    assert_eq!(s, 4000, "left marker untouched");
+    assert!(e > 8000 + 300, "right marker moved by its outer edge: {e}");
+    assert_eq!(r.sel(id).freq, orig.freq);
+    // The ▼'s tip at the bottom of the band (old band: 10 pt).
+    r.settle_sel(id, orig);
+    let p = pos2(xe, plot.top() + tri.band() - 0.5);
+    r.drag(p, p + egui::vec2(60.0, 0.0));
+    let (s, e) = r.sel(id).time.unwrap();
+    assert_eq!(s, 4000, "left marker untouched (tip)");
+    assert!(e > 8000 + 300, "right marker moved by its tip: {e}");
+    // ▶ of the upper H marker at its outer edge (above the pair).
+    r.settle_sel(id, orig);
+    let p = pos2(plot.left() + 1.0, y_of(2000.0) - edge);
+    r.drag(p, p - egui::vec2(0.0, 60.0));
+    let (lo, hi) = r.sel(id).freq.unwrap();
+    assert_eq!(lo, 1000.0, "lower H untouched");
+    assert!(hi > 2100.0, "upper H moved by its outer edge: {hi}");
+    assert_eq!(r.sel(id).time, orig.time);
+    // Just past the ▼'s outer edge on the outside: a plain press, a new pair from there.
+    r.settle_sel(id, orig);
+    let p = pos2(xe + tri.outer_half() + 2.0, plot.top() + 1.0);
+    r.drag(p, p + egui::vec2(100.0, 60.0));
+    let (s, _) = r.sel(id).time.unwrap();
+    assert!(s > 8000, "a new pair from the press: {s}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// U-34 (review, Large cursor marks): the fixed marker's edge mark lies inside the plot and inside the ▼ band, so
+/// its lower part grabs too — a drag from it moves only the other marker (no H markers: a
+/// time-scale drag, not a rectangle), a right click there frees the marker (no popup).
+#[test]
+fn edge_mark_grabs_over_its_whole_height() {
+    use crate::marker_tri::{MarkSize, TriDir, set_mark_size};
+    let d = tmp("edge_mark");
+    let mut r = Run::new();
+    set_mark_size(MarkSize::Large);
+    let id = r.open(&wav(&d, "a.wav", 3, 80_000));
+    r.frames(3);
+    r.set_range(id, [2.0, 4.0, 0.0, 4000.0]);
+    r.settle_sel(id, Selection::default().with_time(20_000, 24_000));
+    let plot = r.plot(id);
+    r.right_click(pos2(r.x_of(id, 20_000) + 1.0, plot.center().y));
+    assert_eq!(r.a.views[&id].sono.fixed_marker(), Some(20_000));
+    r.wheel(plot.center(), egui::vec2(0.0, -1500.0), Modifiers::NONE);
+    let [t0, ..] = r.range(id);
+    assert!(t0 > 20_000.0 / SR, "fixed marker off screen: {t0}");
+    let mark = crate::marker_tri::edge_mark().closed_bounds(egui::Pos2::ZERO, TriDir::Left);
+    assert!(mark.height() <= crate::marker_tri::marker().band());
+    let low = pos2(
+        plot.left() + crate::sonogram_view::fixed_edge_inset(),
+        plot.top() + mark.height() - 1.0,
+    );
+    r.drag(low, low + egui::vec2(80.0, 40.0));
+    let sel = r.sel(id);
+    assert_eq!(sel.time.unwrap().0, 20_000, "fixed marker kept");
+    assert!(
+        sel.freq.is_none(),
+        "a time-scale drag, not a rectangle: {sel:?}"
+    );
+    assert_eq!(r.a.views[&id].sono.fixed_marker(), Some(20_000));
+    r.right_click(low);
+    assert_eq!(r.a.views[&id].sono.fixed_marker(), None, "freed");
+    assert!(!r.a.views[&id].sono.menu_open(), "no popup");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// U-34 (review): the right band has no ▶, so an H marker there keeps its line's pick
+/// distance — 8 pt inside the pair is "between" (both move), 8 pt outside a plain press (a
+/// new pair); in the left band 8 pt is on the ▶.
+#[test]
+fn right_band_keeps_the_line_pick() {
+    let d = tmp("right_pick");
+    let mut r = Run::new();
+    let id = r.open(&wav(&d, "a.wav", 6, 16_000));
+    r.frames(3);
+    r.set_range(id, [0.0, 2.0, 0.0, 4000.0]);
+    let orig = Selection::default()
+        .with_time(4000, 8000)
+        .with_freq(1000.0, 2000.0);
+    r.settle_sel(id, orig);
+    let plot = r.plot(id);
+    let [_, _, f0, f1] = r.range(id);
+    let y_of = |f: f64| plot.bottom() - ((f - f0) / (f1 - f0)) as f32 * plot.height();
+    let xr = plot.right() - 2.0;
+    // 8 pt inside the pair: both move.
+    let p = pos2(xr, y_of(2000.0) + 8.0);
+    r.drag(p, p - egui::vec2(0.0, 40.0));
+    let (lo, hi) = r.sel(id).freq.unwrap();
+    assert!(
+        (hi - lo - 1000.0).abs() < 1e-6 && lo > 1100.0,
+        "both moved: {lo} {hi}"
+    );
+    // 8 pt above the pair: a plain press, a new pair (the lower marker does not stay).
+    r.settle_sel(id, orig);
+    let p = pos2(xr, y_of(2000.0) - 8.0);
+    r.drag(p, p + egui::vec2(-100.0, 100.0));
+    let (lo, hi) = r.sel(id).freq.unwrap();
+    assert!(lo != 1000.0 && hi > 2000.0, "a new pair: {lo} {hi}");
+    // The left band with Options ▸ Cursor marks ▸ Large: 8 pt above the upper line is on its
+    // ▶ — only it moves.
+    crate::marker_tri::set_mark_size(crate::marker_tri::MarkSize::Large);
+    r.settle_sel(id, orig);
+    let p = pos2(plot.left() + 1.0, y_of(2000.0) - 8.0);
+    r.drag(p, p - egui::vec2(0.0, 40.0));
+    let (lo, hi) = r.sel(id).freq.unwrap();
+    assert_eq!(lo, 1000.0);
+    assert!(hi > 2100.0, "{hi}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -872,5 +1012,95 @@ fn spectrum_markers_follow_frequency_pans() {
     assert!(v1.0 > v0.0 + 1.0, "panned: {v0:?} -> {v1:?}");
     assert_eq!(m1, m, "off: markers keep their frequencies");
     r.set_on_screen(true);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// U-2 with U-13: a double-click in the sonogram hides the markers, a second one shows them
+/// with the fixed (red) V marker fixed again; markers set while hidden forget it.
+#[test]
+fn double_click_keeps_the_fixed_marker() {
+    let d = tmp("dbl");
+    let mut r = Run::new();
+    let id = r.open(&wav(&d, "a.wav", 3, 80_000));
+    r.frames(3);
+    r.set_range(id, [2.0, 4.0, 0.0, 4000.0]);
+    let sel = Selection::default()
+        .with_time(20_000, 24_000)
+        .with_freq(1000.0, 2500.0);
+    r.settle_sel(id, sel);
+    let plot = r.plot(id);
+    let y = plot.center().y;
+    r.right_click(pos2(r.x_of(id, 24_000) + 1.0, y));
+    assert_eq!(r.a.views[&id].sono.fixed_marker(), Some(24_000));
+    let double_click = |r: &mut Run, p: Pos2| {
+        r.time += 1.0;
+        r.frame(vec![Event::PointerMoved(p)]);
+        for _ in 0..2 {
+            r.button(p, PointerButton::Primary, true);
+            r.button(p, PointerButton::Primary, false);
+        }
+        r.frames(3);
+        r.time += 2.0 * crate::history::COALESCE_SECS;
+        r.frames(1);
+    };
+    let p = pos2(plot.left() + plot.width() * 0.8, plot.top() + 30.0);
+    double_click(&mut r, p);
+    assert_eq!(r.sel(id), Selection::default(), "hidden");
+    assert_eq!(r.a.views[&id].sono.fixed_marker(), None);
+    double_click(&mut r, p);
+    assert_eq!(r.sel(id), sel, "shown");
+    assert_eq!(
+        r.a.views[&id].sono.fixed_marker(),
+        Some(24_000),
+        "comes back fixed"
+    );
+    // A pan keeps the fixed one (the lock works again, not only its colour).
+    r.wheel(plot.center(), egui::vec2(0.0, -200.0), Modifiers::NONE);
+    assert_eq!(
+        r.sel(id).time.unwrap().1,
+        24_000,
+        "fixed marker kept its time"
+    );
+    // Hidden, new markers, hidden and shown: not fixed.
+    double_click(&mut r, p);
+    r.settle_sel(id, Selection::default().with_time(30_000, 31_000));
+    double_click(&mut r, p);
+    double_click(&mut r, p);
+    assert_eq!(r.sel(id).time, Some((30_000, 31_000)));
+    assert_eq!(r.a.views[&id].sono.fixed_marker(), None);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Sessions keep the sonogram's fixed V marker; older sessions (no `fixed_v`) load unfixed.
+#[test]
+fn session_keeps_the_fixed_marker() {
+    let d = tmp("sess");
+    let mut r = Run::new();
+    let id = r.open(&wav(&d, "a.wav", 3, 80_000));
+    r.frames(3);
+    r.set_range(id, [2.0, 4.0, 0.0, 4000.0]);
+    r.settle_sel(id, Selection::default().with_time(20_000, 24_000));
+    let y = r.plot(id).center().y;
+    r.right_click(pos2(r.x_of(id, 20_000) + 1.0, y));
+    let st = r.a.views[&id].sono.session_state();
+    assert_eq!(st.fixed_v.map(|f| f.0), Some(20_000));
+    let json = serde_json::to_value(&st).unwrap();
+    let back: SonoState = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(back, st);
+    // Restored on a fresh window of the same file.
+    let mut s = Run::new();
+    let id2 = s.open(&wav(&d, "a.wav", 3, 80_000));
+    s.frames(3);
+    s.settle_sel(id2, Selection::default().with_time(20_000, 24_000));
+    s.a.views.get_mut(&id2).unwrap().sono.restore_session(&back);
+    s.frames(2);
+    assert_eq!(s.a.views[&id2].sono.fixed_marker(), Some(20_000));
+    let mut old = json;
+    old.as_object_mut().unwrap().remove("fixed_v");
+    let old: SonoState = serde_json::from_value(old).unwrap();
+    assert_eq!(old.fixed_v, None);
+    s.a.views.get_mut(&id2).unwrap().sono.restore_session(&old);
+    s.frames(2);
+    assert_eq!(s.a.views[&id2].sono.fixed_marker(), None, "older session");
     let _ = std::fs::remove_dir_all(&d);
 }

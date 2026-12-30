@@ -6,6 +6,12 @@
 
 use eframe::egui::{self, Color32, Rect, Sense, Stroke, Vec2};
 
+mod num_drag;
+/// Tester's U-39 tests of the numeric controls (digit goldens, wheel, keys, num_field).
+#[cfg(test)]
+mod u39t_tester_tests;
+pub use num_drag::{NumDrag, drag_values, set_drag_values, stepped};
+
 /// Thickness of the scroll bars, points.
 pub const BAR: f32 = 14.0;
 /// Shortest scroll-bar thumb, points (U-6).
@@ -408,7 +414,9 @@ pub fn tool(ui: &mut egui::Ui, enabled: bool, text: &str, tip: &str) -> egui::Re
 
 /// Numeric text field that commits when Enter is pressed (and, unless `enter_only`, when it
 /// loses focus); a value that does not parse is reverted. Accepts `,` as the decimal mark.
-/// Returns `true` when `value` changed.
+/// Per-digit adjustment as in [`NumDrag`] (U-39): the wheel over a digit, or Up / Down on the
+/// digit left of the caret while editing (Left / Right pick the digit), steps that digit with
+/// carry and commits at once. Returns `true` when `value` changed.
 pub fn num_field(
     ui: &mut egui::Ui,
     id: impl std::hash::Hash + std::fmt::Debug,
@@ -432,10 +440,112 @@ pub fn num_field_with(
     enter_only: bool,
     frame: bool,
 ) -> (bool, egui::Response) {
+    num_field_impl(ui, id, value, fmt, parse, width, enter_only, frame, &|_| {
+        true
+    })
+}
+
+/// [`num_field`] whose wheel / arrow steps (U-39) only go to values for which `valid` holds
+/// (e.g. a sample rate stays positive); a step that would leave them does nothing. Typed text
+/// is not restricted (the caller validates it).
+pub fn num_field_valid(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut f64,
+    fmt: impl Fn(f64) -> String,
+    width: f32,
+    enter_only: bool,
+    valid: impl Fn(f64) -> bool,
+) -> (bool, egui::Response) {
+    num_field_impl(
+        ui, id, value, fmt, parse_num, width, enter_only, true, &valid,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn num_field_impl(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut f64,
+    fmt: impl Fn(f64) -> String,
+    parse: impl Fn(&str) -> Option<f64>,
+    width: f32,
+    enter_only: bool,
+    frame: bool,
+    valid: &dyn Fn(f64) -> bool,
+) -> (bool, egui::Response) {
     let id = egui::Id::unique(id);
     let mut text: String = ui
         .data_mut(|d| d.get_temp::<String>(id.with("txt")))
         .unwrap_or_else(|| fmt(*value));
+    let focused = ui.is_enabled() && ui.memory(|m| m.has_focus(id));
+    // Per-digit adjustment (U-39). The shown text of the value (rounded by `fmt`): a step from
+    // it starts from the value itself, so digits finer than shown are kept (U-16).
+    let (value0, shown0) = (*value, fmt(*value));
+    let stepped_text = |v: f64, step: f64, editing: bool| {
+        let s = fmt(v);
+        if !editing {
+            return s;
+        }
+        // While editing: the field's format when it parses back to the value, full precision
+        // otherwise.
+        match parse(&s) {
+            Some(p) if (p - v).abs() <= step * 1e-6 => s,
+            _ => full_precision(v),
+        }
+    };
+    let step_text = |text: &str, k: usize, n: i64, editing: bool| -> Option<(f64, f64, String)> {
+        let step = num_drag::digit_step(text, k, &parse)?;
+        let cur = if text == shown0 { value0 } else { parse(text)? };
+        let all = f64::NEG_INFINITY..=f64::INFINITY;
+        let v = num_drag::step_value(cur, step, n, num_drag::text_decimals(text), &all);
+        if !valid(v) {
+            return None;
+        }
+        let t = stepped_text(v, step, editing);
+        parse(&t).map(|_| (v, step, t))
+    };
+    let dirty_id = id.with("nd_typed");
+    let mut stepped: Option<f64> = None;
+    if focused {
+        // Editing: Up / Down step the active digit (left of the caret; the value commits at
+        // once), Left / Right move to the previous / next digit; after typing, Left / Right
+        // move the caret as usual until a step. Without a digit the keys stay with the text.
+        if num_drag::typing(ui) {
+            ui.data_mut(|d| d.insert_temp(dirty_id, true));
+        }
+        let dirty = ui.data(|d| d.get_temp::<bool>(dirty_id)).unwrap_or(false);
+        if let Some(mut k) = num_drag::active_digit(ui.ctx(), id, &text, &shown0, &parse) {
+            let mut caret_to = None;
+            if !dirty {
+                let m = num_drag::move_digit(ui, &text, k);
+                if m != k {
+                    k = m;
+                    caret_to = Some(k + 1);
+                }
+            }
+            let (up, down) = ui.input_mut(|i| {
+                (
+                    num_drag::consume_plain(i, egui::Key::ArrowUp),
+                    num_drag::consume_plain(i, egui::Key::ArrowDown),
+                )
+            });
+            let n = up as i64 - down as i64;
+            if n != 0
+                && let Some((v, step, t)) = step_text(&text, k, n, true)
+            {
+                caret_to = num_drag::digit_with_step(&t, step, &parse).map(|k| k + 1);
+                text = t;
+                stepped = Some(v);
+                ui.data_mut(|d| d.remove::<bool>(dirty_id));
+            }
+            if let Some(c) = caret_to {
+                num_drag::set_caret(ui.ctx(), id, c);
+            }
+        }
+    } else {
+        ui.data_mut(|d| d.remove::<bool>(dirty_id));
+    }
     // Never cut the value off: widen the field to its text (e.g. "12000.00367").
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let text_w = ui
@@ -452,6 +562,40 @@ pub fn num_field_with(
         te = te.frame(egui::Frame::NONE);
     }
     let r = ui.add(te);
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let margin = if frame {
+        ui.spacing().button_padding
+    } else {
+        Vec2::ZERO
+    };
+    let spans_of =
+        |t: &str| num_drag::digit_spans(ui, r.rect, t, 0, font.clone(), margin, egui::Align::Min);
+    // The wheel over a digit steps it (U-39; the latching rule in `field_wheel`).
+    let over = ui.is_enabled() && r.hovered();
+    let steps = num_drag::field_wheel(ui, id, over);
+    if over {
+        let px = ui.input(|i| i.pointer.hover_pos()).map(|p| p.x);
+        if steps != 0
+            && let Some(k) = px.and_then(|x| num_drag::nearest_digit(&spans_of(&text).0, x))
+            && let Some((v, step, t)) = step_text(&text, k, steps, r.has_focus())
+        {
+            if r.has_focus()
+                && let Some(k) = num_drag::digit_with_step(&t, step, &parse)
+            {
+                num_drag::set_caret(ui.ctx(), id, k + 1);
+            }
+            text = t;
+            stepped = Some(v);
+            ui.data_mut(|d| d.remove::<bool>(dirty_id));
+            ui.ctx().request_repaint();
+        }
+        if !r.has_focus() {
+            let (spans, y) = spans_of(&text);
+            if let Some(k) = px.and_then(|x| num_drag::nearest_digit(&spans, x)) {
+                num_drag::underline(ui, &spans, y, k);
+            }
+        }
+    }
     let mut changed = false;
     let seed_id = id.with("seed");
     if r.has_focus() {
@@ -464,7 +608,18 @@ pub fn num_field_with(
             let shown = fmt(*value);
             let seed = if text == shown {
                 if parse_num(&shown).is_some() && parse(&shown) != Some(*value) {
-                    text = full_precision(*value);
+                    let full = full_precision(*value);
+                    // The caret keeps its digit's place (U-39): the first active digit is the
+                    // clicked one, not the 13th decimal of the full-precision text.
+                    let len = shown.chars().count();
+                    let c = num_drag::caret(ui.ctx(), id).unwrap_or(len).min(len);
+                    if let Some(k) = num_drag::digit_at_caret(&shown, c)
+                        .and_then(|k| num_drag::digit_step(&shown, k, &parse))
+                        .and_then(|step| num_drag::digit_with_step(&full, step, &parse))
+                    {
+                        num_drag::set_caret(ui.ctx(), id, k + 1);
+                    }
+                    text = full;
                 }
                 text.clone()
             } else {
@@ -472,6 +627,11 @@ pub fn num_field_with(
                 shown
             };
             ui.data_mut(|d| d.insert_temp(seed_id, seed));
+        } else if !ui.data(|d| d.get_temp::<bool>(dirty_id)).unwrap_or(false)
+            && let Some(k) = num_drag::active_digit(ui.ctx(), id, &text, &shown0, &parse)
+        {
+            let (spans, y) = spans_of(&text);
+            num_drag::underline(ui, &spans, y, k);
         }
         ui.data_mut(|d| d.insert_temp(id.with("txt"), text.clone()));
     } else {
@@ -493,6 +653,19 @@ pub fn num_field_with(
             d.remove::<String>(id.with("txt"));
             d.remove::<String>(seed_id);
         });
+    }
+    if let Some(v) = stepped {
+        if v != *value {
+            *value = v;
+            changed = true;
+        }
+        if r.has_focus() {
+            // Committed: a focus loss without further typing commits nothing more.
+            ui.data_mut(|d| {
+                d.insert_temp(id.with("txt"), text.clone());
+                d.insert_temp(seed_id, text.clone());
+            });
+        }
     }
     (changed, r)
 }
@@ -646,6 +819,8 @@ pub mod harness {
         time: f64,
         /// Mouse cursor requested by the last frame.
         pub cursor: egui::CursorIcon,
+        /// Screen size (points); 1600 × 1000 by default.
+        pub size: egui::Vec2,
     }
 
     impl Harness {
@@ -654,6 +829,7 @@ pub mod harness {
                 ctx: egui::Context::default(),
                 time: 0.0,
                 cursor: egui::CursorIcon::Default,
+                size: vec2(1600.0, 1000.0),
             }
         }
 
@@ -661,7 +837,7 @@ pub mod harness {
         pub fn frame(&mut self, events: Vec<Event>, f: &mut dyn FnMut(&mut egui::Ui)) {
             self.time += 0.05;
             let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 time: Some(self.time),
                 events,
                 ..Default::default()

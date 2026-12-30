@@ -301,9 +301,9 @@ impl SonogramView {
         }
         // Right click on a marker: fixed / freed (U-13).
         let on_marker = resp.secondary_clicked()
-            && resp
-                .interact_pointer_pos()
-                .is_some_and(|p| self.toggle_fixed_at(ui.ctx(), rect, sel, p.x, false));
+            && resp.interact_pointer_pos().is_some_and(|p| {
+                self.toggle_fixed_at(ui.ctx(), rect, sel, p.x, false, crate::markers::PICK_PX)
+            });
         let press = ui.input(|i| i.pointer.press_origin());
         if resp.drag_started_by(PointerButton::Middle) {
             self.wave.drag = Some(Drag::Pan);
@@ -359,7 +359,7 @@ impl SonogramView {
         crate::plot_cursor::apply(ui.ctx(), hit, drag);
         // Double-click: this window's markers off, again: back on (U-2, as the sonogram).
         if resp.double_clicked() {
-            markers::toggle(sel, &mut self.stash);
+            self.toggle_markers(sel);
         }
         on_marker
     }

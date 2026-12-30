@@ -336,7 +336,9 @@ fn nan_stays_local() {
 
 /// Timing (U-9 budget: a strongly zoomed plot redraws every frame). One call over 4000 px at
 /// the 4 px / sample threshold (1000 samples, 4 points each → 4001 points), and the FSK trace
-/// case (view ± one span: 3× that), and I/Q (two calls). Release: < 3 ms each.
+/// case (view ± one span: 3× that). Gross bound here (50 ms: about 0.4 / 0.8 ms on a desktop
+/// in debug, but the shared CI runners, Windows debug in particular, are much slower); the
+/// U-9 3 ms budget is `slow_u9t_sinc_timing.rs`.
 #[test]
 fn timing_4000_px_at_threshold() {
     let x = real(sa_gen::add_awgn(
@@ -365,15 +367,13 @@ fn timing_4000_px_at_threshold() {
         sinc_fill(x.len(), |i| x[i], 70_000.3 + r as f64, 0.25, &mut out);
     }
     let fill = t0.elapsed().as_secs_f64() / reps as f64;
-    let release = !cfg!(debug_assertions);
     println!(
-        "sinc 4001 points: grid {:.3} ms, 12001 points {:.3} ms, fill {:.3} ms ({})",
+        "sinc 4001 points: grid {:.3} ms, 12001 points {:.3} ms, fill {:.3} ms",
         one * 1e3,
         three * 1e3,
         fill * 1e3,
-        if release { "release" } else { "debug" }
     );
-    let limit = if release { 3e-3 } else { 0.25 };
+    let limit = 0.05;
     assert!(one < limit, "4001 points took {:.3} ms", one * 1e3);
     assert!(
         fill < limit,

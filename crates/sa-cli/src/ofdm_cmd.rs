@@ -6,7 +6,9 @@ use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
-use sa_analysis::ofdm::channels::{MatrixKind, angle_clusters};
+use sa_analysis::ofdm::channels::{
+    MatrixKind, SyncSource, alias_bound, angle_clusters, pilot_sync_threshold,
+};
 use sa_analysis::ofdm::{self, CtParams, KListParams, OfdmAdpParams, Prepared, kcalc};
 use sa_analysis::{OpKind, Operation};
 use sa_core::{Selection, Signal};
@@ -24,7 +26,10 @@ pub enum OfdmCmd {
     /// Find CT (O-1…O-5): 2-D search of the correlation triangle; ranked candidates
     /// (Am, SR, LU, LG, LS, Br, Shift, K) and the stability of the best one.
     FindCt(FindCtArgs),
-    /// ADP for OFDM (O-10, O-11): exact Br, fractional LU, frequency offset, channels.
+    /// ADP for OFDM (O-10, O-11): exact Br, fractional LU, frequency offset, channels. Needs
+    /// LU / LG: --lu/--lg, the file's OFDM parameters (a file saved by `sa`/the app after
+    /// ADP), or else Find CT runs first on the selection (optionally around --ls); a
+    /// triangle with Am < 0.25 is an error, below 0.35 it is flagged weak.
     Adp(AdpArgs),
     /// List of K (O-20, O-21): SRnew = n·Br in [SR, 2·SR] with integer LU/LG, Magic K matches;
     /// optionally resample to the chosen Fd (O-23).
@@ -94,6 +99,73 @@ fn lu_lg(
     }
 }
 
+/// Below this Am the best Find CT triangle is not used when LU / LG are not given (an error).
+const FIND_CT_MIN_AM: f64 = 0.25;
+
+/// LU / LG (and the fractional LS of Find CT) for `ofdm adp` / `ofdm channels`: the
+/// arguments, else the file's OFDM parameters, else Find CT on the selection (O-1…O-5, its
+/// best candidate; with `--ls` in an LS range of ±1 sample around it). The note says where
+/// they came from (`None`: given or from the file).
+fn lu_lg_or_find_ct(
+    lu: Option<usize>,
+    lg: Option<usize>,
+    ls: Option<f64>,
+    info: Option<sa_core::OfdmInfo>,
+    pr: &Prepared,
+) -> Result<(usize, usize, Option<f64>, Option<String>)> {
+    if let Ok((u, g)) = lu_lg(lu, lg, info) {
+        return Ok((u, g, ls, None));
+    }
+    let mut p = CtParams::default();
+    if let Some(l) = ls.filter(|l| l.is_finite() && *l > 2.0) {
+        p.ls_range = Some((l.floor() as usize - 1, l.ceil() as usize + 1));
+    }
+    let r = ofdm::find_ct(&pr.z, pr.sr, &p, &sa_dsp::no_progress)
+        .map_err(|e| op_error("Find CT", e))?;
+    let Some(c) = r
+        .candidates
+        .iter()
+        .find(|c| lu.is_none_or(|u| u == c.lu) && lg.is_none_or(|g| g == c.lg))
+    else {
+        bail!(
+            "no LU / LG: give --lu and --lg (or --ls), or a file with OFDM parameters; Find CT \
+             found no correlation triangle{} in the selection",
+            if lu.is_some() || lg.is_some() {
+                " matching the given value"
+            } else {
+                ""
+            }
+        );
+    };
+    // A triangle this weak is no OFDM guess to build on: say what was found and fail (D-32),
+    // the user can still force it with --lu/--lg. Short CP-OFDM bursts (30–40 symbols) reach
+    // only Am ≈ 0.3, non-OFDM signals stay below ≈ 0.2.
+    if c.am < FIND_CT_MIN_AM {
+        bail!(
+            "no LU / LG given and Find CT found no OFDM structure: the best triangle LU {} LG {} \
+             LS {} has Am {:.3} < {FIND_CT_MIN_AM} (not OFDM, or the band / interval is wrong); \
+             give --lu and --lg to analyse it anyway",
+            c.lu,
+            c.lg,
+            c.ls,
+            c.am,
+        );
+    }
+    let note = format!(
+        "Find CT (no --lu/--lg given): LU {} LG {} LS {} (Am {:.3}){}",
+        c.lu,
+        c.lg,
+        c.ls,
+        c.am,
+        if c.am < ofdm::adp::WEAK_AM {
+            " — weak triangle, the structure may not be OFDM"
+        } else {
+            ""
+        }
+    );
+    Ok((c.lu, c.lg, ls.or(Some(c.ls_frac)), Some(note)))
+}
+
 #[derive(Debug, Args)]
 pub struct FindCtArgs {
     #[command(flatten)]
@@ -125,13 +197,15 @@ pub struct FindCtArgs {
 pub struct AdpArgs {
     #[command(flatten)]
     input: Input,
-    /// Useful length LU, samples (default: the file's OFDM parameters, if any).
+    /// Useful length LU, samples. Default: the file's OFDM parameters, else Find CT on the
+    /// selection (its best candidate; printed).
     #[arg(long)]
     lu: Option<usize>,
-    /// Guard interval LG, samples (default: the file's OFDM parameters, if any).
+    /// Guard interval LG, samples (default: as --lu).
     #[arg(long)]
     lg: Option<usize>,
-    /// Symbol length LS (fractional allowed; default LU + LG).
+    /// Symbol length LS (fractional allowed; default LU + LG, or Find CT's LS). Without
+    /// --lu/--lg Find CT searches LS ± 1 sample around it.
     #[arg(long)]
     ls: Option<f64>,
     /// Symbols per block of the Br refinement (≥ 6).
@@ -231,10 +305,11 @@ pub struct CalcArgs {
 pub struct ChannelsArgs {
     #[command(flatten)]
     input: Input,
-    /// Useful length LU, samples (default: the file's OFDM parameters, if any).
+    /// Useful length LU, samples. Default: the file's OFDM parameters, else Find CT on the
+    /// selection (its best candidate; printed).
     #[arg(long)]
     lu: Option<usize>,
-    /// Guard interval LG, samples (default: the file's OFDM parameters, if any).
+    /// Guard interval LG, samples (default: as --lu).
     #[arg(long)]
     lg: Option<usize>,
     /// Symbol length LS (default: from ADP).
@@ -243,7 +318,8 @@ pub struct ChannelsArgs {
     /// Start of the useful part of a symbol, samples into the fragment (default: from ADP).
     #[arg(long)]
     timing: Option<f64>,
-    /// Virtual frequency shift, Hz (default: the ADP offset).
+    /// Virtual frequency shift, Hz (default: the ADP offset). With --auto the correction
+    /// starts from it.
     #[arg(long, allow_negative_numbers = true)]
     offset: Option<f64>,
     /// FFT window start before the useful part, samples (default LG/4).
@@ -264,15 +340,54 @@ pub struct ChannelsArgs {
     /// Offset 0…N−1 of --each.
     #[arg(long, default_value_t = 0)]
     start_plus: usize,
-    /// Correct the frequency from the pilots first (O-36).
+    /// Correct the frequency from the pilots (or the service symbols) first (O-36), starting
+    /// from the offset in use. The rotation gives the offset only modulo Br/N: the alias (and
+    /// pilot model) nearest ADP's offset is taken when ADP ran (unless --timing, --offset and
+    /// --ls are all given; see --reference), else nearest the given --offset; a result beyond
+    /// 3× ADP's uncertainty (k = 2; at least 5 % of the spacing) from that reference is refused
+    /// as an alias and reported. From a given --offset beyond that bound the channels are
+    /// analysed again at ADP's offset first.
     #[arg(long)]
     auto: bool,
+    /// Correct the frequency and LS blind, from the data channels' M-th power (O-42: for
+    /// signals without pilots or service symbols; works on the data channels whatever pilots
+    /// there are), starting from the offset in use, with the same bound as --auto. Covers a
+    /// residual offset of about ±Br/(18·M) for QPSK / 16-QAM and ±Br/(28·M) for 64-QAM, less
+    /// with a timing drift (66.7 Bd 16-QAM ≈ ±0.9 Hz; ADP's is far better); at an exact alias
+    /// (Δ = Br/M, or Br/8 for QPSK) it locks off without refusing, so run Find CT / ADP first; LS is not corrected for a model-B signal
+    /// (its known 2π·K·b turn absorbs a timing drift). With two-path propagation and a
+    /// differential Doppler f_d it can lock f_d/M off (--auto with pilots does not). Reports
+    /// the EVM of the absolute constellations before and after.
+    #[arg(long, conflicts_with = "auto")]
+    blind_auto: bool,
+    /// Sync to pilot of this (signed) bin (O-33, the Channels tab's button): a pilot, carrier
+    /// or other coherent bin syncs to itself, a data channel to the nearest fixed pilot (blind
+    /// from its M-th power without pilots, O-42); the alias nearest the reference (as --auto)
+    /// is taken and a result beyond the bound refused. A bin that is not coherent changes
+    /// nothing.
+    #[arg(long, value_name = "BIN", allow_negative_numbers = true, conflicts_with_all = ["auto", "blind_auto"])]
+    sync: Option<i64>,
+    /// Reference of --auto / --blind-auto / --sync: `adp` (default; ADP's offset when ADP ran,
+    /// else the given --offset) or `offset` (the given --offset ± 5 % of the spacing, also when
+    /// ADP ran: for an ADP offset on a wrong branch, give the right shift with --offset).
+    #[arg(long, value_parser = ["adp", "offset"], requires = "offset")]
+    reference: Option<String>,
+    /// Equalised absolute constellation (O-42): --bin prints the values divided by a running
+    /// per-channel gain (pilot / blind track, then decision-directed), the QAM grid
+    /// axis-aligned; reports the EVM of the data channels, static and equalised.
+    #[arg(long)]
+    equalised: bool,
     /// Assume K = LG/LU exactly (N/D) for ADP's fine frequency stage (see `ofdm adp`).
     #[arg(long, value_name = "N/D", value_parser = parse_fraction)]
     assume_k: Option<(u64, u64)>,
     /// Write the amplitude matrix (channels × symbols, dB) as CSV.
     #[arg(long, value_name = "CSV")]
     matrix: Option<PathBuf>,
+    /// Print the FFT spectrum of this symbol (0-based, as the Channels tab shows it, O-30):
+    /// dB re its strongest bin over the analysed bins; a symbol whose tones lie off the channel
+    /// grid (e.g. a modem's end section) is shown on its own grid, and that is reported.
+    #[arg(long, value_name = "K")]
+    symbol: Option<usize>,
 }
 
 #[derive(Debug, Args)]
@@ -514,6 +629,8 @@ fn print_adp(out: &mut impl Write, r: &ofdm::OfdmAdpResult) -> Result<()> {
             "negative"
         }
     )?;
+    // Sign: the offset is where the channels are (signal − nominal grid); the shift that puts
+    // them on the grid (SA's "Shift Frequency") is its negative.
     writeln!(
         out,
         "Offset {:+.4} Hz {} (k = 2, {}); coarse (CP, unconditional) {:+.4} Hz {}",
@@ -522,6 +639,12 @@ fn print_adp(out: &mut impl Write, r: &ofdm::OfdmAdpResult) -> Result<()> {
         r.offset_method,
         r.offset_coarse_hz,
         pm(r.offset_coarse_unc_hz, 4)
+    )?;
+    writeln!(
+        out,
+        "Sign: the channels sit {:+.4} Hz from the nominal grid; the correcting shift (SA's \
+         Shift Frequency) is {:+.4} Hz",
+        r.offset_hz, -r.offset_hz
     )?;
     if let Some((n, d)) = r.assumed_k {
         writeln!(
@@ -536,6 +659,14 @@ fn print_adp(out: &mut impl Write, r: &ofdm::OfdmAdpResult) -> Result<()> {
     }
     if let Some(msg) = &r.assumed_no_gain {
         writeln!(out, "Assumed K not used: {msg}")?;
+    }
+    if r.recheck_start > 0 {
+        writeln!(
+            out,
+            "CT recheck on the symbols from {:.3} s into the selection (the first ones hold a \
+             weaker triangle or none: a preamble, silence or a fading stretch)",
+            r.recheck_start as f64 / r.sr
+        )?;
     }
     let its: Vec<String> = r.iterations.iter().map(|b| format!("{b:.6}")).collect();
     writeln!(
@@ -560,9 +691,16 @@ fn print_adp(out: &mut impl Write, r: &ofdm::OfdmAdpResult) -> Result<()> {
 
 fn adp(a: &AdpArgs, out: &mut impl Write) -> Result<()> {
     let (sig, _, pr, info) = a.input.load_with_params()?;
-    let (lu, lg) = lu_lg(a.lu, a.lg, info)?;
+    let (lu, lg, ls, note) = lu_lg_or_find_ct(a.lu, a.lg, a.ls, info, &pr)?;
+    if let Some(n) = &note {
+        if a.input.json {
+            eprintln!("{n}");
+        } else {
+            writeln!(out, "{n}")?;
+        }
+    }
     let mut p = OfdmAdpParams::new(lu, lg);
-    p.ls = a.ls;
+    p.ls = ls;
     p.block = a.block;
     p.iterations = a.iterations;
     p.band = pr.band;
@@ -784,15 +922,46 @@ fn calc(a: &CalcArgs, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
+/// Reference of `ofdm channels --auto` / `--blind-auto` / `--sync` (O-33 / O-36 / O-42):
+/// ADP's offset and its bound (3× its k = 2 uncertainty, at least 5 % of the spacing) when ADP
+/// ran, else — or with `--reference offset` — the given --offset ± 5 % of the spacing. The
+/// correction takes the alias nearest it and is refused when the result lies beyond the bound.
+/// Returns (reference, bound, ADP's).
+fn auto_reference(
+    given: Option<f64>,
+    adp: Option<&ofdm::OfdmAdpResult>,
+    shift: f64,
+    use_offset: bool,
+) -> Result<(f64, f64, bool)> {
+    if use_offset {
+        let Some(g) = given else {
+            bail!("--reference offset needs --offset");
+        };
+        return Ok((g, alias_bound(0.0, shift), false));
+    }
+    Ok(match adp {
+        Some(r) => (r.offset_hz, alias_bound(r.offset_unc_hz, shift), true),
+        None => (given.unwrap_or(0.0), alias_bound(0.0, shift), false),
+    })
+}
+
 fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
     if let Some(path) = &a.matrix {
         crate::guard_output(path, &a.input.file)?;
     }
     let (_, _, pr, info) = a.input.load_with_params()?;
-    let (lu, lg) = lu_lg(a.lu, a.lg, info)?;
+    let (lu, lg, ls_given, note) = lu_lg_or_find_ct(a.lu, a.lg, a.ls, info, &pr)?;
+    if let Some(n) = &note
+        && !a.input.json
+        && a.input.out_format != TableFormat::Csv
+    {
+        writeln!(out, "{n}")?;
+    } else if let Some(n) = &note {
+        eprintln!("{n}");
+    }
     let need_adp = a.timing.is_none() || a.offset.is_none() || a.ls.is_none();
     let adp = if need_adp {
-        Some(run_adp_k(&pr, lu, lg, a.ls, a.assume_k)?)
+        Some(run_adp_k(&pr, lu, lg, ls_given, a.assume_k)?)
     } else {
         None
     };
@@ -820,19 +989,345 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
     cp.max_symbols = a.symbols;
     let mut ch = ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &cp, &sa_dsp::no_progress)
         .map_err(|e| op_error("channels", e))?;
-    if a.auto
-        && let Some(s) = ch.auto_correct()
+    // O-36 --auto / O-42 --blind-auto / O-33 --sync: the correction starts from the offset in
+    // use (the given --offset, else ADP's). The rotation it measures is known only modulo
+    // Br/N: the alias nearest the reference is taken and a result beyond its bound refused
+    // (`auto_reference`). From a given --offset off ADP's (beyond the bound) the channels, pilots
+    // and pilot model may be wrong (and a fit on them may leave an LS error): --auto and
+    // --blind-auto analyse again at ADP's offset first, as the Channels tab's Auto does.
+    let (reference, bound, from_adp) = auto_reference(
+        a.offset,
+        adp.as_ref(),
+        ch.shift,
+        a.reference.as_deref() == Some("offset"),
+    )?;
+    let mut restarted_from = None;
+    if (a.auto || a.blind_auto)
+        && let Some(r) = adp.as_ref().filter(|_| from_adp)
+        && (cp.offset_hz - reference).abs() > bound
     {
-        if let Some(w) = &s.warning
-            && !a.input.json
-        {
-            writeln!(out, "warning: auto: {w}")?;
+        let given = cp.offset_hz;
+        if !a.input.json {
+            writeln!(
+                out,
+                "{}: the offset {given:+.4} Hz is {:+.2} Hz off ADP's {reference:+.4} Hz: analysed \
+                 again at ADP's offset",
+                if a.auto { "auto" } else { "blind auto" },
+                given - reference
+            )?;
         }
-        cp.offset_hz = s.offset_hz;
-        cp.ls = s.ls;
+        cp.offset_hz = r.offset_hz;
+        cp.ls = r.ls;
+        cp.symbol_rotation = r.symbol_rotation;
+        cp.rotation = 0.0;
         ch = ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &cp, &sa_dsp::no_progress)
             .map_err(|e| op_error("channels", e))?;
+        restarted_from = Some(given);
     }
+    let mut auto_report = serde_json::Value::Null;
+    if a.auto {
+        match ch.auto_correct_near(Some(reference)) {
+            Some(s) => {
+                let before = cp.offset_hz;
+                let moved = s.offset_hz - before;
+                let accept = (s.offset_hz - reference).abs() <= bound;
+                if !a.input.json {
+                    if let Some(w) = &s.warning {
+                        writeln!(out, "warning: auto: {w}")?;
+                    }
+                    if accept {
+                        writeln!(
+                            out,
+                            "auto: frequency correction {moved:+.4} Hz ({before:+.4} → {:+.4} \
+                             Hz), LS {:.4}",
+                            s.offset_hz, s.ls
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "warning: auto: correction {moved:+.4} Hz refused — the result \
+                             {:+.4} Hz lies beyond ±{bound:.4} Hz of {} {reference:+.4} Hz (the \
+                             pilot / service-symbol rotation is known only modulo Br/N, so this \
+                             is likely an alias); kept {before:+.4} Hz",
+                            s.offset_hz,
+                            if from_adp {
+                                format!(
+                                    "ADP's offset ({} k = 2)",
+                                    pm(adp.as_ref().map_or(f64::NAN, |r| r.offset_unc_hz), 4)
+                                )
+                            } else {
+                                "the given --offset".to_string()
+                            }
+                        )?;
+                    }
+                }
+                auto_report = serde_json::json!({
+                    "applied": accept, "offset_before_hz": before,
+                    "offset_suggested_hz": s.offset_hz, "bound_hz": bound,
+                    "reference_hz": reference, "restarted_from_hz": restarted_from,
+                    "ls": s.ls, "warning": s.warning,
+                });
+                if accept {
+                    cp.offset_hz = s.offset_hz;
+                    cp.ls = s.ls;
+                    ch = ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &cp, &sa_dsp::no_progress)
+                        .map_err(|e| op_error("channels", e))?;
+                }
+            }
+            None => {
+                if !a.input.json {
+                    writeln!(
+                        out,
+                        "auto: no pilots or service symbols to correct from; offset unchanged"
+                    )?;
+                }
+                auto_report = serde_json::json!({
+                    "applied": false, "reference_hz": reference, "bound_hz": bound,
+                });
+            }
+        }
+    }
+    // O-42 --blind-auto: as --auto, from the data channels' M-th power.
+    let mut blind_report = serde_json::Value::Null;
+    if a.blind_auto {
+        let evm_before = ch.evm_report(None);
+        let mut bc = ch.blind_correct();
+        // The blind pull-in (about ±Br/(18·M)) is far narrower than the alias bound: no lock
+        // (or a result beyond the bound) from an offset beyond the pull-in of ADP's → analyse
+        // again at ADP's offset and try once more (as the Channels tab's Auto (blind)); when
+        // that fails too, the given offset and its analysis stay (nothing applied).
+        let mut retried_at = None;
+        if bc
+            .as_ref()
+            .is_none_or(|b| (b.sync.offset_hz - reference).abs() > bound)
+            && let Some(r) = adp.as_ref().filter(|_| from_adp)
+            && (cp.offset_hz - reference).abs() > ch.blind_pull_in_hz()
+        {
+            let given = cp.offset_hz;
+            if !a.input.json {
+                writeln!(
+                    out,
+                    "blind auto: no lock from the offset {given:+.4} Hz ({:+.2} Hz off ADP's \
+                     {reference:+.4} Hz; the blind pull-in is narrower): analysed again at \
+                     ADP's offset",
+                    given - reference
+                )?;
+            }
+            let mut q = cp;
+            q.offset_hz = r.offset_hz;
+            q.ls = r.ls;
+            q.symbol_rotation = r.symbol_rotation;
+            q.rotation = 0.0;
+            let ch2 = ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &q, &sa_dsp::no_progress)
+                .map_err(|e| op_error("channels", e))?;
+            let bc2 = ch2.blind_correct();
+            retried_at = Some(r.offset_hz);
+            if bc2
+                .as_ref()
+                .is_some_and(|b| (b.sync.offset_hz - reference).abs() <= bound)
+            {
+                cp = q;
+                ch = ch2;
+                bc = bc2;
+                restarted_from = restarted_from.or(Some(given));
+            } else if !a.input.json {
+                writeln!(
+                    out,
+                    "blind auto: no lock at ADP's offset either: kept {given:+.4} Hz"
+                )?;
+            }
+        }
+        match bc {
+            Some(bs) => {
+                let s = &bs.sync;
+                let before = cp.offset_hz;
+                let moved = s.offset_hz - before;
+                let accept = (s.offset_hz - reference).abs() <= bound;
+                if accept {
+                    cp.offset_hz = s.offset_hz;
+                    cp.ls = s.ls;
+                    cp.rotation = s.rotation;
+                    ch = ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &cp, &sa_dsp::no_progress)
+                        .map_err(|e| op_error("channels", e))?;
+                }
+                let evm_after = ch.evm_report(None);
+                if !a.input.json {
+                    if let Some(w) = &s.warning {
+                        writeln!(out, "warning: blind auto: {w}")?;
+                    }
+                    if accept {
+                        writeln!(
+                            out,
+                            "blind auto (M = {}, {} channels, blocks of {} symbols, coherence \
+                             {:.2}): frequency correction {moved:+.4} Hz ({before:+.4} → {:+.4} \
+                             Hz), LS {:.4}",
+                            bs.m, bs.channels, bs.block, bs.coherence, s.offset_hz, s.ls
+                        )?;
+                        if let (Some(e0), Some(e1)) = (&evm_before, &evm_after) {
+                            writeln!(
+                                out,
+                                "EVM of the absolute constellations (whole record, {}): {:.1} dB \
+                                 → {:.1} dB",
+                                e1.reference.label(),
+                                e0.static_db,
+                                e1.static_db
+                            )?;
+                        }
+                    } else {
+                        writeln!(
+                            out,
+                            "warning: blind auto: correction {moved:+.4} Hz refused — the \
+                             result {:+.4} Hz lies beyond ±{bound:.4} Hz of {reference:+.4} Hz \
+                             (the M-th power's rotation is ambiguous beyond Br/(4M), so this is \
+                             likely an alias); kept {before:+.4} Hz",
+                            s.offset_hz
+                        )?;
+                    }
+                }
+                blind_report = serde_json::json!({
+                    "applied": accept, "m": bs.m, "channels": bs.channels, "block": bs.block,
+                    "coherence": bs.coherence, "offset_before_hz": before,
+                    "offset_suggested_hz": s.offset_hz, "bound_hz": bound,
+                    "reference_hz": reference, "restarted_from_hz": restarted_from,
+                    "ls": s.ls,
+                    "rotation": s.rotation, "warning": s.warning,
+                    "evm_before_db": evm_before.as_ref().map(|e| e.static_db),
+                    "evm_after_db": evm_after.as_ref().map(|e| e.static_db),
+                });
+                if let Some(x) = retried_at.filter(|_| !accept) {
+                    blind_report["retried_at_hz"] = serde_json::json!(x);
+                }
+            }
+            None => {
+                if !a.input.json {
+                    writeln!(
+                        out,
+                        "blind auto: the data channels' M-th power is not coherent: no \
+                         identified PSK / QAM, too noisy, or the residual offset too large \
+                         (about ±Br/(18·M) for QPSK / 16-QAM, ±Br/(28·M) for 64-QAM: run \
+                         Find CT / ADP or correct the offset coarsely first); offset unchanged"
+                    )?;
+                }
+                blind_report = serde_json::json!({
+                    "applied": false, "reference_hz": reference, "bound_hz": bound,
+                });
+                if let Some(x) = retried_at {
+                    blind_report["retried_at_hz"] = serde_json::json!(x);
+                }
+            }
+        }
+    }
+    // A refused / impossible correction after a restart still says where it started.
+    if let Some(g) = restarted_from {
+        for r in [&mut auto_report, &mut blind_report] {
+            if let Some(m) = r.as_object_mut() {
+                m.insert("restarted_from_hz".into(), serde_json::json!(g));
+            }
+        }
+    }
+    // O-33 --sync BIN: Sync to pilot of one bin, guarded as --auto.
+    let mut sync_report = serde_json::Value::Null;
+    if let Some(b) = a.sync {
+        let src = ch.sync_source(b);
+        // A coherent tone off the channels (a preamble tone, a neighbour transmission) may lie
+        // anywhere: its own rotation, not guarded.
+        let off_grid = matches!(src, SyncSource::Tone(_));
+        let (used, blind, r) = match src {
+            SyncSource::Blind => (b, true, ch.blind_sync_channel(b).map(|s| s.sync)),
+            SyncSource::NearestPilot { pilot } => {
+                (pilot, false, ch.sync_to_pilot_near(pilot, Some(reference)))
+            }
+            SyncSource::Tone(x) => (x, false, ch.sync_to_tone(x)),
+            SyncSource::Pilot(x) => (x, false, ch.sync_to_pilot_near(x, Some(reference))),
+        };
+        let before = cp.offset_hz;
+        match r {
+            Some(s) => {
+                let beyond = (s.offset_hz - reference).abs() > bound;
+                let accept = off_grid || !beyond;
+                if off_grid && beyond && !a.input.json {
+                    writeln!(
+                        out,
+                        "sync: bin {used} is {:+.2} Hz off the reference {reference:+.4} Hz: this \
+                         tone is not on the channels' grid",
+                        s.offset_hz - reference
+                    )?;
+                }
+                let moved = s.offset_hz - before;
+                if !a.input.json {
+                    if used != b {
+                        writeln!(
+                            out,
+                            "sync: bin {b} is a data channel: synced to the pilot in bin {used}"
+                        )?;
+                    }
+                    if let Some(w) = &s.warning {
+                        writeln!(out, "warning: sync: {w}")?;
+                    }
+                    if accept {
+                        writeln!(
+                            out,
+                            "sync{}: frequency correction {moved:+.4} Hz ({before:+.4} → {:+.4} Hz)",
+                            if blind { " (blind)" } else { "" },
+                            s.offset_hz
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "warning: sync: correction {moved:+.4} Hz refused — the result {:+.4} \
+                             Hz lies beyond ±{bound:.4} Hz of {reference:+.4} Hz (likely an \
+                             alias); kept {before:+.4} Hz",
+                            s.offset_hz
+                        )?;
+                    }
+                }
+                sync_report = serde_json::json!({
+                    "bin": b, "synced_bin": used, "blind": blind, "applied": accept,
+                    "off_grid": off_grid,
+                    "offset_before_hz": before, "offset_suggested_hz": s.offset_hz,
+                    "bound_hz": bound, "reference_hz": reference, "warning": s.warning,
+                });
+                if accept {
+                    cp.offset_hz = s.offset_hz;
+                    cp.rotation = s.rotation;
+                    ch = ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &cp, &sa_dsp::no_progress)
+                        .map_err(|e| op_error("channels", e))?;
+                }
+            }
+            None => {
+                let c = ch.bin_coherence(used);
+                if !a.input.json {
+                    if blind {
+                        writeln!(
+                            out,
+                            "sync (blind): the channel's M-th power is not coherent; offset \
+                             unchanged"
+                        )?;
+                    } else if let Some(c) = c {
+                        writeln!(
+                            out,
+                            "sync: bin {used} is not coherent (peak coherence {c:.2} < {:.2}): not \
+                             a pilot or a tone; offset unchanged",
+                            pilot_sync_threshold(ch.channel(used).len())
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "sync: bin {used} has no analysed values (outside the stored bins \
+                             {}…{}); offset unchanged",
+                            ch.bin_lo,
+                            ch.bin_lo + ch.nbins as i64 - 1
+                        )?;
+                    }
+                }
+                sync_report = serde_json::json!({
+                    "bin": b, "synced_bin": used, "blind": blind, "applied": false,
+                    "coherence": c,
+                });
+            }
+        }
+    }
+    let evm = a.equalised.then(|| ch.evm_report(None)).flatten();
     if let Some(path) = &a.matrix {
         let m = ch.matrix(MatrixKind::Amplitude);
         let mut s = String::new();
@@ -845,9 +1340,17 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
         }
         std::fs::write(path, s)?;
     }
-    let pts = a
-        .bin
-        .map(|b| ch.constellation(b, a.relative, a.each, a.start_plus, None));
+    let pts = a.bin.map(|b| {
+        if a.equalised && !a.relative {
+            ch.equalised_constellation(b, a.each, a.start_plus, None)
+        } else {
+            ch.constellation(b, a.relative, a.each, a.start_plus, None)
+        }
+    });
+    let spec = a.symbol.map(|k| {
+        let k = k.min(ch.nsym - 1);
+        (k, ofdm::channels::symbol_spectrum_shown(&pr.z, &ch, k))
+    });
     if a.input.out_format == TableFormat::Csv {
         return print_csv(out, &export::channels_table(&ch));
     }
@@ -857,11 +1360,38 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
             v["constellation"] = serde_json::json!({
                 "bin": a.bin,
                 "relative": a.relative,
+                "equalised": a.equalised && !a.relative,
                 "clusters": angle_clusters(p),
                 "points": p.iter().take(2000).map(|z| [z.re, z.im]).collect::<Vec<_>>(),
             });
         }
+        if let Some((k, sp)) = &spec {
+            let (bins, db) = spectrum_rows(&ch, sp);
+            v["symbol_spectrum"] = serde_json::json!({
+                "symbol": k,
+                "own_grid": sp.own_grid,
+                "offset_hz": sp.own_grid.map_or(cp.offset_hz, |g| g.offset_hz),
+                "bins": bins,
+                "db": db,
+            });
+        }
         v["dominant_modulation"] = serde_json::to_value(ch.dominant_modulation())?;
+        v["pilot_track"] = serde_json::to_value(pilot_track_report(&ch, cp.offset_hz))?;
+        if a.auto {
+            v["auto"] = auto_report;
+        }
+        if a.blind_auto {
+            v["blind_auto"] = blind_report;
+        }
+        if a.sync.is_some() {
+            v["sync"] = sync_report;
+        }
+        if a.equalised {
+            v["evm"] = serde_json::to_value(&evm)?;
+            if let Some(pc) = ch.pilot_channel() {
+                v["pilot_channel"] = serde_json::json!({ "half": pc.half, "loo_db": pc.loo_db });
+            }
+        }
         if let Some(h) = ch.dominant_modulation().and_then(|m| m.hint()) {
             v["hint"] = serde_json::json!(h);
         }
@@ -888,10 +1418,15 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
     )?;
     writeln!(
         out,
+        "Level {:.1} dB, floor {:.1} dB",
+        ch.occupancy.level_db, ch.occupancy.floor_db
+    )?;
+    writeln!(
+        out,
         "Model {}; pilots: {}; dominant modulation {}",
         ch.formation.describe(),
-        ch.model.describe(),
-        ch.dominant_modulation().map_or("?", |m| m.label())
+        pilots_text(&ch),
+        modulation_text(&ch)
     )?;
     if let Some(h) = ch.dominant_modulation().and_then(|m| m.hint()) {
         writeln!(out, "hint: {h}")?;
@@ -912,6 +1447,41 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
             "DC carrier bin {} ({:.2} Hz): residual carrier at the centre, not a pilot",
             b,
             b as f64 * ch.shift + cp.offset_hz
+        )?;
+    }
+    if let Some(s) = &ch.scattered {
+        let bins: Vec<i64> = s.carriers.iter().map(|c| c.0).collect();
+        let sets: Vec<String> = s.set_sizes().iter().map(|n| n.to_string()).collect();
+        writeln!(
+            out,
+            "Scattered pilots: cycle {} symbols, {} carriers (bins {}…{}), sets per phase {} \
+             (Each = {}, Start+ = phase shows a set as single points), coherence {:.2}",
+            s.cycle,
+            bins.len(),
+            bins.iter().min().copied().unwrap_or(0),
+            bins.iter().max().copied().unwrap_or(0),
+            sets.join("/"),
+            s.cycle,
+            s.coherence
+        )?;
+        writeln!(out, "Scattered pilot pattern: {}", s.describe())?;
+    }
+    if let Some(t) = pilot_track_report(&ch, cp.offset_hz) {
+        writeln!(
+            out,
+            "Offset by the pilots: {:+.4} Hz (mean{}); over the record {:+.3}…{:+.3} Hz (blocks of \
+             {} symbols), first block {:+.3} Hz, last {:+.3} Hz",
+            t.mean_hz,
+            if t.rotation_known {
+                ""
+            } else {
+                ", set to the ADP offset: the grid rotation is not known"
+            },
+            t.min_hz,
+            t.max_hz,
+            t.block,
+            t.first_hz,
+            t.last_hz
         )?;
     }
     if let Some((n, s)) = ch.service {
@@ -935,16 +1505,152 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
             m.rel_coh[2]
         )?;
     }
+    if a.equalised {
+        match &evm {
+            Some(e) => writeln!(
+                out,
+                "EVM (whole record, {} data channels, {}): static {:.1} dB, equalised {:.1} dB",
+                e.channels,
+                e.reference.label(),
+                e.static_db,
+                e.equalised_db
+            )?,
+            None => writeln!(out, "EVM: no data channel with an identified constellation")?,
+        }
+        if let Some(pc) = ch.pilot_channel() {
+            writeln!(
+                out,
+                "Equalised with the scattered pilots' channel estimate (O-43): pilot values \
+                 averaged over ±{} symbols, leave-one-out error {:.1} dB",
+                pc.half, pc.loo_db
+            )?;
+        }
+    }
     if let (Some(b), Some(p)) = (a.bin, pts) {
         writeln!(
             out,
             "Constellation bin {b} ({}): {} points, {} clusters",
-            if a.relative { "relative" } else { "absolute" },
+            if a.relative {
+                "relative"
+            } else if a.equalised {
+                "absolute, equalised"
+            } else {
+                "absolute"
+            },
             p.len(),
             angle_clusters(&p)
         )?;
     }
+    if let Some((k, sp)) = &spec {
+        match sp.own_grid {
+            None => writeln!(
+                out,
+                "Spectrum of symbol {k}: on the channel grid (shift {:+.4} Hz)",
+                cp.offset_hz
+            )?,
+            Some(g) => writeln!(
+                out,
+                "Spectrum of symbol {k}: on its own grid, shift {:+.4} Hz ({:+.2} Hz off the \
+                 channels, CP coherence {:.2}, its CP {:+.1} samples from the analysis \
+                 timing): its tones lie between the channel bins",
+                g.offset_hz, g.delta_hz, g.coherence, g.timing_shift
+            )?,
+        }
+        let off = sp.own_grid.map_or(cp.offset_hz, |g| g.offset_hz);
+        writeln!(out, "  bin    Hz          dB")?;
+        let (bins, db) = spectrum_rows(&ch, sp);
+        for (b, d) in bins.iter().zip(db) {
+            writeln!(
+                out,
+                "  {:<5}  {:<10.2}  {:>+6.1}",
+                b,
+                *b as f64 * ch.shift + off,
+                d
+            )?;
+        }
+    }
     Ok(())
+}
+
+/// The analysed bins of a shown symbol spectrum and their levels in dB re the strongest of
+/// them (the Channels tab's bars).
+fn spectrum_rows(
+    ch: &ofdm::ChannelAnalysis,
+    sp: &ofdm::channels::ShownSpectrum,
+) -> (Vec<i64>, Vec<f32>) {
+    let half = (ch.params.lu / 2) as i64;
+    let bins: Vec<i64> = (ch.bin_lo..ch.bin_lo + ch.nbins as i64).collect();
+    let raw: Vec<f32> = bins.iter().map(|&b| sp.db[(b + half) as usize]).collect();
+    let top = raw.iter().copied().fold(f32::MIN, f32::max);
+    (bins, raw.iter().map(|v| v - top).collect())
+}
+
+/// The pilot structure in words: continuous (fixed) pilots, scattered pilots, service symbols.
+fn pilots_text(ch: &ofdm::ChannelAnalysis) -> String {
+    let mut parts = Vec::new();
+    if !ch.pilots.is_empty() {
+        let b: Vec<String> = ch.pilots.iter().map(|p| p.bin.to_string()).collect();
+        parts.push(format!("fixed on bin {}", b.join(", ")));
+    }
+    if let Some(s) = &ch.scattered {
+        parts.push(format!(
+            "scattered on {} carriers, cycle {} symbols",
+            s.carriers.len(),
+            s.cycle
+        ));
+    }
+    if let Some((n, s)) = ch.service {
+        parts.push(format!("service symbols (Each {n}, Start+ {s})"));
+    }
+    if parts.is_empty() {
+        ch.model.describe().to_string()
+    } else {
+        parts.join("; ")
+    }
+}
+
+/// The dominant modulation; "(coherent, against the pilots)" when most of its channels were
+/// judged on the values with the pilot phase tracking removed (O-36).
+fn modulation_text(ch: &ofdm::ChannelAnalysis) -> String {
+    match ch.dominant_modulation() {
+        Some(m) => {
+            use ofdm::channels::ChannelMod::{Bpsk, Psk8, Qam, Qpsk};
+            let of_m: Vec<_> = ch.modulation.iter().filter(|c| c.modulation == m).collect();
+            let tracked = of_m.iter().filter(|c| c.tracked).count();
+            let coherent = matches!(m, Bpsk | Qpsk | Psk8 | Qam);
+            if coherent && !of_m.is_empty() && 2 * tracked > of_m.len() {
+                let name = if m == Qpsk { "QPSK" } else { m.label() };
+                format!("{name} (coherent, against the pilots)")
+            } else {
+                m.label().to_string()
+            }
+        }
+        None => "?".to_string(),
+    }
+}
+
+/// The pilot frequency track with the virtual shift `offset` added (absolute offsets). With
+/// the grid rotation unknown (the values then hold an unknown m·K·Br) the track is anchored
+/// at `offset`: its mean is `offset`, the blocks keep their differences from the mean.
+fn pilot_track_report(
+    ch: &ofdm::ChannelAnalysis,
+    offset: f64,
+) -> Option<ofdm::channels::PilotFrequencyTrack> {
+    let mut t = ch.pilot_frequency_track()?;
+    let add = if t.rotation_known {
+        offset
+    } else {
+        offset - t.mean_hz
+    };
+    t.mean_hz += add;
+    t.min_hz += add;
+    t.max_hz += add;
+    t.first_hz += add;
+    t.last_hz += add;
+    for b in &mut t.blocks {
+        b.1 += add;
+    }
+    Some(t)
 }
 
 fn pseudo(a: &PseudoArgs, out: &mut impl Write) -> Result<()> {
@@ -982,8 +1688,25 @@ fn pseudo(a: &PseudoArgs, out: &mut impl Write) -> Result<()> {
         r.channels_counted,
         r.tones_hz.0,
         r.tones_hz.1,
-        r.channels_formula.map_or("-".into(), |n| format!("{n:.2}"))
+        match (r.channels_n, r.channels_formula) {
+            (Some(n), Some(f)) => format!("{n} ({f:.2})"),
+            (None, Some(f)) => format!("none ({f:.2} < 1)"),
+            _ => "- (no Br)".into(),
+        }
     )?;
+    writeln!(
+        out,
+        "Quality: comb contrast {:.1} dB — {}",
+        r.contrast_db,
+        if r.plausible {
+            "plausible pseudo-OFDM"
+        } else {
+            "WEAK / IMPLAUSIBLE"
+        }
+    )?;
+    for w in &r.warnings {
+        writeln!(out, "warning: {w}")?;
+    }
     Ok(())
 }
 
@@ -1026,9 +1749,31 @@ pub struct OfdmGenArgs {
     /// Frequency offset of the whole signal, Hz.
     #[arg(long, allow_negative_numbers = true, default_value_t = 0.0)]
     offset: f64,
-    /// Pseudo-OFDM: number of tones.
+    /// Pseudo-OFDM: number of tones; multitone: number of grid positions N.
     #[arg(long, default_value_t = 64)]
     tones: usize,
+    /// Multitone: tones on per symbol, K (fixed) or A:B (random in A…B).
+    #[arg(long, default_value = "6:9")]
+    active: String,
+    /// Multitone: on/off keying, rect or smooth.
+    #[arg(long, default_value = "rect")]
+    keying: String,
+}
+
+/// `--active K` or `--active A:B`.
+fn parse_active(s: &str) -> Result<(usize, usize)> {
+    let n = |v: &str| {
+        v.trim()
+            .parse::<usize>()
+            .map_err(|_| anyhow::anyhow!("--active: expected K or A:B, got '{s}'"))
+    };
+    Ok(match s.split_once(':') {
+        Some((a, b)) => (n(a)?, n(b)?),
+        None => {
+            let k = n(s)?;
+            (k, k)
+        }
+    })
 }
 
 impl OfdmGenArgs {
@@ -1065,6 +1810,10 @@ impl OfdmGenArgs {
             sync_every: self.sync_every,
             offset: self.offset,
             tones: self.tones,
+            active: parse_active(&self.active)?,
+            keying: sa_gen::ToneKeying::parse(&self.keying).ok_or_else(|| {
+                anyhow::anyhow!("--keying: unknown '{}' (rect, smooth)", self.keying)
+            })?,
         })
     }
 }
@@ -1081,6 +1830,155 @@ mod tests {
         assert_eq!(parse_fraction("17/64"), Ok((17, 64)));
         assert!(parse_fraction("0/64").is_err());
         assert!(parse_fraction("17").is_err());
+    }
+
+    /// O-36 `channels --auto`: the bound on the correction (3× the offset's k = 2
+    /// uncertainty, at least 5 % of the spacing).
+    #[test]
+    fn auto_correction_bound() {
+        assert!((super::alias_bound(1.3275, 86.1328) - 4.3066).abs() < 1e-3);
+        assert!((super::alias_bound(2.0, 86.1328) - 6.0).abs() < 1e-12);
+        assert!((super::alias_bound(0.0, -50.0) - 2.5).abs() < 1e-12);
+    }
+
+    /// O-42: `channels --blind-auto --equalised` on a 16-QAM OFDM without pilots (test2
+    /// geometry, SR ≠ Fd, a residual offset beyond ADP's given as --offset): the correction is
+    /// applied and the EVM reported, before / after and equalised; `--auto` on the same file
+    /// still has nothing to correct from.
+    #[test]
+    fn channels_blind_auto_and_equalised() {
+        let dir = std::env::temp_dir().join(format!("sa_o42_cli_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let g = dir.join("q.wav");
+        let gs = g.to_str().unwrap();
+        #[rustfmt::skip]
+        run(&[
+            "gen", "ofdm", "--preset", "test2", "--modulation", "qam16", "--sr", "8000",
+            "--dur", "10", "--amp", "0.3", "--offset", "3.3", "--snr", "35", "--format", "f32",
+            "-o", gs,
+        ])
+        .unwrap();
+        let o = run(&["ofdm", "adp", gs, "--lu", "100", "--lg", "20", "--json"]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&o).unwrap();
+        let off = v["offset_hz"].as_f64().unwrap() + 0.03;
+        let off = format!("{off}");
+        #[rustfmt::skip]
+        let base = ["ofdm", "channels", gs, "--lu", "100", "--lg", "20", "--offset", &off];
+        let mut args = base.to_vec();
+        args.extend(["--blind-auto", "--equalised", "--bin", "20"]);
+        let o = run(&args).unwrap();
+        assert!(o.contains("blind auto (M = 4"), "{o}");
+        assert!(o.contains("EVM of the absolute constellations"), "{o}");
+        assert!(o.contains("equalised"), "{o}");
+        assert!(o.contains("absolute, equalised"), "{o}");
+        args.push("--json");
+        let o = run(&args).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&o).unwrap();
+        let b = &v["blind_auto"];
+        assert_eq!(b["applied"], true, "{o}");
+        let (e0, e1) = (
+            b["evm_before_db"].as_f64().unwrap(),
+            b["evm_after_db"].as_f64().unwrap(),
+        );
+        assert!(e1 <= -28.0 && e1 < e0 - 3.0, "{e0} → {e1}");
+        assert!(v["evm"]["equalised_db"].as_f64().unwrap() <= -28.0, "{o}");
+        assert_eq!(v["evm"]["reference"], "Qam16");
+        assert_eq!(v["constellation"]["equalised"], true);
+        let mut args = base.to_vec();
+        args.push("--auto");
+        let o = run(&args).unwrap();
+        assert!(o.contains("auto: no pilots or service symbols"), "{o}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// O-42 manual check on a real data-only HF OFDM record (GitHub #35), env-gated, the
+    /// record stays outside the repository: `SA_TEST_HFDVL=<path> cargo test -p sa-cli --bins
+    /// real_record_blind_auto -- --ignored --nocapture` (the data part, 14.5…25.2 s). Prints
+    /// the blind Auto and the EVM; only checks that it runs.
+    #[test]
+    #[ignore]
+    fn real_record_blind_auto_and_equalised() {
+        let Ok(path) = std::env::var("SA_TEST_HFDVL") else {
+            eprintln!("SA_TEST_HFDVL not set");
+            return;
+        };
+        #[rustfmt::skip]
+        let o = run(&[
+            "ofdm", "channels", &path, "--t", "14.5:25.2", "--blind-auto", "--equalised",
+        ])
+        .unwrap();
+        eprintln!("{o}");
+    }
+
+    /// O-10: `ofdm adp` / `channels` on a plain WAV (no OFDM parameters) without --lu/--lg
+    /// run Find CT first and use its best candidate; `channels --auto` reports what it did.
+    /// O-35: `ofdm pseudo` on noise is flagged.
+    #[test]
+    fn adp_without_lu_lg_and_pseudo_quality() {
+        let dir = std::env::temp_dir().join(format!("sa_m6_cli_nolu_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let g = dir.join("g.wav");
+        run(&[
+            "gen",
+            "ofdm",
+            "--preset",
+            "test2",
+            "--sr",
+            "6400",
+            "--dur",
+            "8",
+            "--amp",
+            "0.3",
+            "--offset",
+            "5",
+            "--format",
+            "f32",
+            "-o",
+            g.to_str().unwrap(),
+        ])
+        .unwrap();
+        // The same samples without any Signals Analyzer metadata.
+        let x = sa_io::WavFile::open(&g)
+            .unwrap()
+            .read(sa_io::ChannelSelection::Single(0))
+            .unwrap();
+        let f = dir.join("plain.wav");
+        sa_io::write_wav_file(&f, &x, 6400.0, sa_io::WavSampleFormat::Float32).unwrap();
+        let fs = f.to_str().unwrap();
+        let o = run(&["ofdm", "adp", fs]).unwrap();
+        assert!(
+            o.contains("Find CT (no --lu/--lg given): LU 80 LG 16"),
+            "{o}"
+        );
+        assert!(o.contains("Br 66.66"), "{o}");
+        let o = run(&["ofdm", "adp", fs, "--json"]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&o).unwrap();
+        assert!((v["offset_hz"].as_f64().unwrap() - 5.0).abs() < 0.2, "{o}");
+        let o = run(&["ofdm", "channels", fs, "--auto"]).unwrap();
+        assert!(o.contains("Find CT (no --lu/--lg given)"), "{o}");
+        assert!(o.contains("auto:"), "{o}");
+        let o = run(&["ofdm", "channels", fs, "--auto", "--json"]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&o).unwrap();
+        assert!(v["auto"].is_object(), "{o}");
+        // Noise: no triangle worth a result, and pseudo-OFDM says it is implausible.
+        let n = dir.join("noise.wav");
+        sa_io::write_wav_file(
+            &n,
+            &sa_gen::white_noise(6400 * 6, 0.1, false, 3),
+            6400.0,
+            sa_io::WavSampleFormat::Float32,
+        )
+        .unwrap();
+        let o = run(&["ofdm", "pseudo", n.to_str().unwrap(), "--f", "300:2800"]);
+        // Noise: either a comb flagged weak, or no comb at all — never a plausible result.
+        match o {
+            Ok(o) => {
+                assert!(o.contains("WEAK / IMPLAUSIBLE"), "{o}");
+                assert!(o.contains("warning: weak comb"), "{o}");
+            }
+            Err(e) => assert!(e.to_string().contains("comb"), "{e:#}"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

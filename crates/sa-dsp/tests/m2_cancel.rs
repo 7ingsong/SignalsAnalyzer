@@ -4,12 +4,6 @@
 //! to stop at the first report ≥ 20 %, and the time from that request to the return of the
 //! call must be < 200 ms. Uncancelled runs must report monotonically non-decreasing progress
 //! ending at 1.0.
-//!
-//! Debug builds allow 500 ms instead of 200 ms: the blocks are several times slower there
-//! (`sa-dsp` at `opt-level = 1`) and a 2-core machine has been seen to take about 260 ms.
-//! The tests of this file run one at a time ([`SERIAL`]): they share rayon's global pool,
-//! where a worker waiting inside the cancelled call can pick up the other test's long jobs,
-//! which adds seconds that say nothing about the cancellation granularity.
 
 use std::ops::ControlFlow;
 use std::sync::Mutex;
@@ -20,13 +14,8 @@ use sa_dsp::Cancelled;
 use sa_dsp::resample::{IQ_TO_REAL_CUTOFF, ResampleParams, iq_to_real, resample};
 use sa_dsp::spectral::{BandSpec, filter_band, invert, remove_rect, shift, translate_down};
 
-type Run<'a> = Box<dyn Fn(&(dyn Fn(f32) -> ControlFlow<()> + Sync)) -> Result<(), Cancelled> + 'a>;
-
-/// Held by each test while it runs (see the module docs).
-static SERIAL: Mutex<()> = Mutex::new(());
-
-/// Longest allowed time from the cancel request to the return (see the module docs).
-const MAX_LATENCY: Duration = Duration::from_millis(if cfg!(debug_assertions) { 500 } else { 200 });
+type Run<'a> =
+    Box<dyn Fn(&(dyn Fn(f32) -> ControlFlow<()> + Sync)) -> Result<(), Cancelled> + Sync + 'a>;
 
 fn big_real(n: usize) -> Samples {
     (0..n)
@@ -91,60 +80,79 @@ fn ops<'a>(r: &'a Samples, c: &'a Samples, cv: &'a [Complex32]) -> Vec<(&'static
     ]
 }
 
+/// One cancelled run: stop at the first report ≥ 20 %; returns the result, the whole run time
+/// and the time from the stop request to the return of the call.
+fn cancelled_run(run: &Run<'_>) -> (Result<(), Cancelled>, Duration, Duration) {
+    let asked: Mutex<Option<Instant>> = Mutex::new(None);
+    let cb = |f: f32| {
+        let mut a = asked.lock().unwrap();
+        if a.is_some() {
+            return ControlFlow::Break(());
+        }
+        if f >= 0.2 {
+            *a = Some(Instant::now());
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    };
+    let t = Instant::now();
+    let res = run(&cb);
+    let end = Instant::now();
+    let latency = asked.lock().unwrap().map_or(Duration::ZERO, |a| end - a);
+    (res, end - t, latency)
+}
+
 #[test]
 fn g6_every_long_op_cancels_promptly() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let n = if cfg!(debug_assertions) {
-        20_000_000
-    } else {
-        60_000_000
-    };
+    // 20 M samples: every op reports progress in chunks whose cost does not grow with the
+    // length, so the stop latency is the same on a longer signal (and larger in debug, the
+    // build the fast suite runs, than in release).
+    let n = 20_000_000;
     let r = big_real(n);
     let c = big_complex(n);
     let cv = c.as_complex().unwrap();
+    // The ops run on rayon. On the global pool, a worker waiting inside this op's
+    // `try_for_each` may steal the root job of a parallel test in this binary (the
+    // progress test below) and can only return after finishing it: on a slow CI runner
+    // that showed up as a 10 s "stop latency" that was not the op's own. A dedicated pool
+    // keeps the measurement to this op's own chunks.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .thread_name(|i| format!("m2-cancel-{i}"))
+        .build()
+        .unwrap();
     let mut failures = Vec::new();
     for (name, run) in ops(&r, &c, cv) {
-        // Full run for reference.
-        let t = Instant::now();
-        run(&|_| ControlFlow::Continue(())).unwrap();
-        let full = t.elapsed();
-        // Cancel at the first report ≥ 20 %.
-        let asked: Mutex<Option<Instant>> = Mutex::new(None);
-        let calls_after = Mutex::new(0usize);
-        let cb = |f: f32| {
-            let mut a = asked.lock().unwrap();
-            if a.is_some() {
-                *calls_after.lock().unwrap() += 1;
-                return ControlFlow::Break(());
+        pool.install(|| {
+            // (No uncancelled reference run: its time was only printed, and every op runs to
+            // completion in `g6_progress_is_monotonic_and_completes`.)
+            // Cancel at the first report ≥ 20 %. One retry absorbs a single preemption
+            // spike on a loaded runner; a real uncancellable stretch fails both runs.
+            let report = |(res, total, latency): &(Result<(), Cancelled>, Duration, Duration),
+                          tag: &str| {
+                println!(
+                    "{name}: cancelled run {:.0} ms, stop latency {:.1} ms, result {:?}{tag}",
+                    total.as_secs_f64() * 1e3,
+                    latency.as_secs_f64() * 1e3,
+                    res.as_ref().err(),
+                );
+            };
+            let mut attempt = cancelled_run(&run);
+            report(&attempt, "");
+            if attempt.0 == Err(Cancelled) && attempt.2 > Duration::from_millis(200) {
+                attempt = cancelled_run(&run);
+                report(&attempt, " (retry)");
             }
-            if f >= 0.2 {
-                *a = Some(Instant::now());
-                return ControlFlow::Break(());
+            let (res, _, latency) = attempt;
+            if res != Err(Cancelled) || latency > Duration::from_millis(200) {
+                failures.push(format!("{name}: {res:?} latency {latency:?}"));
             }
-            ControlFlow::Continue(())
-        };
-        let t = Instant::now();
-        let res = run(&cb);
-        let end = Instant::now();
-        let total = end - t;
-        let latency = asked.lock().unwrap().map_or(Duration::ZERO, |a| end - a);
-        println!(
-            "{name}: full {:.0} ms; cancelled run {:.0} ms, stop latency {:.1} ms, result {:?}",
-            full.as_secs_f64() * 1e3,
-            total.as_secs_f64() * 1e3,
-            latency.as_secs_f64() * 1e3,
-            res.as_ref().err()
-        );
-        if res != Err(Cancelled) || latency > MAX_LATENCY {
-            failures.push(format!("{name}: {res:?} latency {latency:?}"));
-        }
+        });
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]
 fn g6_progress_is_monotonic_and_completes() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let n = 8_000_000;
     let r = big_real(n);
     let c = big_complex(n);

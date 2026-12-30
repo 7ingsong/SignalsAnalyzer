@@ -111,6 +111,10 @@ pub enum JobResult {
         /// The format comes from a WAV header (forced with `--raw` / `--data-start` /
         /// `--prescale`).
         wav: bool,
+        /// F-12: the format is known (raw extension, sidecar, file name, forced by the
+        /// command line); `false`: not a sound file, `format` is only a guess and the file
+        /// opens only with the user's options.
+        confirmed: bool,
     },
     /// The file is large (or Segment… asked): the segment dialog picks what to read (U-7).
     NeedsSegment {
@@ -153,6 +157,11 @@ pub enum JobResult {
     Measured { doc: DocId, m: FreqMeasurement },
     /// ADP of document `doc`.
     Adp { doc: DocId, r: AdpResult },
+    /// Tools ▸ Classify of document `doc` (K-5).
+    Classify {
+        doc: DocId,
+        r: Box<sa_analysis::classify::ClassifyResult>,
+    },
     /// PhasePlane demodulation for window `win` (request `request`).
     Demod {
         win: u64,
@@ -161,6 +170,18 @@ pub enum JobResult {
     },
     /// High-resolution spectrum of a PhasePlane window (P-1).
     PpSpectrum { win: u64, spec: PowerSpectrum },
+    /// The live upper graph of PhasePlane window `win` on document `doc` (P-36).
+    PpPreview {
+        win: u64,
+        doc: DocId,
+        view: Box<sa_analysis::isd_view::IsdViewSpectrum>,
+    },
+    /// The quality curve of PhasePlane window `win` on document `doc` (P-44).
+    PpQuality {
+        win: u64,
+        doc: DocId,
+        curve: Box<sa_analysis::pp_quality::QualityCurve>,
+    },
     /// The (q) signal of the Harmonics window `win` (request `request`).
     Involution {
         win: u64,
@@ -415,7 +436,8 @@ pub type JobBody = Result<JobValue, Cancelled>;
 /// Parse a WAV header. A SigMF recording opens at once by its metadata (channel 1 / the first
 /// recording of an archive; the others are listed in the file info). `opts` (segment, Remove
 /// DC offset) travel with the result to the load (a raw file goes back to the explorer, where
-/// they are chosen again).
+/// they are chosen again). A file that is neither WAV nor SigMF probes as data
+/// ([`JobResult::ProbedRaw`], `confirmed: false` when it is not a sound file, F-12).
 pub fn probe(path: PathBuf, force_raw: bool, opts: LoadOptions, ctx: &JobContext) -> JobBody {
     if !force_raw && sa_io::sigmf::is_sigmf(&path) {
         return load_with(
@@ -440,7 +462,9 @@ pub fn probe(path: PathBuf, force_raw: bool, opts: LoadOptions, ctx: &JobContext
             ctx,
         );
     }
-    if force_raw || sa_io::looks_raw(&path) {
+    // A valid WAV opens by its header whatever its extension; a raw extension on a RIFF
+    // that does not parse goes through the WAV path to the "not a sound file" probe below.
+    if force_raw || (sa_io::looks_raw(&path) && !sa_io::has_riff_header(&path)) {
         let hints = sa_io::RawHints::from_path(&path);
         // A WAV that cannot be read as data (compressed codec) is an error, never a byte-0
         // guess.
@@ -448,27 +472,40 @@ pub fn probe(path: PathBuf, force_raw: bool, opts: LoadOptions, ctx: &JobContext
             Ok(v) => v,
             Err(e) => return Ok(Err(e.to_string())),
         };
+        // Forced by the command line, or a raw extension without a RIFF header: known.
         return Ok(Ok(JobResult::ProbedRaw {
             path,
             format,
             hints,
             wav,
+            confirmed: true,
         }));
     }
-    Ok(WavFile::open(&path)
-        .map(|w| JobResult::Probed {
-            path: path.clone(),
-            format: w.format().clone(),
-            opts,
-        })
-        .map_err(|e| {
-            let hint = if sa_io::not_wav_hint(&path) {
-                " — use File ▸ Open file... with Use options to read it as data"
-            } else {
-                ""
-            };
-            format!("{}: {e}{hint}", path.display())
-        }))
+    let e = match WavFile::open(&path) {
+        Ok(w) => {
+            return Ok(Ok(JobResult::Probed {
+                path,
+                format: w.format().clone(),
+                opts,
+            }));
+        }
+        Err(e) => e,
+    };
+    // F-12: not a WAV — data with a known format (sidecar, file name), or not a sound file
+    // (no header, damaged header) that goes to the explorer with Use options.
+    match sa_io::FileProbe::probe(&path) {
+        Ok(p) => match (&p.kind, p.default_format()) {
+            (sa_io::ProbeKind::Data { hints, .. }, Some(format)) => Ok(Ok(JobResult::ProbedRaw {
+                hints: *hints,
+                confirmed: p.format_confirmed(),
+                path,
+                format,
+                wav: false,
+            })),
+            _ => Ok(Err(format!("{}: {e}", path.display()))),
+        },
+        Err(_) => Ok(Err(format!("{}: {e}", path.display()))),
+    }
 }
 
 /// Decode a file and compute its overview; a file with more than
@@ -623,7 +660,7 @@ pub fn load_with(
                 ),
                 ("Channels in file".into(), f.channels.to_string()),
                 ("Bits per sample".into(), f.bits_per_sample.to_string()),
-                ("Chunks".into(), f.chunks.join(", ")),
+                ("Chunks".into(), f.chunks_summary()),
             ];
             // SDR recordings (F-9): the `auxi` chunk's centre frequency, time and recorder.
             if f.rf64 {
@@ -920,8 +957,11 @@ pub fn run_op(op: Operation, input: OpInput, ctx: &JobContext) -> JobBody {
         details,
         parent: Some(input.parent),
         params: d.params,
-        open_as: if op.kind == OpKind::Acf {
-            OpenAs::Lag
+        // ACF asked for as a WF (the WF window's ACF button) opens as a sonogram document like
+        // every op, as in SA (U-30); its WaveForm is then in lag mode. A restored / redone
+        // window keeps its body (`lag` from older sessions).
+        open_as: if op.kind == OpKind::Acf && input.open_as == OpenAs::Wave {
+            OpenAs::Sonogram
         } else {
             input.open_as
         },
@@ -1071,6 +1111,24 @@ pub fn run_adp(
     }
 }
 
+/// K-5 Tools ▸ Classify: the auto-classifier (K-1…K-4) on the V × H selection (without
+/// markers, the K-2 automatic band / segment).
+pub fn run_classify(doc: DocId, signal: Signal, sel: Selection, ctx: &JobContext) -> JobBody {
+    let progress = job_progress(ctx, 1.0);
+    match sa_analysis::classify::classify(
+        &signal,
+        &sel,
+        &sa_analysis::classify::ClassifyParams::default(),
+        &progress,
+    ) {
+        Ok(r) => Ok(Ok(JobResult::Classify {
+            doc,
+            r: Box::new(r),
+        })),
+        Err(e) => op_err("Classify", e),
+    }
+}
+
 /// T-22 CCF for the WF overlay (W-7): the registry operation, plus a min/max pyramid.
 pub fn run_ccf(doc: DocId, signal: Signal, sel: Selection, ctx: &JobContext) -> JobBody {
     let progress = job_progress(ctx, 0.95);
@@ -1103,7 +1161,7 @@ pub struct IsdView {
     /// Corrected constellation.
     pub after: Vec<sa_core::Complex32>,
     /// Spectrum of y^N of the corrected signal and its expected lines (Hz).
-    pub spectrum: Option<(PowerSpectrum, [f64; 3])>,
+    pub spectrum: Option<std::sync::Arc<(PowerSpectrum, [f64; 3])>>,
 }
 
 /// Demodulate for a PhasePlane window, writing the running carrier / BR estimates to `live`
@@ -1128,7 +1186,13 @@ pub fn run_demod(
         }
     };
     let r = match &corrected {
-        Some(ses) => ses.demodulate_corrected(&params, &progress, &mut on_track),
+        // Only the demodulated part (the selection, or the segment of Run segment, P-43).
+        Some(ses) => ses.demodulate_corrected_in(
+            &params,
+            sa_analysis::phaseplane::demod_range(&signal, &sel),
+            &progress,
+            &mut on_track,
+        ),
         None => sa_analysis::phaseplane::demodulate_tracked(
             &signal,
             &sel,
@@ -1161,6 +1225,58 @@ pub fn run_pp_spectrum(win: u64, signal: Signal, sel: Selection, ctx: &JobContex
     match measure::spectrum(&signal, &sel, &p, &progress) {
         Ok(spec) => Ok(Ok(JobResult::PpSpectrum { win, spec })),
         Err(e) => op_err("Spectrum", e),
+    }
+}
+
+/// The live upper graph of a PhasePlane window (P-36…P-39): AM / X^N spectrum of one
+/// `Blocks × 512` window of document `doc` ([`sa_analysis::isd_view::compute`]).
+pub fn run_pp_preview(
+    win: u64,
+    doc: DocId,
+    signal: Signal,
+    sel: Selection,
+    params: sa_analysis::isd_view::IsdViewParams,
+    ctx: &JobContext,
+) -> JobBody {
+    let progress = job_progress(ctx, 1.0);
+    match sa_analysis::isd_view::compute(&signal, &sel, &params, &progress) {
+        Ok(v) => Ok(Ok(JobResult::PpPreview {
+            win,
+            doc,
+            view: Box::new(v),
+        })),
+        Err(e) => op_err("PhasePlane graph", e),
+    }
+}
+
+/// The quality curve of a PhasePlane window (P-44): the relative S/N of every block of the
+/// selection of document `doc` ([`sa_analysis::pp_quality::compute`]); with `session` (Corr-ON,
+/// P-55) of its corrected signal ([`sa_analysis::isd::IsdSession::quality_corrected_in`]).
+pub fn run_pp_quality(
+    win: u64,
+    doc: DocId,
+    signal: Signal,
+    sel: Selection,
+    params: sa_analysis::pp_quality::QualityParams,
+    session: Option<Box<sa_analysis::isd::IsdSession>>,
+    ctx: &JobContext,
+) -> JobBody {
+    let progress = job_progress(ctx, 1.0);
+    // Corr-ON (P-55): the corrected signal of the selection, blocks in record samples.
+    let curve = match session {
+        Some(ses) => {
+            let range = sa_analysis::phaseplane::demod_range(&signal, &sel);
+            ses.quality_corrected_in(&params, range, &progress)
+        }
+        None => sa_analysis::pp_quality::compute(&signal, &sel, &params, &progress),
+    };
+    match curve {
+        Ok(c) => Ok(Ok(JobResult::PpQuality {
+            win,
+            doc,
+            curve: Box::new(c),
+        })),
+        Err(e) => op_err("PhasePlane quality", e),
     }
 }
 
@@ -1328,10 +1444,15 @@ pub fn run_isd(
             Err(e) => return op_err("ISD corrector", e),
         },
     }
-    // AM mode shows the envelope with the clock line, X^N mode the X^N spectrum.
+    // AM mode shows the envelope with the clock line, X^N mode the X^N spectrum; a session
+    // without a step (Reset) has no corrected signal to show (the live graph stays).
     let view = IsdView {
         after: ses.constellation(sa_analysis::isd::MAX_SHOWN),
-        spectrum: ses.mode_spectrum().ok(),
+        spectrum: if ses.history().is_empty() {
+            None
+        } else {
+            ses.mode_spectrum().ok().map(std::sync::Arc::new)
+        },
     };
     Ok(Ok(JobResult::Isd {
         win,
@@ -1346,6 +1467,7 @@ pub fn run_isd_output(
     parent_title: String,
     source_path: Option<PathBuf>,
     parent_params: SignalParams,
+    input_iq: bool,
     session: Box<sa_analysis::isd::IsdSession>,
     ctx: &JobContext,
 ) -> JobBody {
@@ -1356,13 +1478,7 @@ pub fn run_isd_output(
     };
     let p = session.params();
     let last = session.history().last().copied();
-    let label = format!(
-        "ISD corrector {} ({} taps), MER {:.1} → {:.1} dB",
-        p.mode_label(),
-        p.taps,
-        session.mer_before(),
-        last.map_or(f64::NAN, |l| l.mer_db)
-    );
+    let label = session.output_label(p.taps);
     let mut signal = Signal::new(y, sr, label.clone());
     signal.info.source_path = source_path;
     let overview = overview::compute(&signal.samples, sr, overview::DEFAULT_BUCKETS);
@@ -1370,11 +1486,23 @@ pub fn run_isd_output(
     // session's Br / Sc never replace them.
     let mut params = parent_params;
     params.set_carrier(Some(df), sa_core::ParamSource::Derived);
-    params.set_baud_rate(Some(p.br), sa_core::ParamSource::Derived);
+    // The output's own Br: its sample rate over 8 samples per symbol (the clock loop's
+    // measured rate, not the possibly tracked entered BR).
+    params.set_baud_rate(
+        Some(sr / sa_analysis::isd::OUTPUT_SPS),
+        sa_core::ParamSource::Derived,
+    );
+    // The n-Ary the corrector worked with, as `sa op isd-correct` records it (PSK /
+    // π/4-DQPSK; QAM and n-Ary 1 keep the parent's).
+    if let Some(n) = p.output_n_ary() {
+        params.n_ary = Some(n);
+    }
     let op = OpRecord::new(
         OpKind::IsdCorrect.name(),
         json!({
             "isd": p,
+            // E-6: the carrier is a real-signal carrier only for a real input.
+            (sa_analysis::real_save::ISD_INPUT_KEY): sa_analysis::real_save::isd_input_name(input_iq),
             "time": [session.range().0, session.range().1],
             "steps_run": session.history().len(),
             "mer_before_db": session.mer_before(),
@@ -1469,6 +1597,39 @@ pub fn save(
 ) -> JobBody {
     ctx.check()?;
     Ok(write_signal(&path, &samples, sample_rate, format, meta.as_deref()).map(JobResult::Saved))
+}
+
+/// Save As "Real" (E-6): an I/Q signal converted to real with `real` (shift, output rate,
+/// scale; `sa_analysis::real_save`) and written mono, its metadata recording the conversion
+/// and saying it is not I/Q. A real signal is written unchanged.
+pub fn save_real(
+    path: PathBuf,
+    samples: Samples,
+    sample_rate: f64,
+    format: SaveFormat,
+    meta: Option<String>,
+    real: sa_analysis::real_save::RealSaveParams,
+    ctx: &JobContext,
+) -> JobBody {
+    use sa_analysis::real_save;
+    let Samples::Complex(x) = &samples else {
+        return save(path, samples, sample_rate, format, meta, ctx);
+    };
+    let progress = job_progress(ctx, 0.9);
+    let out = match real_save::convert(x, sample_rate, &real, format.is_integer(), &progress) {
+        Ok(o) => o,
+        Err(OpError::Cancelled) => return Err(Cancelled),
+        Err(OpError::Invalid(m)) => return Ok(Err(m)),
+    };
+    drop(samples);
+    let meta = meta
+        .as_deref()
+        .and_then(sa_core::DocMeta::parse)
+        .map(|m| real_save::real_meta(&m, &real, &out, sample_rate).to_json());
+    ctx.check()?;
+    let sr = out.sample_rate;
+    let y: Samples = out.samples.into();
+    Ok(write_signal(&path, &y, sr, format, meta.as_deref()).map(JobResult::Saved))
 }
 
 /// Write `samples` to `path` in `format` with the Signals Analyzer metadata `meta` (WAV saOP
@@ -1765,6 +1926,96 @@ mod tests {
                 o => panic!("{k:?}: {o:?}"),
             }
         }
+    }
+
+    /// E-6 test 4: Save As "Real" of an I/Q document writes a mono file in every format that
+    /// reopens as a real document (not I/Q) at the chosen rate, with the conversion recorded
+    /// and the carrier moved by the shift; a real document is saved unchanged.
+    #[test]
+    fn save_real_reopens_as_real() {
+        use sa_analysis::real_save::{RealSaveParams, RealScale, SAVE_REAL_OP};
+        let dir = std::env::temp_dir().join(format!("sa-app-real-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut params = SignalParams::default();
+        params.set_baud_rate(Some(1200.0), sa_core::ParamSource::Derived);
+        params.set_carrier(Some(2.0), sa_core::ParamSource::Derived);
+        let op = OpRecord::new(
+            OpKind::IsdCorrect.name(),
+            json!({"isd": {"kind": "psk", "carrier": 1800.0}}),
+        );
+        let meta = sa_analysis::ops::doc_meta(&op, &params).to_json();
+        let x: Samples = (0..9600)
+            .map(|i| {
+                let ph = std::f64::consts::TAU * 300.0 * i as f64 / 9600.0;
+                sa_core::Complex32::new(0.3 * ph.cos() as f32, 0.3 * ph.sin() as f32)
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let real = RealSaveParams {
+            shift_hz: 1800.0,
+            sample_rate: 8000.0,
+            scale: RealScale::Peak(-1.0),
+        };
+        for (name, fmt) in [
+            ("r.wav", SaveFormat::WavPcm16),
+            ("r.raw", SaveFormat::RawF32),
+            ("r.sigmf-meta", SaveFormat::Sigmf),
+        ] {
+            let path = dir.join(name);
+            let (p2, x2, m2) = (path.clone(), x.clone(), Some(meta.clone()));
+            let h = sa_jobs::spawn("save", move |ctx| {
+                save_real(p2, x2, 9600.0, fmt, m2, real, ctx)
+            });
+            let Some(sa_jobs::JobOutcome::Done(Ok(JobResult::Saved(written)))) = h.join() else {
+                panic!("{name}: save failed");
+            };
+            // Opened as the explorer would: by the file's own format / sidecar.
+            let src = match fmt {
+                SaveFormat::WavPcm16 => LoadSource::Wav(ChannelSelection::Single(0)),
+                SaveFormat::RawF32 => LoadSource::Raw(sa_io::guess_raw_format(&written)),
+                _ => LoadSource::Sigmf {
+                    recording: 0,
+                    channel: 0,
+                },
+            };
+            if let LoadSource::Raw(f) = &src {
+                assert!(!f.interleaved_iq, "{name}: sidecar says I/Q");
+            }
+            let h = sa_jobs::spawn("load", move |ctx| load(written, src, ctx));
+            let Some(sa_jobs::JobOutcome::Done(Ok(JobResult::Loaded(l)))) = h.join() else {
+                panic!("{name}: load failed");
+            };
+            assert_eq!(l.signal.info.kind, sa_core::SignalKind::Real, "{name}");
+            assert_eq!(l.signal.info.sample_rate, 8000.0, "{name}");
+            assert!((l.signal.info.len as i64 - 8000).abs() <= 2, "{name}");
+            let m =
+                sa_core::DocMeta::parse(&l.op.params["meta"].to_string()).expect("metadata kept");
+            assert!(!m.is_iq(), "{name}");
+            assert_eq!(m.op.name, SAVE_REAL_OP, "{name}");
+            assert_eq!(l.params.carrier.unwrap().value, 1802.0, "{name}");
+            let peak = l
+                .signal
+                .samples
+                .as_real()
+                .unwrap()
+                .iter()
+                .fold(0.0f32, |a, v| a.max(v.abs()));
+            assert!(
+                (20.0 * f64::from(peak).log10() + 1.0).abs() < 0.05,
+                "{name}: {peak}"
+            );
+        }
+        // A real document: written as it is.
+        let path = dir.join("plain.wav");
+        let y: Samples = vec![0.25f32; 100].into();
+        let p2 = path.clone();
+        let h = sa_jobs::spawn("save", move |ctx| {
+            save_real(p2, y, 8000.0, SaveFormat::WavF32, None, real, ctx)
+        });
+        assert!(matches!(h.join(), Some(sa_jobs::JobOutcome::Done(Ok(_)))));
+        let w = sa_io::WavFile::open(&path).unwrap();
+        assert_eq!(w.format().sample_rate, 8000);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// E-1 / G-5: an ISD output saved as WAV (and RAW) reopens with its Br / carrier and the
@@ -2195,5 +2446,77 @@ mod tests {
         };
         assert!(e.contains("past the end"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The ISD corrector's output document keeps the PSK n-Ary the corrector ran with (4 for
+    /// π/4-DQPSK), as `sa op isd-correct` does; Br and the residual carrier are its own
+    /// (`Derived`), the rest is the parent's. QAM (the family is the op's `isd.kind` hint: a
+    /// QAM order in `n_ary` would open PhasePlane as PSK-16) and n-Ary 1 ("carrier only")
+    /// keep the parent's n-Ary.
+    #[test]
+    fn isd_output_keeps_the_n_ary() {
+        use sa_analysis::isd::{IsdParams, IsdSession};
+        use sa_analysis::phaseplane::ConstellationKind;
+        let g = sa_gen::ShapedParams {
+            constellation: sa_gen::Constellation::Qpsk,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: 8000.0,
+            carrier: 1800.0,
+            baud: 1200.0,
+            len: 16_000,
+            amp: 0.3,
+            complex: false,
+            seed: 5,
+        };
+        let sig = Signal::new(
+            sa_gen::add_awgn(&sa_gen::shaped(&g), 25.0, 7),
+            8000.0,
+            "psk4",
+        );
+        let mut parent = SignalParams::default();
+        parent.set_baud_rate(Some(1200.0), sa_core::ParamSource::Adp);
+        parent.set_carrier(Some(1800.0), sa_core::ParamSource::Adp);
+        parent.n_ary = Some(2);
+        parent.rf_centre = Some(7.0e6);
+        for (kind, n, want) in [
+            (ConstellationKind::Psk, 4, Some(4)),
+            (ConstellationKind::Psk, 8, Some(8)),
+            (ConstellationKind::Qam16, 16, Some(2)),
+            (ConstellationKind::Pi4Dqpsk, 4, Some(4)),
+            (ConstellationKind::Psk, 1, Some(2)),
+        ] {
+            let ip = IsdParams {
+                carrier: 1800.0,
+                br: 1200.0,
+                kind,
+                n_ary: n,
+                rrc: Some(0.35),
+                ..IsdParams::default()
+            };
+            let mut ses =
+                IsdSession::new(&sig, &Selection::default(), &ip, &sa_dsp::no_progress).unwrap();
+            ses.step();
+            let ses = Box::new(ses);
+            let h = sa_jobs::spawn("isd out", move |ctx| {
+                run_isd_output(DocId(1), "psk4".into(), None, parent, false, ses, ctx)
+            });
+            let Some(sa_jobs::JobOutcome::Done(Ok(JobResult::Loaded(l)))) = h.join() else {
+                panic!("{kind:?} {n}: no ISD output document");
+            };
+            assert_eq!(l.params.n_ary, want, "{kind:?} n-Ary {n}");
+            assert_eq!(l.parent, Some(DocId(1)));
+            assert_eq!(
+                l.params.rf_centre,
+                Some(7.0e6),
+                "the parent's other parameters"
+            );
+            let br = l.params.baud_rate.unwrap();
+            assert_eq!(br.source, sa_core::ParamSource::Derived);
+            assert_eq!(
+                l.params.carrier.unwrap().source,
+                sa_core::ParamSource::Derived
+            );
+            assert!((br.value - 1200.0).abs() < 1.0, "Br {}", br.value);
+        }
     }
 }

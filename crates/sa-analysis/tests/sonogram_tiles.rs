@@ -13,6 +13,7 @@ use sa_dsp::{FLOOR_DB, Stft, StftParams, WindowKind};
 
 fn params(n: usize, hop: usize) -> StftParams {
     StftParams {
+        avg: 1,
         fft_size: n,
         hop,
         window: WindowKind::Hann,
@@ -215,6 +216,7 @@ fn no_stale_generation_tiles_after_param_change() {
     let sizes = [512usize, 1024, 128, 2048, 256, 64];
     for (i, &n) in sizes.iter().enumerate() {
         let p = StftParams {
+            avg: 1,
             fft_size: n,
             hop: n / 2,
             window: if i % 2 == 0 {

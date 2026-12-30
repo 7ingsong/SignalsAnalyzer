@@ -209,7 +209,9 @@ impl H {
                 _ => {}
             }
         }
-        for c in &self.shapes {
+        // Only the channel scale's painter (clipped to it): a number of the next column (the
+        // constellation) may come near when the spectrum title wraps in a narrow window.
+        for c in self.shapes.iter().filter(|c| c.clip_rect == s) {
             walk(&c.shape, s, &mut out);
         }
         out.sort_by(|a, b| a.1.center().x.total_cmp(&b.1.center().x));
@@ -446,7 +448,9 @@ fn many_channels_with_pilots() {
 }
 
 /// Two `sa gen` OFDM signals with the same timing summed: channel blocks 5…12 and 21…28 with
-/// a gap of 8 bins. ←/→ jump the gap; a click in the gap picks the nearest channel; End from a
+/// a gap of 8 bins. ←/→ jump the gap; a click in the gap selects that bin (O-38), one on the
+/// channel strip under it the nearest channel, ←/→ from the gap bin the channel below / above
+/// it; End from a
 /// zoomed view of the low block scrolls to the high block.
 #[test]
 fn gapped_channel_set() {
@@ -470,16 +474,33 @@ fn gapped_channel_set() {
     for w in d.windows(2) {
         assert!(w[0].1.right() <= w[1].1.left(), "{w:?}");
     }
-    // A click in the middle of the gap (bin 15, nearer to 12 than to 21).
+    // A click in the middle of the gap (bin 15, nearer to 12 than to 21): the spectrum
+    // selects the bin itself (O-38), the channel strip the nearest channel.
     let x_of = |q: &ChProbe, b: f64| {
         let (v0, v1) = q.view.unwrap_or(q.full);
         q.plot.left() + ((b - v0) / (v1 - v0)) as f32 * q.plot.width()
     };
     let q = h.p();
     h.click(Pos2::new(x_of(&q, 15.0), q.plot.center().y));
-    assert_eq!(h.p().sel_bin, Some(12), "nearest channel to bin 15");
+    assert_eq!(h.p().sel_bin, Some(15), "the spectrum: bin 15 itself");
+    h.key(over, Key::ArrowRight);
+    assert_eq!(h.p().sel_bin, Some(21), "→ from the gap: the channel above");
     h.click(Pos2::new(x_of(&q, 18.0), q.plot.center().y));
-    assert_eq!(h.p().sel_bin, Some(21), "nearest channel to bin 18");
+    assert_eq!(h.p().sel_bin, Some(18), "the spectrum: bin 18 itself");
+    h.key(over, Key::ArrowLeft);
+    assert_eq!(h.p().sel_bin, Some(12), "← from the gap: the channel below");
+    h.click(Pos2::new(x_of(&q, 15.0), q.scale.center().y));
+    assert_eq!(
+        h.p().sel_bin,
+        Some(12),
+        "the strip: nearest channel to bin 15"
+    );
+    h.click(Pos2::new(x_of(&q, 18.0), q.scale.center().y));
+    assert_eq!(
+        h.p().sel_bin,
+        Some(21),
+        "the strip: nearest channel to bin 18"
+    );
     // Zoom on the low block (pointer over bin 7), then End and ← across the gap.
     h.key(over, Key::Home);
     let q = h.p();
@@ -533,8 +554,10 @@ fn empty_and_single_channel_sets() {
     sane(&h.p());
     h.scroll(m, Vec2::new(0.0, 500.0));
     sane(&h.p());
+    // A double-click sets the first line of the channel range (O-38) on the bin under it.
     h.double_click(over);
-    assert_eq!(h.p().sel_bin, None, "double-click: no lowest channel");
+    assert!(h.w.ch_range.is_some_and(|g| g.second.is_none()));
+    sane(&h.p());
     let s = h.p().scale;
     h.double_click(Pos2::new(s.center().x, s.bottom() - 3.0));
     assert_eq!(h.p().view, None);
@@ -585,12 +608,17 @@ fn empty_and_single_channel_sets() {
     h.key(over, Key::End);
     assert!(in_view(&h.p()), "{:?}", h.p().view);
     h.double_click(over);
+    // The click selected the bin under the pointer (O-38), the first line went on it.
+    let first = h.w.ch_range.unwrap().first;
+    assert_eq!(h.p().sel_bin, Some(first));
+    assert!(in_view(&h.p()));
+    h.key(over, Key::Home);
     assert_eq!(h.p().sel_bin, Some(12));
     assert!(in_view(&h.p()));
 }
 
 /// U-11: zoomed in, the selected channel is always visible after every kind of selection:
-/// keys, a click on the spectrum and on the channel scale, a double-click in the plot, a
+/// keys (Home included), a click on the spectrum and on the channel scale, a
 /// matrix click, a pick in the modulation table and a new result that drops the selected
 /// channel.
 #[test]
@@ -611,8 +639,9 @@ fn every_selection_path_keeps_the_channel_visible() {
         h.key(over, k);
         assert!(in_view(&h.p()), "{k:?}: {:?}", h.p().view);
     }
-    // Double-click in the plot: the lowest channel, the view follows.
-    h.double_click(over);
+    // Home: the lowest channel, the view follows (the plot's double-click is the channel
+    // range, O-38).
+    h.key(over, Key::Home);
     let q = h.p();
     assert_eq!(q.sel_bin, Some(5));
     assert!(in_view(&q), "{:?}", q.view);

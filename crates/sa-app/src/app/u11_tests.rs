@@ -306,9 +306,10 @@ fn zoom_pan_and_full_view() {
     let s = r.probe().scale;
     r.double_click(Pos2::new(s.center().x, s.bottom() - 3.0));
     assert_eq!(r.probe().view, None, "double-click on the scale");
-    // A double-click in the plot still selects the lowest channel.
+    // Home selects the lowest channel (the double-click in the plot sets the channel range,
+    // O-38).
     r.key(mid, Key::End);
-    r.double_click(mid);
+    r.key(mid, Key::Home);
     assert_eq!(r.probe().sel_bin, r.probe().bins.first().copied());
     assert_eq!(r.probe().view, None);
     let _ = std::fs::remove_dir_all(&d);
@@ -322,7 +323,7 @@ fn row_at(p: &ChProbe, y: f32) -> f64 {
 }
 
 /// A pinch over the matrix keeps the row under the pointer, also from the full view whose
-/// spectrum has margin bins without rows; every selection path (keys, plot double-click,
+/// spectrum has margin bins without rows; every selection path (keys, Home,
 /// matrix click) scrolls the zoomed view to the selected channel; a new analysis over the
 /// same bins keeps the zoom.
 #[test]
@@ -349,8 +350,8 @@ fn matrix_zoom_selection_paths_and_new_analysis() {
         before,
         row_at(&q, y)
     );
-    // Zoomed on the low channels: End and a double-click in the plot (lowest channel)
-    // scroll the view to the selection.
+    // Zoomed on the low channels: End and Home (lowest channel) scroll the view to the
+    // selection.
     let mid = q.plot.center();
     r.key(mid, Key::End);
     let in_view = |p: &ChProbe| {
@@ -359,7 +360,7 @@ fn matrix_zoom_selection_paths_and_new_analysis() {
         v0 <= b - 0.5 && b + 0.5 <= v1
     };
     assert!(in_view(&r.probe()), "{:?}", r.probe().view);
-    r.double_click(mid);
+    r.key(mid, Key::Home);
     let q = r.probe();
     assert_eq!(q.sel_bin, q.bins.first().copied());
     assert!(in_view(&q), "{:?}", q.view);

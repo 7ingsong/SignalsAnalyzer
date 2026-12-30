@@ -191,14 +191,19 @@ fn wf_band_markers(r: &mut Run, content: egui::Rect, between: f32) -> (f32, f32,
         y += 2.0;
     }
     let band = band.expect("a Grab band at the top of the WF plot");
-    let mut xs: Vec<f32> = Vec::new();
+    // Runs of ResizeHorizontal (a ▼'s pick zone, U-34: about ±14 pt): their centres.
+    let mut runs: Vec<(f32, f32)> = Vec::new();
     let mut x = content.left() + 2.0;
     while x < content.right() - 2.0 {
-        if r.hover(pos2(x, band)) == CURSOR_RESIZE && xs.last().is_none_or(|l| x - l > 15.0) {
-            xs.push(x + 2.0);
+        if r.hover(pos2(x, band)) == CURSOR_RESIZE {
+            match runs.last_mut() {
+                Some(run) if x - run.1 <= 3.5 => run.1 = x,
+                _ => runs.push((x, x)),
+            }
         }
         x += 3.0;
     }
+    let xs: Vec<f32> = runs.iter().map(|(a, b)| 0.5 * (a + b)).collect();
     assert_eq!(xs.len(), 2, "two triangles found: {xs:?}");
     (band, xs[0], xs[1])
 }
@@ -271,7 +276,7 @@ fn sonogram_time_scale_fixed_edge_and_pan_cursors() {
     assert!(t0 > 20_000.0 / SR, "fixed marker off screen: {t0}");
     // The red edge mark is drawn in the top band (where the triangles are).
     let edge = pos2(
-        plot.left() + crate::sonogram_view::FIXED_EDGE_INSET,
+        plot.left() + crate::sonogram_view::fixed_edge_inset(),
         plot.top() + 4.0,
     );
     assert_eq!(r.hover(edge), CursorIcon::NotAllowed, "red edge mark");
@@ -397,10 +402,10 @@ fn wf_window_cursors_at_real_positions() {
         "the other"
     );
     let during = r.drag_with(PointerButton::Primary, pos2(mid, y), pos2(mid + 40.0, y));
+    // Since U-28 a press in the plot of every WF is the V x H rectangle (as the sonogram's):
+    // the selection cursor while its V side moves the other marker.
     assert!(
-        during[1..]
-            .iter()
-            .all(|c| *c == CursorIcon::ResizeHorizontal),
+        during[1..].iter().all(|c| *c == CursorIcon::Crosshair),
         "a drag with a locked marker moves the other: {during:?}"
     );
     let (s, _) = r.a.graph.get(id).unwrap().selection.time.unwrap();

@@ -46,6 +46,8 @@ pub enum Command {
     PhasePlane,
     Harmonics,
     Ofdm,
+    /// Tools ▸ Multitone grid (T-25).
+    MultitoneGrid,
     Acf,
     CloseWindow,
     CloseAllWindows,
@@ -418,6 +420,16 @@ pub const COMMANDS: &[CommandInfo] = &[
         tip: "Redo the step undone last",
     },
     CommandInfo {
+        cmd: Command::MultitoneGrid,
+        label: "Multitone grid",
+        menu: Menu::Tools,
+        sep: true,
+        keys: &[],
+        // Any signal window: sonogram, WaveForm or VMW (#31).
+        needs: Needs::Document,
+        tip: "Parallel on/off tones on an orthogonal grid: T, Br, the grid, the activation matrix and the tone histograms of the V × H selection (no H: the occupied band)",
+    },
+    CommandInfo {
         cmd: Command::ZoomToMarkers,
         label: "1. Zoom to markers",
         menu: Menu::Sonogram,
@@ -528,7 +540,8 @@ pub const COMMANDS: &[CommandInfo] = &[
         sep: false,
         keys: &[k(SHIFT_CMD, Key::P)],
         needs: Needs::Tool,
-        tip: "17. Phase (frequency) detector of the H band; the result opens as WaveForm",
+        tip: "17. Phase (frequency) detector of the H band; the result opens as a sonogram, \
+              its WaveForm (popup ▸ Wave Form module) on a Hz scale",
     },
     CommandInfo {
         cmd: Command::ShiftDown,
@@ -981,7 +994,7 @@ pub fn shortcuts_window(ctx: &egui::Context, id: egui::Id, open: &mut bool) -> O
 mod tests {
     use super::*;
 
-    const ALL: [Command; 49] = [
+    const ALL: [Command; 50] = [
         Command::OpenFile,
         Command::GenerateSignal,
         Command::OpenSession,
@@ -1005,6 +1018,7 @@ mod tests {
         Command::PhasePlane,
         Command::Harmonics,
         Command::Ofdm,
+        Command::MultitoneGrid,
         Command::Acf,
         Command::CloseWindow,
         Command::CloseAllWindows,

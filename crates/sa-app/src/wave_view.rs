@@ -1,13 +1,16 @@
 //! WaveForm (WF) window (W-1..W-9, spec §4) and, in lag mode, the ACF window (T-10).
 //!
 //! Layout as in SA 6.2.5.9 (shots item272_3, item195_1, item12_5):
-//! * **top toolbar**, left to right: `LPF` value combo (type + Enter, or the list; copied from
-//!   the global Br when the window opens, spec §3.3) · `<==` / `==>`, the filter switch (U-24,
-//!   SA 6.2.1.4: the arrow points at the active filter, LPF or RRC; clicking a caption switches
-//!   too; in RRC mode the combo is the RRC's Br) · `RRC` α field + slider (RRC mode only) ·
+//! * **top toolbar**, left to right: `LPF` value combo (type + Enter, or the list `Fr 5 …
+//!   Fr 9600` of SA 6.2.6.7, U-28; copied from the global Br when the window opens, spec
+//!   §3.3) · `<==` / `==>`, the filter switch (U-24, SA 6.2.1.4: the arrow points at the
+//!   active filter, LPF or RRC; clicking a caption switches too; in RRC mode the combo is the
+//!   RRC's Br) · `RRC` α field + slider (RRC mode only) ·
 //!   frequency read-out of the V fragment (W-5) ·
 //!   `- VMW -` (this window switches to the VMW mode, §4.6) · `Sum` (histogram, §4.5) ·
-//!   `Info` (overlay `t1 t2 dT S Br` in the upper-right corner);
+//!   `Info` (overlay `t1 t2 dT S Br` in the upper-right corner). The ACF window has
+//!   `- VMW -` too (V-9): it opens the VMW of the signal the ACF was made from, TS = the
+//!   refined Δlag of the markers (else the strongest peak's refined lag);
 //! * **plot**: black, light-blue trace (green after the phase detector), min/max-decimated
 //!   through a background-built [`Pyramid`] so spikes stay visible at any zoom (W-1). V
 //!   markers are lines with green ▼ triangles at the top; left-drag moves / sets them, a
@@ -27,14 +30,32 @@
 //!   Measurement of Freq, Spectrum, I/Q traces, … — our functions without a place in SA's
 //!   toolbars. The wheel follows the rule of every plot ([`crate::plot_util`], U-10): scroll
 //!   pans, pinch or Cmd/Ctrl + wheel zooms at the cursor, Alt + wheel the vertical scale; a
-//!   double-click in the plot hides this window's V markers, the next one shows them (U-2).
+//!   double-click in the plot hides this window's V and H markers, the next one shows them
+//!   (U-2).
 //!
 //! Every filter / copy / correlation produces a new document (G-3); the back icon of the
 //! lower toolbar raises the window of the signal before the WF processing chain instead of
 //! undoing in place.
 //!
+//! H markers (U-25 on a Hz scale, U-27 in the ACF, U-28 in every WF, as in SA where every WF
+//! has ▶ H markers): the window's own pair of H markers (values of the plot's Y axis — Hz
+//! after the phase detector, correlation levels in the ACF, the signal's units otherwise —
+//! not the document's sonogram H markers), worked as the sonogram's ([`crate::markers`]):
+//! none on open; a left-drag rectangle in the plot sets V and H in one motion (an axis moved
+//! ≤ [`crate::markers::MIN_RECT_PX`] keeps its markers), Shift / right-drag a new H pair, the
+//! left band of the ▶ triangles and the Y scale move one marker (on its triangle) or both
+//! (between them), right click on a triangle fixes it, a double-click hides / shows V and H;
+//! Undo covers them, sessions keep them. Shift held from the press is an H drag; Shift held
+//! at the release of a V drag still snaps (U-23). Sum's histogram, Count freqs and FSK dem
+//! use this pair ([`HistPanel`]). Info shows their values only on a Hz scale (`Fu Fc Fl dF`)
+//! and in the ACF (`A B A-B B/A`); a plain WF shows the markers without values, as SA's
+//! browse mode ("values of horizontal markers are not displayed").
+//!
 //! Lag mode (ACF documents): x in milliseconds of lag, marker read-out Δlag and 1/Δlag, and a
-//! list of the strongest ACF peaks with their lag and 1/lag.
+//! list of the strongest ACF peaks with their lag and 1/lag. H markers in the ACF window
+//! (U-27, as SA's WF-type ACF window): the pair above, their values are correlation levels;
+//! Info shows `A` (upper), `B` (lower), `A-B` and `B/A` (with dB when both are positive) to
+//! compare peak heights. Sum, Count freqs and FSK dem stay unavailable in the ACF window.
 //!
 //! Peak snapping (U-23, GitHub issue #15): `Peak`, or Shift held while a V-marker drag is
 //! released, moves a marker to the highest local maximum of the shown correlation (the ACF
@@ -50,14 +71,18 @@ use eframe::egui::{self, Color32, PointerButton, Pos2, Rect, RichText, Sense, St
 use sa_analysis::{OpKind, Operation};
 use sa_core::format::format_mmss;
 use sa_core::{Samples, Selection, Signal, SignalKind, SignalParams};
+// ACF peaks of the lag mode, shared with `sa op acf --peaks`.
+use sa_dsp::peak::{LagPeak, lag_peaks};
 use sa_jobs::{JobHandle, JobOutcome};
 
 use crate::hist_panel::{HistAction, HistPanel, YMap};
 use crate::info_overlay::{DEFAULT_BR, Shared};
+use crate::marker_tri::{self, TriDir, TriSize};
+use crate::markers::{Drag as MDrag, LinePos, Zone};
 use crate::plot_util::{HZ_DEC, HZ_DEC_FINE, Pyramid, decimate, fmt_freq_upto, fmt_hz, trim_num};
 use crate::sonogram_view::ViewAction;
 use crate::ui_kit;
-use crate::vmw_view::VmwPanel;
+use crate::vmw_view::{VmwMarkers, VmwPanel};
 
 /// Largest V fragment for the quick (zero-crossing) frequency read-out.
 const QUICK_MAX: usize = 1 << 21;
@@ -70,9 +95,10 @@ const TRACE: Color32 = Color32::from_rgb(40, 220, 240);
 const TRACE_HZ: Color32 = Color32::from_rgb(60, 230, 60);
 const HIST: Color32 = Color32::from_rgb(60, 220, 60);
 const HIST_HZ: Color32 = Color32::from_rgb(250, 230, 40);
-/// LPF list (SA's list contents are not described).
-const LPF_LIST: [f64; 10] = [
-    10.0, 30.0, 50.0, 100.0, 300.0, 600.0, 1000.0, 1200.0, 2400.0, 4800.0,
+/// LPF list, SA 6.2.6.7's `Fr 5 … Fr 9600` (U-28); items below Fd/2 are offered.
+pub const LPF_LIST: [f64; 15] = [
+    5.0, 10.0, 20.0, 35.0, 50.0, 75.0, 100.0, 200.0, 300.0, 600.0, 800.0, 1200.0, 2400.0, 4800.0,
+    9600.0,
 ];
 /// Pixels of a marker's hit zone.
 const HIT: f32 = 5.0;
@@ -90,6 +116,52 @@ pub enum WfFilter {
     Lpf,
     /// Zero-phase RRC matched filter for Br with roll-off α ([`OpKind::Rrc`]).
     Rrc,
+}
+
+/// The filter row's values a new WF window starts with (U-32, GitHub #29): the last ones
+/// used — changed by hand or run with `▶LPF` / `▶RRC` — in any WF window, across repeated
+/// operations, documents and (in `settings.json`) restarts. Without one a window copies Br at
+/// open (spec §3.3); a session restores its own values.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WfFilterMemory {
+    /// Active filter.
+    pub filter: WfFilter,
+    /// LPF cut-off, Hz.
+    pub lpf_fc: f64,
+    /// LPF cycles (soft passes, W-3).
+    pub lpf_cycles: u32,
+    /// Br of the RRC filter, Bd.
+    pub rrc_br: f64,
+    /// RRC roll-off α.
+    pub rrc_alpha: f64,
+}
+
+fn wf_filter_id() -> egui::Id {
+    egui::Id::unique("sa_wf_filter_memory")
+}
+
+/// The remembered WF filter row ([`WfFilterMemory`]; `None`: none used yet).
+pub fn remembered_wf_filter(ctx: &egui::Context) -> Option<WfFilterMemory> {
+    ctx.data(|d| d.get_temp(wf_filter_id())).flatten()
+}
+
+/// Remember the WF filter row (the app sets it from `settings.json` at start).
+pub fn remember_wf_filter(ctx: &egui::Context, m: Option<WfFilterMemory>) {
+    ctx.data_mut(|d| d.insert_temp(wf_filter_id(), m));
+}
+
+fn wf_sum_id() -> egui::Id {
+    egui::Id::unique("sa_wf_sum_memory")
+}
+
+/// The remembered state of the `Sum` checkbox (W-10, GitHub #42; off until set).
+pub fn remembered_wf_sum(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp(wf_sum_id())).unwrap_or(false)
+}
+
+/// Remember the state of the `Sum` checkbox (the app sets it from `settings.json` at start).
+pub fn remember_wf_sum(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(wf_sum_id(), on));
 }
 
 /// What the window shows.
@@ -129,15 +201,6 @@ enum Pyr {
     Failed,
 }
 
-/// An ACF peak (lag mode).
-#[derive(Debug, Clone, Copy)]
-struct LagPeak {
-    lag: usize,
-    /// Sub-sample lag (parabolic refinement, U-23).
-    lagf: f64,
-    value: f32,
-}
-
 /// Horizontal view: first visible sample and samples per pixel.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct HView {
@@ -154,8 +217,31 @@ struct Drag {
 }
 
 /// Height of the band at the top of the plot with the markers' ▼ triangles: it works as a
-/// time scale (U-5: between the triangles a drag moves both markers).
+/// time scale (U-5: between the triangles a drag moves both markers). As deep as the drawn
+/// triangle, outline included (U-34), at least [`TRI_BAND`].
+fn tri_band() -> f32 {
+    marker_tri::wf_marker().with_min_band(TRI_BAND).band()
+}
+
+/// Height of the WF window's ▼ band before U-34 (and with Options ▸ Cursor marks ▸ Normal).
 const TRI_BAND: f32 = 12.0;
+
+/// Pick distance of a V marker at a press `in_band` of the ▼ triangles (the triangle's
+/// drawn half width, U-34), elsewhere (the X scale) [`HIT`].
+fn v_pick(in_band: bool) -> f32 {
+    if in_band { wf_tris().0.pick() } else { HIT }
+}
+
+/// The WF window's marker triangles (U-34) in the style in use: the V markers' ▼ and the H
+/// markers' ▶ (histogram panel) — the bands of [`crate::sonogram_view::edge_zone`], at
+/// least as deep as before U-34 (10 points, the old `edge_zone` bands; the WF's own ▼ band
+/// is [`tri_band`]).
+fn wf_tris() -> (TriSize, TriSize) {
+    (
+        marker_tri::wf_marker().with_min_band(10.0),
+        marker_tri::level().with_min_band(10.0),
+    )
+}
 
 /// Session state of a WF window ([`WaveView::session_state`]).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -179,6 +265,8 @@ pub struct WaveState {
     pub refined: Vec<(usize, f64)>,
     pub sum: bool,
     pub hist_markers: [Option<f64>; 2],
+    /// Value of the fixed (red) H marker (D-20, U-25); `None` in older sessions (unfixed).
+    pub hist_fixed: Option<f64>,
     pub info: bool,
     pub locked: Option<usize>,
     /// Where the locked marker was on the screen when it was locked (fraction of the plot
@@ -206,6 +294,7 @@ impl Default for WaveState {
             refined: Vec::new(),
             sum: false,
             hist_markers: [None, None],
+            hist_fixed: None,
             info: false,
             locked: None,
             locked_frac: None,
@@ -233,6 +322,11 @@ pub struct WaveView {
     show_mag: bool,
     /// Horizontal view (`None`: fit the whole signal in the next frame).
     view: Option<HView>,
+    /// The view stored by the last frame when it was the full view (the whole signal fitted
+    /// to the plot width): while [`Self::view`] is still that, the next frame fits again, so
+    /// a change of the plot width (the ACF peak list appearing once the overview job is done,
+    /// a resized window) keeps the whole signal in view; a zoom / pan replaces it.
+    fit_view: Option<HView>,
     /// `Z+` history for `Z-`.
     zstack: Vec<HView>,
     /// Zoom to these samples in the next frame.
@@ -259,15 +353,35 @@ pub struct WaveView {
     /// after a session restore (the next curve seen is taken as theirs). A replaced / cleared
     /// CCF overlay or a rebuilt lag signal clears them.
     refined_key: Option<usize>,
+    /// Generation of the shown correlation curve ([`Self::curve_key`]): bumped by
+    /// [`Self::set_ccf`] and whenever [`Self::check_curve`] sees another curve (a CCF overlay
+    /// assigned directly, a rebuilt lag signal). A counter, not the buffer's address: a freed
+    /// curve's address may be reused by a later one, and Undo compares keys across several
+    /// replacements (V-15).
+    curve_gen: usize,
+    /// The curve `check_curve` saw last: its buffer's address and length (`None`: not yet,
+    /// or [`Self::set_ccf`] already counted the change).
+    curve_seen: Option<(usize, usize)>,
     /// CCF overlay (W-7).
     pub ccf: Option<CcfOverlay>,
+    /// Vertical zoom of the CCF overlay (U-29, issue #21): 1 = ±1 (I/Q 0…1) with a margin.
+    ccf_zoom: f64,
+    /// Centre of the CCF overlay's vertical range (NaN: the middle of the full range).
+    ccf_centre: f64,
     /// Quick frequency of the V fragment, cached per fragment.
     quick: Option<((usize, usize), String)>,
     /// Full-screen toggle (W-2): the app maximizes the window.
     pub fullscreen: bool,
     drag: Option<Drag>,
-    /// V markers hidden by a double-click (U-2).
-    marker_stash: Option<(usize, usize)>,
+    /// The H-marker part of a drag (U-25, U-28: every WF): a new pair / one marker
+    /// ([`MDrag::H`]), both ([`MDrag::MoveH`]) or the V × H rectangle ([`MDrag::Rect`], its V
+    /// side run by the V-marker drag).
+    h_drag: Option<MDrag>,
+    /// V and H markers hidden by a double-click (U-2, U-28; `freq` = the H pair).
+    h_stash: Option<Selection>,
+    /// The locked V marker (sample, screen fraction) and the fixed H marker's value of the
+    /// markers a double-click hid (U-2, U-13, U-25): they come back locked / fixed.
+    lock_stash: (Option<(usize, f64)>, Option<f64>),
     /// The locked (red) V marker, as its sample position.
     locked: Option<usize>,
     /// Where the locked marker was on the screen when it was locked (fraction of the plot
@@ -300,17 +414,28 @@ pub struct WaveView {
     br: f64,
     /// The document's parameters were seen once (LPF cut-off copied from Br at open).
     params_seen: bool,
+    /// The remembered filter row ([`WfFilterMemory`]) was applied (first frame) or a session
+    /// gave the values.
+    filter_seen: bool,
+    /// The remembered `Sum` state (W-10) was taken (first frame) or a session / the
+    /// screenshot mode gave one.
+    sum_seen: bool,
     /// VMW mode (spec §4.6) and its state.
     vmw_mode: bool,
     vmw: Option<VmwPanel>,
     /// The back icon pressed (U-24; `<==` before): the app raises the initial signal's window.
     back: bool,
+    /// `- VMW -` pressed in the ACF window (V-9): the line time for the source's VMW.
+    vmw_request: Option<f64>,
     /// Last visible sample range (Sum mode, Count freqs).
     visible: (usize, usize),
     /// Width of the plot in the last frame, pixels.
     visible_px: f64,
     /// The plot rectangle of the last frame (tests).
     last_canvas: Rect,
+    /// The vertical mapping of the last frame (tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    last_ym: Option<YMap>,
     /// The X, Y and CCF-overlay scale ticks of the last frame (U-21; empty without scales,
     /// the third without a CCF overlay). The buffers are reused from frame to frame.
     last_ticks: [Vec<crate::scales::Tick>; 3],
@@ -364,6 +489,14 @@ fn zoom_view(v: HView, factor: f64, at: f64, w: f64, len: usize) -> HView {
         w,
         len,
     )
+}
+
+/// The `◀▶` / `▶◀` buttons (W-2): zoom by `factor` keeping the left edge of the view (`x0`),
+/// as SA does — an ACF's lag 0 and first peaks stay in sight. Only when a shrink would run
+/// past the end of the record does `x0` move back (the `zoom_view` clamp). Pinch and
+/// ⌘ + wheel zoom at the pointer instead (U-10).
+fn zoom_from_left(v: HView, factor: f64, w: f64, len: usize) -> HView {
+    zoom_view(v, factor, 0.0, w, len)
 }
 
 /// Keep the view inside the signal.
@@ -427,6 +560,7 @@ impl WaveView {
             show_q: false,
             show_mag: false,
             view: None,
+            fit_view: None,
             zstack: Vec::new(),
             pending_span: None,
             vzoom: 1.0,
@@ -440,11 +574,17 @@ impl WaveView {
             refined: Vec::new(),
             drag_to: None,
             refined_key: None,
+            curve_gen: 0,
+            curve_seen: None,
             ccf: None,
+            ccf_zoom: 1.0,
+            ccf_centre: f64::NAN,
             quick: None,
             fullscreen: false,
             drag: None,
-            marker_stash: None,
+            h_drag: None,
+            h_stash: None,
+            lock_stash: (None, None),
             locked: None,
             locked_frac: f64::NAN,
             other_fixed: None,
@@ -461,12 +601,16 @@ impl WaveView {
             info: false,
             br: DEFAULT_BR,
             params_seen: false,
+            filter_seen: false,
+            sum_seen: false,
             vmw_mode: false,
             vmw: None,
             back: false,
+            vmw_request: None,
             visible: (0, len),
             visible_px: 800.0,
             last_canvas: Rect::NOTHING,
+            last_ym: None,
             last_ticks: [Vec::new(), Vec::new(), Vec::new()],
             last_labels: [Vec::new(), Vec::new(), Vec::new()],
             last_info: None,
@@ -485,7 +629,7 @@ impl WaveView {
             self.params_seen = true;
             let br = shared.br_at_open(p).unwrap_or(DEFAULT_BR);
             self.lpf_fc = br.clamp(1.0, (self.sr / 2.0 * 0.98).max(1.0));
-            self.rrc_br = br.clamp(1.0, (self.sr / 2.0).max(1.0));
+            self.rrc_br = br.clamp(1.0, self.rrc_br_max());
         }
     }
 
@@ -507,6 +651,7 @@ impl WaveView {
             refined: self.refined.clone(),
             sum: self.sum,
             hist_markers: self.hist.markers,
+            hist_fixed: self.hist.fixed_value(),
             info: self.info,
             locked: self.locked,
             locked_frac: self.locked_frac.is_finite().then_some(self.locked_frac),
@@ -540,6 +685,8 @@ impl WaveView {
             // The saved cut-off wins over the one copied from Br at open.
             self.params_seen = true;
         }
+        // ... and over the remembered filter row (U-32).
+        self.filter_seen = true;
         self.lpf_cycles = st.lpf_cycles.max(1);
         if fin(st.hpf_fc) && st.hpf_fc > 0.0 {
             self.hpf_fc = st.hpf_fc;
@@ -552,7 +699,7 @@ impl WaveView {
             self.rrc_br = st.rrc_br;
         } else if fin(st.lpf_fc) && st.lpf_fc > 0.0 {
             // An older session: the RRC's Br as the LPF value (both default to Br).
-            self.rrc_br = st.lpf_fc.min(self.sr / 2.0);
+            self.rrc_br = st.lpf_fc.min(self.rrc_br_max());
         }
         self.refined = st
             .refined
@@ -562,7 +709,10 @@ impl WaveView {
             .collect();
         self.refined_key = None;
         self.sum = st.sum && self.mode == WaveMode::Signal;
-        self.hist.markers = st.hist_markers;
+        // A session's own `Sum` wins over the remembered one (W-10) and does not change it.
+        self.sum_seen = true;
+        self.hist.set_markers(st.hist_markers);
+        self.hist.set_fixed_value(st.hist_fixed);
         self.info = st.info;
         self.locked = st.locked.filter(|&p| p <= self.len);
         self.locked_frac = st.locked_frac.filter(|f| f.is_finite()).unwrap_or(f64::NAN);
@@ -593,6 +743,72 @@ impl WaveView {
     #[cfg(test)]
     pub fn filter(&self) -> WfFilter {
         self.filter
+    }
+
+    /// The filter row's values ([`WfFilterMemory`]).
+    pub fn filter_memory(&self) -> WfFilterMemory {
+        WfFilterMemory {
+            filter: self.filter,
+            lpf_fc: self.lpf_fc,
+            lpf_cycles: self.lpf_cycles,
+            rrc_br: self.rrc_br,
+            rrc_alpha: self.rrc_alpha,
+        }
+    }
+
+    /// Highest Br of the RRC filter row (P-14): Fd/2 on a real record, 0.8·Fd on an I/Q one
+    /// (`sa_analysis::phaseplane::MAX_BR_IQ`, as the RRC op accepts).
+    fn rrc_br_max(&self) -> f64 {
+        let m = if self.kind == SignalKind::Complex {
+            sa_analysis::phaseplane::MAX_BR_IQ * self.sr
+        } else {
+            self.sr / 2.0
+        };
+        m.max(1.0)
+    }
+
+    /// The RRC row's fold warning ([`sa_analysis::ops::rrc_fold_warning`]) for its Br and α.
+    fn rrc_fold_warning(&self) -> Option<String> {
+        sa_analysis::ops::rrc_fold_warning(self.sr, self.rrc_br, self.rrc_alpha)
+    }
+
+    /// Take remembered filter row values, clamped to this signal's ranges (a value of a
+    /// faster record above Fd/2 — 0.8·Fd for the RRC's Br on I/Q — is lowered); non-finite
+    /// values are ignored.
+    pub fn apply_filter_memory(&mut self, m: &WfFilterMemory) {
+        let sr = self.sr;
+        self.filter = m.filter;
+        if m.lpf_fc.is_finite() && m.lpf_fc > 0.0 {
+            self.lpf_fc = m.lpf_fc.clamp(1.0, (sr / 2.0 * 0.98).max(1.0));
+        }
+        self.lpf_cycles = m.lpf_cycles.clamp(1, sa_dsp::iir::MAX_CYCLES);
+        if m.rrc_br.is_finite() && m.rrc_br > 0.0 {
+            self.rrc_br = m.rrc_br.clamp(1.0, self.rrc_br_max());
+        }
+        if m.rrc_alpha.is_finite() {
+            self.rrc_alpha = m.rrc_alpha.clamp(0.05, 1.0);
+        }
+    }
+
+    /// First frame: start with the remembered filter row (U-32), unless a session gave it.
+    fn take_remembered_filter(&mut self, ctx: &egui::Context) {
+        if std::mem::replace(&mut self.filter_seen, true) {
+            return;
+        }
+        if let Some(m) = remembered_wf_filter(ctx) {
+            self.apply_filter_memory(&m);
+        }
+    }
+
+    /// First frame: start with the remembered `Sum` state (W-10, GitHub #42), unless a
+    /// session or the screenshot mode gave one. Signal mode only (an ACF has no `Sum`).
+    fn take_remembered_sum(&mut self, ctx: &egui::Context) {
+        if std::mem::replace(&mut self.sum_seen, true) {
+            return;
+        }
+        if self.mode == WaveMode::Signal {
+            self.sum = remembered_wf_sum(ctx);
+        }
     }
 
     /// The filter switch `<==` / `==>` (U-24): LPF ⇄ RRC. A click on the `LPF` / `RRC`
@@ -668,16 +884,41 @@ impl WaveView {
             .retain(|(k, _)| keep.is_some_and(|(s, e)| *k == s || *k == e));
     }
 
-    /// Identity of the shown correlation (U-23): the lag signal's samples in the ACF window,
-    /// the CCF overlay's values in WF (0 without one).
-    fn curve_key(&self, signal: &Signal) -> usize {
+    /// Buffer of the shown correlation (U-23): the lag signal's samples in the ACF window, the
+    /// CCF overlay's values in WF (0 without one); address and length.
+    fn curve_ident(&self, signal: &Signal) -> (usize, usize) {
         match self.mode {
             WaveMode::Lag => match &signal.samples {
-                Samples::Real(v) => v.as_ptr() as usize,
-                Samples::Complex(v) => v.as_ptr() as usize,
+                Samples::Real(v) => (v.as_ptr() as usize, v.len()),
+                Samples::Complex(v) => (v.as_ptr() as usize, v.len()),
             },
-            WaveMode::Signal => self.ccf.as_ref().map_or(0, |c| c.values.as_ptr() as usize),
+            WaveMode::Signal => self
+                .ccf
+                .as_ref()
+                .map_or((0, 0), |c| (c.values.as_ptr() as usize, c.values.len())),
         }
+    }
+
+    /// Key of the shown correlation curve (U-23, V-15): its generation, counted up by
+    /// [`Self::check_curve`] / [`Self::set_ccf`].
+    fn curve_key(&mut self, signal: &Signal) -> usize {
+        let id = self.curve_ident(signal);
+        if self.curve_seen != Some(id) {
+            if self.curve_seen.is_some() {
+                self.curve_gen += 1;
+            }
+            self.curve_seen = Some(id);
+        }
+        self.curve_gen
+    }
+
+    /// Set or clear the CCF overlay (W-7): a new curve generation (U-23 refinements of the
+    /// old one are dropped on the next frame).
+    pub fn set_ccf(&mut self, c: Option<CcfOverlay>) {
+        self.ccf = c;
+        self.curve_gen += 1;
+        self.curve_seen = None;
+        self.reset_ccf_zoom();
     }
 
     /// Drop the refinements when the curve they were measured on is gone (a new / cleared
@@ -805,13 +1046,20 @@ impl WaveView {
     /// Switch to the VMW mode (spec §4.6): the line time is the Δt of the V markers (the last
     /// dT measured in WF), the raster starts at the first V marker.
     pub fn open_vmw(&mut self, signal: &Signal, sel: &Selection) {
+        self.open_vmw_with(signal, sel, None);
+    }
+
+    /// [`WaveView::open_vmw`] with the line time `ts` (s) instead of the markers' Δt: VMW
+    /// opened from the ACF window of this signal (V-9) takes the ACF's refined lag.
+    pub fn open_vmw_with(&mut self, signal: &Signal, sel: &Selection, ts: Option<f64>) {
         if self.mode != WaveMode::Signal {
             return;
         }
         // The refined Δt of a peak snap (U-23), else the markers' samples.
         self.check_curve(signal);
         self.prune_refined(sel);
-        let t = self.marker_dt(sel);
+        let explicit = ts.filter(|t| t.is_finite() && *t > 0.0);
+        let t = explicit.or(self.marker_dt(sel));
         let start = sel.time.map(|(a, _)| self.marker_pos(a) / self.sr);
         let comp = self.primary();
         match &mut self.vmw {
@@ -819,7 +1067,8 @@ impl WaveView {
             // the component selection (no copy of the record on the UI thread).
             Some(v) => {
                 v.set_source(signal, comp);
-                v.retarget(t, start);
+                // An explicit TS (the ACF's lag) switches As time off: it is not N × dT.
+                v.retarget(t, start, explicit.is_some());
             }
             None => {
                 self.vmw = Some(VmwPanel::new(
@@ -849,9 +1098,38 @@ impl WaveView {
         (self.kind == SignalKind::Complex).then_some(if self.show_mag { "|z|" } else { "I" })
     }
 
+    /// TS for the VMW of the ACF's source (V-9): the refined Δlag of the V markers (U-23),
+    /// else the strongest peak's refined lag; `None` outside the ACF window or without either.
+    pub fn acf_vmw_period(&self, sel: &Selection) -> Option<f64> {
+        if self.mode != WaveMode::Lag {
+            return None;
+        }
+        self.marker_dt(sel)
+            .or_else(|| self.peaks.first().map(|p| p.lagf / self.sr))
+            .filter(|t| t.is_finite() && *t > 0.0)
+    }
+
+    /// The window is an ACF window (lag mode).
+    #[cfg(test)]
+    pub fn is_lag(&self) -> bool {
+        self.mode == WaveMode::Lag
+    }
+
+    /// The VMW panel, if it was opened (its row markers: Undo, V-12).
+    pub fn vmw_panel(&self) -> Option<&VmwPanel> {
+        self.vmw.as_ref()
+    }
+
     /// The VMW state (screenshot mode).
     pub fn vmw_mut(&mut self) -> Option<&mut VmwPanel> {
         self.vmw.as_mut()
+    }
+
+    /// Switch between the VMW and the WaveForm mode as `- VMW -` / `WaveForm` do, keeping the
+    /// panel (tests).
+    #[cfg(test)]
+    pub fn set_vmw_mode(&mut self, on: bool) {
+        self.vmw_mode = on && self.vmw.is_some();
     }
 
     /// `true` while the window shows the VMW mode (also: context help, X-1).
@@ -868,10 +1146,272 @@ impl WaveView {
 
     /// Markers of the histogram (for the demodulators, W-6).
     pub fn hist_markers(&self) -> Option<(f64, f64)> {
-        match self.hist.markers {
-            [Some(a), Some(b)] => Some((a.min(b), a.max(b))),
-            _ => None,
+        self.hist.pair()
+    }
+
+    /// The window's H markers as stored (Undo, U-25): Sum's / the phase detector's pair.
+    pub fn h_markers(&self) -> [Option<f64>; 2] {
+        self.hist.markers
+    }
+
+    /// Set the H markers (Undo / Redo, U-25).
+    pub fn set_h_markers(&mut self, m: [Option<f64>; 2]) {
+        self.hist.set_markers(m);
+    }
+
+    /// Sub-sample refinements of the V markers `(sample, offset)` with the key of the
+    /// correlation curve they were measured on (Undo; U-23, V-15).
+    pub fn refinements(&self) -> (Option<usize>, &[(usize, f64)]) {
+        (self.refined_key, &self.refined)
+    }
+
+    /// Set the refinements (Undo / Redo) measured on the curve `key`: dropped when that is not
+    /// the curve of now (a CCF computed / cleared since, U-23: stale offsets must not feed
+    /// Info, the Δt or VMW); those of samples no marker is on are dropped on the next frame.
+    /// A step captured before the window's first frame (key `None`) loses its refinements on
+    /// Undo once the window has drawn — the safe side.
+    pub fn set_refinements(&mut self, key: Option<usize>, r: Vec<(usize, f64)>) {
+        self.refined = if key == self.refined_key {
+            r
+        } else {
+            Vec::new()
+        };
+    }
+
+    /// Value of the fixed (red) H marker (Undo, sessions; D-20, U-25).
+    pub fn h_fixed(&self) -> Option<f64> {
+        self.hist.fixed_value()
+    }
+
+    /// Fix the H marker at value `v`, or free it (Undo / Redo).
+    pub fn set_h_fixed(&mut self, v: Option<f64>) {
+        self.hist.set_fixed_value(v);
+    }
+
+    /// Double-click in the plot (U-2): this window's V and H markers off (U-25, U-27, U-28),
+    /// again: back on. A locked V marker (U-13) and a fixed H marker (D-20) come back
+    /// locked / fixed.
+    fn toggle_markers(&mut self, sel: &mut Selection) {
+        let shown = |sel: &Selection, h: &HistPanel| sel.time.is_some() || h.pair().is_some();
+        let before = shown(sel, &self.hist);
+        let locks = (
+            self.locked.map(|l| (l, self.locked_frac)),
+            self.hist.fixed_value(),
+        );
+        let mut local = Selection {
+            time: sel.time,
+            freq: self.hist.pair(),
+        };
+        crate::markers::toggle(&mut local, &mut self.h_stash);
+        sel.time = local.time;
+        self.hist.set_pair(local.freq);
+        let after = shown(sel, &self.hist);
+        match (before, after) {
+            (true, false) => {
+                // Hidden: the locks go with the markers.
+                self.lock_stash = locks;
+                self.locked = None;
+                self.locked_frac = f64::NAN;
+            }
+            (false, true) => {
+                let (v, h) = std::mem::take(&mut self.lock_stash);
+                if let Some((l, frac)) = v
+                    && sel.time.is_some_and(|(s, e)| s == l || e == l)
+                {
+                    self.locked = Some(l);
+                    self.locked_frac = frac;
+                }
+                if h.is_some() {
+                    self.hist.set_fixed_value(h);
+                }
+            }
+            _ => {}
         }
+        // V-16: nothing was shown — the VMW row markers hidden with them (or alone) come back
+        // too (one hidden set per window, also when shown in the WaveForm mode).
+        if !before && let Some(v) = self.vmw.as_mut() {
+            v.show_markers();
+        }
+    }
+
+    /// U-2 / U-13 / V-16: hidden markers brought back by Undo (not by a double-click) take
+    /// their lock back — the selection is again the hidden one and the locked sample is one
+    /// of its markers. Without this the lock was lost for good: the next hide stashed "no
+    /// lock".
+    fn restore_lock_after_undo(&mut self, sel: &Selection) {
+        if self.locked.is_some() || sel.time.is_none() {
+            return;
+        }
+        let Some((l, frac)) = self.lock_stash.0 else {
+            return;
+        };
+        if self.h_stash.is_some_and(|s| s.time == sel.time)
+            && sel.time.is_some_and(|(s, e)| s == l || e == l)
+        {
+            self.locked = Some(l);
+            self.locked_frac = frac;
+            self.lock_stash.0 = None;
+        }
+    }
+
+    /// New markers (a drag in the WaveForm mode): a double-click no longer brings back the
+    /// hidden ones — the V / H markers nor the VMW row markers hidden with them (V-16).
+    fn drop_hidden(&mut self) {
+        self.h_stash = None;
+        self.lock_stash = (None, None);
+        if let Some(v) = self.vmw.as_mut() {
+            v.drop_hidden();
+        }
+    }
+
+    /// Double-click in the VMW raster (V-16): this window's markers off — the V markers, the
+    /// window's H pair (not drawn in VMW, it is the same window) and the VMW row markers
+    /// (V-12) — again: back on, as [`Self::toggle_markers`] (a locked V marker comes back
+    /// locked). Only what was shown is hidden, so a later double-click brings back exactly
+    /// that; one frame's change, so one Undo step.
+    fn toggle_vmw_markers(&mut self, sel: &mut Selection) {
+        let rows = self.vmw.as_ref().and_then(VmwPanel::row_markers).is_some();
+        let wf = sel.time.is_some() || self.hist.pair().is_some();
+        if wf || rows {
+            // Rows only: markers the WF mode hid stay hidden (the next double-click brings
+            // them back with the rows).
+            if wf {
+                self.toggle_markers(sel);
+            }
+            if let Some(v) = self.vmw.as_mut() {
+                v.hide_markers();
+            }
+        } else {
+            self.toggle_markers(sel);
+            if let Some(v) = self.vmw.as_mut() {
+                v.show_markers();
+            }
+        }
+    }
+
+    /// Screen positions of the V and H markers for the edge bands (U-5, U-25) and the x of
+    /// the locked V marker (its red edge mark off screen).
+    fn line_pos(
+        &self,
+        sel: &Selection,
+        ym: YMap,
+        x_of: &impl Fn(f64) -> f32,
+    ) -> (LinePos, Option<f32>) {
+        let lines = LinePos {
+            v: sel.time.map(|(s, e)| (x_of(s as f64), x_of(e as f64))),
+            h: self.hist.pair().map(|(lo, hi)| (ym.y(lo), ym.y(hi))),
+        };
+        let fixed_x = self.locked.map(|l| marker_x(ym.rect, x_of(l as f64), true));
+        (lines, fixed_x)
+    }
+
+    /// Value at screen `y`, clamped to the plot (the H markers stay where they can be seen).
+    fn h_value(ym: YMap, y: f32) -> f64 {
+        ym.v(y.clamp(ym.rect.top(), ym.rect.bottom()))
+    }
+
+    /// Range a pair moved as a whole stays in: the visible values, widened to the pair.
+    fn h_full(&self, ym: YMap) -> (f64, f64) {
+        let (lo, hi) = (
+            Self::h_value(ym, ym.rect.bottom()),
+            Self::h_value(ym, ym.rect.top()),
+        );
+        match self.hist.pair() {
+            Some((a, b)) => (lo.min(a), hi.max(b)),
+            None => (lo, hi),
+        }
+    }
+
+    /// Mouse handling of the H markers of every WF (U-25, U-27, U-28), as the sonogram's:
+    /// right click on a ▶ triangle fixes / frees it (D-20); Shift + left-drag or right-drag in
+    /// the plot → a new pair; a left drag on the Y scale, or in the left / right band on a triangle or
+    /// between the two (the sonogram's [`crate::sonogram_view::edge_zone`]) → that marker /
+    /// both / a new pair (U-5). A fixed marker anchors every H drag. The rectangle drag is
+    /// started with the V markers in [`Self::canvas`]. `true`: the pointer action is the H
+    /// markers'.
+    fn h_input(
+        &mut self,
+        ui: &egui::Ui,
+        resp: &egui::Response,
+        yresp: Option<&egui::Response>,
+        ym: YMap,
+        sel: &Selection,
+        x_of: &impl Fn(f64) -> f32,
+    ) -> bool {
+        if self.h_drag.is_some() && !ui.input(|i| i.pointer.any_down() || i.pointer.any_released())
+        {
+            self.h_drag = None;
+        }
+        if resp.secondary_clicked()
+            && let Some(pp) = resp.interact_pointer_pos()
+            && self.hist.toggle_fixed_at(ym, pp)
+        {
+            return true;
+        }
+        let (lines, fixed_x) = self.line_pos(sel, ym, x_of);
+        let (press, shift, command) = ui.input(|i| {
+            (
+                i.pointer.press_origin(),
+                i.modifiers.shift,
+                i.modifiers.command,
+            )
+        });
+        let anchor = self.hist.fixed_value();
+        let local = Selection {
+            time: None,
+            freq: self.hist.pair(),
+        };
+        let full = self.h_full(ym);
+        // A press on the fixed marker itself (its ▶ triangle, its place on the Hz scale) does
+        // nothing, as in Sum (D-20): the drag is swallowed ([`MDrag::Pan`] moves no marker).
+        let on_scale = |p: Pos2| match anchor {
+            Some(a) if (ym.y(a) - p.y).abs() <= h_pick(ym.rect, p) => MDrag::Pan,
+            Some(a) => MDrag::H(a),
+            None => crate::markers::begin_scale(
+                &local,
+                Zone::FreqAxis,
+                crate::markers::scale_hit(lines.h, p.y, h_pick(ym.rect, p)),
+                0,
+                Self::h_value(ym, p.y),
+                0,
+                full,
+            ),
+        };
+        let started = if resp.drag_started_by(PointerButton::Secondary)
+            || (shift && resp.drag_started_by(PointerButton::Primary))
+        {
+            press
+                .or(resp.interact_pointer_pos())
+                .map(|p| MDrag::H(anchor.unwrap_or(Self::h_value(ym, p.y))))
+        } else if let Some(r) = yresp.filter(|r| r.drag_started_by(PointerButton::Primary)) {
+            press.or(r.interact_pointer_pos()).map(on_scale)
+        } else if resp.drag_started_by(PointerButton::Primary) && !command {
+            press.or(resp.interact_pointer_pos()).and_then(|p| {
+                (crate::sonogram_view::edge_zone(ym.rect, p, &lines, fixed_x, wf_tris())
+                    == Some(Zone::FreqAxis))
+                .then(|| on_scale(p))
+            })
+        } else {
+            None
+        };
+        if let Some(d) = started {
+            self.h_drag = Some(d);
+            // New markers: a double-click no longer brings back the old ones.
+            self.drop_hidden();
+        }
+        let Some(d @ (MDrag::H(_) | MDrag::MoveH { .. } | MDrag::Pan)) = self.h_drag else {
+            return false;
+        };
+        let dragging = resp.dragged() || yresp.is_some_and(egui::Response::dragged);
+        if dragging && let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+            let out = crate::markers::update_moved(d, local, 0, Self::h_value(ym, p.y), None);
+            self.hist.set_pair(out.freq);
+            ui.ctx().request_repaint();
+        }
+        if resp.drag_stopped() || yresp.is_some_and(egui::Response::drag_stopped) {
+            self.h_drag = None;
+        }
+        true
     }
 
     /// Grid size found by Count freqs.
@@ -882,6 +1422,7 @@ impl WaveView {
     /// Screenshot mode: show the histogram with markers and run Count freqs.
     pub fn startup_hist(&mut self, signal: &Signal, sel: &Selection, lo: f64, hi: f64) {
         self.sum = true;
+        self.sum_seen = true;
         self.hist.markers = [Some(lo), Some(hi)];
         let r = sel.time_clamped(self.len).unwrap_or((0, self.len));
         self.hist.start_count(signal, r, self.primary());
@@ -1049,21 +1590,51 @@ impl WaveView {
         signal: &Signal,
     ) -> Vec<ViewAction> {
         self.poll();
+        self.take_remembered_filter(ui.ctx());
+        self.take_remembered_sum(ui.ctx());
         self.check_curve(signal);
         self.prune_refined(sel);
+        self.restore_lock_after_undo(sel);
         let mut actions = Vec::new();
         let dt = self.marker_dt(sel);
+        // `As time`: the refined Δt of a peak snap (U-23); the V markers are drawn and moved
+        // in the raster too (V-7).
+        let marks = VmwMarkers {
+            span: self.marker_span(sel),
+            samples: sel.time_clamped(self.len),
+            locked: self.locked,
+        };
         if self.vmw_mode
             && let Some(v) = self.vmw.as_mut()
         {
-            // `As time`: the refined Δt of a peak snap (U-23).
-            if v.ui(ui, dt, self.info).back {
+            v.set_hz_units(self.hz_scale);
+            // V-16: As time stays on while the V markers are hidden (not once dropped).
+            v.set_v_hidden(self.h_stash.is_some_and(|s| s.time.is_some()));
+            let out = v.ui(ui, dt, marks, self.info);
+            if let Some(i) = out.info {
+                self.info = i;
+            }
+            self.apply_vmw_markers(sel, &out);
+            if out.new_markers {
+                // New markers: a double-click no longer brings back the old ones.
+                self.drop_hidden();
+            }
+            if out.toggle_markers {
+                self.toggle_vmw_markers(sel);
+            }
+            if out.back {
                 self.vmw_mode = false;
+            }
+            if out.multitone {
+                actions.push(ViewAction::Multitone);
             }
             return actions;
         }
         self.vmw_mode = false;
         self.top_toolbar(ui, sel, signal);
+        if let Some(t) = self.vmw_request.take() {
+            actions.push(ViewAction::VmwPeriod(t));
+        }
         let low_h = 26.0;
         let side = if self.mode == WaveMode::Lag && self.show_peaks && !self.peaks.is_empty() {
             300.0
@@ -1086,6 +1657,31 @@ impl WaveView {
         actions
     }
 
+    /// The V markers moved in the VMW raster (V-7) become the document's; V-15: a ▼ snapped
+    /// to a raster edge sits between samples (dT = TS exactly): its fraction is kept as the
+    /// marker's refinement (U-23); a marker on its sample (a hand move, a new pair, the
+    /// pointer's marker of a locked drag) loses any refinement that sample had.
+    fn apply_vmw_markers(&mut self, sel: &mut Selection, out: &crate::vmw_view::VmwOut) {
+        let Some((a, b)) = out.markers else {
+            return;
+        };
+        *sel = sel.with_time(a, b);
+        self.prune_refined(sel);
+        if let Some((pa, pb)) = out.marker_pos {
+            // Both on one sample (the pointer's marker rounded onto the locked one): the
+            // first (the moved / locked marker's position) decides.
+            let n = if a == b { 1 } else { 2 };
+            for (k, pos) in [(a, pa), (b, pb)].into_iter().take(n) {
+                let off = pos - k as f64;
+                if off.is_finite() && off.abs() > 1e-9 && off.abs() <= 0.5 + 1e-9 {
+                    self.set_refined(k, off);
+                } else {
+                    self.refined.retain(|(j, _)| *j != k);
+                }
+            }
+        }
+    }
+
     /// Set the active filter of the top toolbar (U-24, tests).
     #[cfg(test)]
     pub fn set_filter(&mut self, f: WfFilter) {
@@ -1104,7 +1700,30 @@ impl WaveView {
                     ))
                     .weak(),
                 );
-                ui.add_space(ui.available_width() - 60.0);
+                let ts = self.acf_vmw_period(sel);
+                // A VMW line needs more than 8 samples (as TS everywhere).
+                let ok = ts.filter(|t| t * sr > 8.0);
+                ui.add_space((ui.available_width() - 150.0).max(0.0));
+                let r = ui
+                    .add_enabled(
+                        ok.is_some(),
+                        egui::Button::new(RichText::new("- VMW -").color(Color32::WHITE))
+                            .fill(Color32::from_rgb(60, 120, 210)),
+                    )
+                    .on_hover_text(
+                        "VMW raster of the signal this ACF was made from, TS = the refined \
+                         Δlag of the V markers (else the strongest peak's lag)",
+                    )
+                    .on_disabled_hover_text(if ts.is_some() {
+                        "The lag between the V markers is 8 samples or less: too short for a \
+                         VMW line"
+                    } else {
+                        "Set the V markers on a peak first"
+                    });
+                crate::tour::anchor(ui, "tool:ACF VMW", r.rect);
+                if r.clicked() {
+                    self.vmw_request = ok;
+                }
                 ui.checkbox(&mut self.info, "Info");
                 return;
             }
@@ -1114,6 +1733,7 @@ impl WaveView {
             // the caption "switches"; a selection is less surprising). In RRC mode the value
             // combo is the RRC's Br.
             let rrc = self.filter == WfFilter::Rrc;
+            let remembered = self.filter_memory();
             let caption = |ui: &mut egui::Ui, text: &str, active: bool, tip: &str| {
                 let t = RichText::new(text).strong();
                 let t = if active { t } else { t.weak() };
@@ -1136,6 +1756,7 @@ impl WaveView {
                 select = Some(WfFilter::Lpf);
             }
             let mut value = if rrc { self.rrc_br } else { self.lpf_fc };
+            let rrc_max = self.rrc_br_max();
             let (br, cycles) = (self.br, &mut self.lpf_cycles);
             // One editable combo: type + Enter, or pick from the list (SA's LPF box).
             let (ch, r) = ui_kit::edit_combo(
@@ -1145,7 +1766,7 @@ impl WaveView {
                 |v| trim_num(v, 3),
                 54.0,
                 |ui, v| {
-                    if br < sr / 2.0
+                    if br < if rrc { rrc_max } else { sr / 2.0 }
                         && ui
                             .selectable_label(
                                 false,
@@ -1157,7 +1778,8 @@ impl WaveView {
                         ui.close();
                     }
                     for f in LPF_LIST {
-                        if f < sr / 2.0 && ui.selectable_label(*v == f, trim_num(f, 0)).clicked() {
+                        let label = format!("Fr {}", trim_num(f, 0));
+                        if f < sr / 2.0 && ui.selectable_label(*v == f, label).clicked() {
                             *v = f;
                             ui.close();
                         }
@@ -1166,7 +1788,7 @@ impl WaveView {
                         ui.separator();
                         ui.horizontal(|ui| {
                             ui.label("cycles");
-                            ui.add(egui::DragValue::new(cycles).range(1..=sa_dsp::iir::MAX_CYCLES))
+                            ui.add(crate::ui_kit::NumDrag::new(cycles).range(1..=sa_dsp::iir::MAX_CYCLES))
                                 .on_hover_text("Number of soft filtering passes (W-3)");
                         });
                     }
@@ -1175,14 +1797,15 @@ impl WaveView {
             if rrc {
                 r.on_hover_text(format!(
                     "RRC mode: Br of the RRC matched filter, Bd (type and press Enter, or pick \
-                     from the list; copied from Br when the window opens). ▶RRC below starts \
-                     the filter: zero-phase root-raised cosine, α {}, −3 dB at Br/2.",
+                     from the list; a new window starts with the last used value, else Br). \
+                     ▶RRC below starts the filter: zero-phase root-raised cosine, α {}, −3 dB at Br/2.",
                     trim_num(self.rrc_alpha, 2)
                 ));
             } else {
                 r.on_hover_text(format!(
                     "LPF cut-off, 1 Hz … Fd/2 (type and press Enter, or pick from the list; \
-                     copied from Br when the window opens). ▶LPF below starts the filter.\n\
+                     a new window starts with the last used value, else Br). ▶LPF below \
+                     starts the filter.\n\
                      {} cycle(s): {:.1} dB at 2 × cut-off (bilinear Butterworth, zero phase).",
                     self.lpf_cycles,
                     20.0 * sa_dsp::iir::lowpass_gain_digital(
@@ -1197,7 +1820,7 @@ impl WaveView {
             }
             if ch {
                 if rrc {
-                    self.rrc_br = value.clamp(1.0, (sr / 2.0).max(1.0));
+                    self.rrc_br = value.clamp(1.0, self.rrc_br_max());
                 } else {
                     self.lpf_fc = value.clamp(1.0, sr / 2.0 * 0.98);
                 }
@@ -1221,7 +1844,7 @@ impl WaveView {
             }
             ui.add_enabled_ui(rrc, |ui| {
                 ui.add(
-                    egui::DragValue::new(&mut self.rrc_alpha)
+                    crate::ui_kit::NumDrag::new(&mut self.rrc_alpha)
                         .range(0.05..=1.0)
                         .speed(0.01)
                         .fixed_decimals(2),
@@ -1232,10 +1855,19 @@ impl WaveView {
             })
             .response
             .on_disabled_hover_text("RRC roll-off α: switch the filter to RRC first (<==)");
+            // P-14: an RRC wider than the I/Q band folds: accepted, with a visible note.
+            if rrc && let Some(w) = self.rrc_fold_warning() {
+                ui.label(RichText::new("⚠ band > Fd").color(ui.visuals().warn_fg_color))
+                    .on_hover_text(w);
+            }
             if toggle {
                 self.toggle_filter();
             } else if let Some(f) = select {
                 self.filter = f;
+            }
+            // A changed value / type / α / cycles is the one new windows start with (U-32).
+            if self.filter_memory() != remembered {
+                remember_wf_filter(ui.ctx(), Some(self.filter_memory()));
             }
             // Quick frequency of the V fragment (W-5).
             let q = self.quick_text(sel, signal);
@@ -1263,8 +1895,13 @@ impl WaveView {
             }
             let r = ui.checkbox(&mut self.sum, "Sum").on_hover_text(
                 "Histogram of the visible part (W-8): yellow when the values are in Hz (phase \
-                 detector), green otherwise. Right-drag sets the H markers; popup → Count freqs",
+                 detector), green otherwise. Right-drag sets the H markers; popup → Count freqs. \
+                 New WaveForm windows open with the state last set here",
             );
+            if r.changed() {
+                // New WaveForm windows open with it (W-10, GitHub #42).
+                remember_wf_sum(ui.ctx(), self.sum);
+            }
             crate::tour::anchor(ui, "tool:Sum", r.rect);
             ui.checkbox(&mut self.info, "Info");
         });
@@ -1307,17 +1944,51 @@ impl WaveView {
                 x0: 0.0,
                 spp: (len.max(1) as f64 / w).max(1.0 / 64.0),
             });
-            if ui_kit::tool(ui, true, "◀▶", "Horizontal scale: stretch").clicked() {
-                self.view = Some(zoom_view(v, 0.5, w / 2.0, w, len.max(1)));
+            // As in SA the buttons keep the left edge of the view (an ACF's lag 0 and first
+            // peaks stay in sight); pinch / ⌘ + wheel zoom at the pointer (U-10).
+            if ui_kit::tool(
+                ui,
+                true,
+                "◀▶",
+                "Horizontal scale: stretch (from the left edge)",
+            )
+            .clicked()
+            {
+                self.view = Some(zoom_from_left(v, 0.5, w, len.max(1)));
             }
-            if ui_kit::tool(ui, true, "▶◀", "Horizontal scale: shrink").clicked() {
-                self.view = Some(zoom_view(v, 2.0, w / 2.0, w, len.max(1)));
+            if ui_kit::tool(
+                ui,
+                true,
+                "▶◀",
+                "Horizontal scale: shrink (from the left edge)",
+            )
+            .clicked()
+            {
+                self.view = Some(zoom_from_left(v, 2.0, w, len.max(1)));
             }
-            if ui_kit::tool(ui, true, "▲▼", "Vertical scale: stretch").clicked() {
-                self.vzoom = (self.vzoom * 2.0).min(1e6);
+            // With a CCF overlay the vertical scale is the CCF's (U-29, issue #21).
+            let ccf = self.ccf.is_some();
+            let (up, down) = if ccf {
+                (
+                    "CCF vertical scale: stretch (the pink trace; the signal keeps its scale)",
+                    "CCF vertical scale: shrink (the pink trace; the signal keeps its scale)",
+                )
+            } else {
+                ("Vertical scale: stretch", "Vertical scale: shrink")
+            };
+            if ui_kit::tool(ui, true, "▲▼", up).clicked() {
+                if ccf {
+                    self.ccf_zoom_by(2.0, None);
+                } else {
+                    self.vzoom = (self.vzoom * 2.0).min(1e6);
+                }
             }
-            if ui_kit::tool(ui, true, "▼▲", "Vertical scale: shrink").clicked() {
-                self.vzoom = (self.vzoom / 2.0).max(1e-3);
+            if ui_kit::tool(ui, true, "▼▲", down).clicked() {
+                if ccf {
+                    self.ccf_zoom_by(0.5, None);
+                } else {
+                    self.vzoom = (self.vzoom / 2.0).max(1e-3);
+                }
             }
             let zin = sel.time_clamped(len).is_some_and(|(a, b)| b > a);
             if ui_kit::tool(
@@ -1379,6 +2050,7 @@ impl WaveView {
             ui.add_space(4.0);
             if self.mode == WaveMode::Signal {
                 // The active filter of the top toolbar (U-24).
+                let n = actions.len();
                 op_tool(
                     ui,
                     &self.filter_op(),
@@ -1387,18 +2059,21 @@ impl WaveView {
                     self.run_label(),
                     actions,
                 );
+                // The values run are the last used ones (U-32), also when copied from Br.
+                if actions.len() > n {
+                    remember_wf_filter(ui.ctx(), Some(self.filter_memory()));
+                }
                 // The old `<==`: raise the signal before the WF processing chain (U-24, #18).
-                if crate::sa_icons::icon_button(
-                    ui,
-                    crate::sa_icons::Icon::Back,
-                    "Back to the signal before the filter: raise the window of the signal before \
-                     the WF processing (LPF / RRC / HPF / Copy) — every filter here made a new \
-                     window",
-                    Ok(()),
-                )
-                .clicked()
+                // With a CCF overlay the first press only clears it (U-29, issue #21).
+                let tip = self.back_tip();
+                if crate::sa_icons::icon_button(ui, crate::sa_icons::Icon::Back, tip, Ok(()))
+                    .clicked()
                 {
-                    self.back = true;
+                    if self.ccf.is_some() {
+                        self.clear_ccf();
+                    } else {
+                        self.back = true;
+                    }
                 }
                 if ui_kit::tool(ui, true, "■", "Stop the current process").clicked() {
                     actions.push(ViewAction::StopJobs);
@@ -1422,7 +2097,7 @@ impl WaveView {
                     true,
                     "FSK dem",
                     "Send the V fragment (whole signal without V markers) to the FSK-2 / MFSK \
-                     demodulator (W-6); levels from Count freqs (else 2), the Sum H markers \
+                     demodulator (W-6); levels from Count freqs (else 2), the window's H markers \
                      become its level markers. It works on the phase-detector output (Hz); an \
                      I/Q signal is not demodulated — the window offers the Phase detector",
                 )
@@ -1562,13 +2237,68 @@ impl WaveView {
         self.last_ticks = ticks;
     }
 
-    /// Fixed vertical range of the CCF overlay (W-7): ±1 (I/Q: 0…1) with a margin.
-    fn ccf_range(&self) -> (f64, f64) {
+    /// Full vertical range of the CCF overlay (W-7): ±1 (I/Q: 0…1) with a margin.
+    fn ccf_full_range(&self) -> (f64, f64) {
         if self.kind == SignalKind::Complex {
             (-0.05, 1.1)
         } else {
             (-1.1, 1.1)
         }
+    }
+
+    /// Shown vertical range of the CCF overlay: the full range zoomed by `ccf_zoom` about
+    /// `ccf_centre` (U-29).
+    fn ccf_range(&self) -> (f64, f64) {
+        let (lo, hi) = self.ccf_full_range();
+        let c = if self.ccf_centre.is_finite() {
+            self.ccf_centre
+        } else {
+            0.5 * (lo + hi)
+        };
+        let half = 0.5 * (hi - lo) / self.ccf_zoom;
+        (c - half, c + half)
+    }
+
+    /// Zoom the CCF overlay vertically by `factor` (> 1 stretches), keeping the CCF value
+    /// `at` where it is on the screen (`None`: the centre). 1…10⁴.
+    pub fn ccf_zoom_by(&mut self, factor: f64, at: Option<f64>) {
+        if !(factor.is_finite() && factor > 0.0) {
+            return;
+        }
+        let (lo, hi) = self.ccf_range();
+        let c = 0.5 * (lo + hi);
+        let z = (self.ccf_zoom * factor).clamp(1.0, 1e4);
+        if z == 1.0 {
+            self.reset_ccf_zoom();
+            return;
+        }
+        let a = at.filter(|a| a.is_finite()).unwrap_or(c);
+        self.ccf_centre = a - (a - c) * self.ccf_zoom / z;
+        self.ccf_zoom = z;
+    }
+
+    /// Tooltip of the back icon: while a CCF is shown its first press clears it (U-29).
+    fn back_tip(&self) -> &'static str {
+        if self.ccf.is_some() {
+            "Clear the CCF (the pink trace); the next press goes back to the signal before the \
+             filter"
+        } else {
+            "Back to the signal before the filter: raise the window of the signal before the WF \
+             processing (LPF / RRC / HPF / Copy) — every filter here made a new window"
+        }
+    }
+
+    /// The CCF overlay back to its full range ±1 (I/Q 0…1) (U-29).
+    pub fn reset_ccf_zoom(&mut self) {
+        self.ccf_zoom = 1.0;
+        self.ccf_centre = f64::NAN;
+    }
+
+    /// Clear the CCF overlay (popup `Clear CCF`, or the back icon while it is shown, U-29):
+    /// its peak refinements (U-23) go with it.
+    pub fn clear_ccf(&mut self) {
+        self.set_ccf(None);
+        self.refined.clear();
     }
 
     /// Width of the plot in the last frame (zoom buttons).
@@ -1592,7 +2322,11 @@ impl WaveView {
         let w = f64::from(rect.width()).max(1.0);
         self.visible_px = w;
         let len = self.len.max(1);
-        // Horizontal view.
+        // Horizontal view. Still the full view of the last frame (not zoomed or panned since):
+        // fit again, the plot's width may have changed.
+        if self.view.is_some() && self.view == self.fit_view {
+            self.view = None;
+        }
         if let Some((a, b)) = self.pending_span.take() {
             let spp = ((b - a) / w).max(1.0 / 64.0);
             self.view = Some(clamp_view(HView { x0: a, spp }, w, len));
@@ -1647,11 +2381,13 @@ impl WaveView {
                 Sense::click_and_drag(),
             )
         });
+        // The Y scale works the H markers (U-25, U-27, U-28), as the sonogram's frequency
+        // scale.
         let yresp = yaxis.map(|a| {
             ui.interact(
                 a,
                 egui::Id::unique(("wf_yscale", self.salt)),
-                Sense::click(),
+                Sense::click_and_drag(),
             )
         });
         let on_scale =
@@ -1717,7 +2453,16 @@ impl WaveView {
                 }
             }
             if wheel.zoom_y != 1.0 {
-                self.vzoom = (self.vzoom * wheel.zoom_y).clamp(1e-3, 1e6);
+                if self.ccf.is_some() {
+                    // The CCF's vertical scale (U-29), at the pointer's CCF value.
+                    let (lo, hi) = self.ccf_range();
+                    let at = ui.input(|i| i.pointer.hover_pos()).map(|p| {
+                        lo + f64::from((rect.bottom() - p.y) / rect.height().max(1.0)) * (hi - lo)
+                    });
+                    self.ccf_zoom_by(wheel.zoom_y, at);
+                } else {
+                    self.vzoom = (self.vzoom * wheel.zoom_y).clamp(1e-3, 1e6);
+                }
             }
         }
         self.follow_markers(ui.ctx(), sel);
@@ -1757,15 +2502,14 @@ impl WaveView {
                 [Pos2::new(rect.left(), y0), Pos2::new(rect.right(), y0)],
                 Stroke::new(1.0, Color32::from_gray(110)),
             );
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(rect.left(), y0 - 5.0),
-                    Pos2::new(rect.left() + 8.0, y0),
-                    Pos2::new(rect.left(), y0 + 5.0),
-                ],
+            marker_tri::draw_marker_triangle(
+                &p,
+                Pos2::new(rect.left(), y0),
+                TriDir::Right,
+                marker_tri::marker(),
                 MARK_TRI,
-                Stroke::NONE,
-            ));
+                Color32::BLACK,
+            );
         }
         // CCF fragment (yellow, W-7).
         if let Some(c) = &self.ccf {
@@ -1896,11 +2640,13 @@ impl WaveView {
             self.hist.ensure(signal, self.visible, self.primary());
             self.hist
                 .draw(&p, ym, if self.hz_scale { HIST_HZ } else { HIST });
-        } else if self.hz_scale && self.mode == WaveMode::Signal {
-            // After the phase detector the H markers measure frequencies (spec §4.3).
+        } else {
+            // Every WF has the H markers (U-28): frequencies after the phase detector (spec
+            // §4.3), correlation levels in the ACF (U-27), the signal's values otherwise.
             self.hist.draw_markers(&p, ym);
         }
         self.last_canvas = rect;
+        self.last_ym = Some(ym);
         // ACF peaks (lag mode).
         if self.mode == WaveMode::Lag {
             for (k, pk) in self.peaks.iter().take(3).enumerate() {
@@ -1920,6 +2666,16 @@ impl WaveView {
         if let Some(l) = self.locked
             && !sel.time.is_some_and(|(s, e)| s == l || e == l)
         {
+            // Hidden again by Redo (V-16, U-2): the lock goes with the hidden markers, so the
+            // next double-click brings them back locked.
+            if sel.time.is_none()
+                && self
+                    .h_stash
+                    .and_then(|s| s.time)
+                    .is_some_and(|(s, e)| s == l || e == l)
+            {
+                self.lock_stash.0 = Some((l, self.locked_frac));
+            }
             self.locked = None;
         }
         // V markers: lines with ▼ triangles at the top (red when locked).
@@ -1938,15 +2694,14 @@ impl WaveView {
                     [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
                     Stroke::new(1.0, if lk { LOCKED } else { MARKER }),
                 );
-                p.add(egui::Shape::convex_polygon(
-                    vec![
-                        Pos2::new(x - 6.0, rect.top()),
-                        Pos2::new(x + 6.0, rect.top()),
-                        Pos2::new(x, rect.top() + 9.0),
-                    ],
+                marker_tri::draw_marker_triangle(
+                    &p,
+                    Pos2::new(x, rect.top()),
+                    TriDir::Down,
+                    marker_tri::wf_marker(),
                     if lk { LOCKED } else { MARK_TRI },
-                    Stroke::NONE,
-                ));
+                    Color32::BLACK,
+                );
             }
         }
         // Scales (U-21), painted over the strips around the plot.
@@ -1963,11 +2718,9 @@ impl WaveView {
             .or_else(|| tr.and_then(egui::Response::interact_pointer_pos))
             .or(resp.hover_pos())
             .or_else(|| tr.and_then(egui::Response::hover_pos));
-        let hist_took = (self.sum || self.hz_scale)
-            && self.mode == WaveMode::Signal
-            && self.hist.interact(ui, &resp, ym);
+        let hist_took = self.h_input(ui, &resp, yresp.as_ref(), ym, sel, &x_of);
         let locked = self.locked;
-        let near_marker = |x: f32| -> Option<usize> {
+        let near_marker = |x: f32, pick: f32| -> Option<usize> {
             sel.time.and_then(|(s, e)| {
                 [s, e]
                     .into_iter()
@@ -1977,7 +2730,7 @@ impl WaveView {
                             (marker_x(rect, x_of(t as f64), locked == Some(t)) - x).abs(),
                         )
                     })
-                    .filter(|(_, d)| *d <= HIT)
+                    .filter(|(_, d)| *d <= pick)
                     .min_by(|a, b| a.1.total_cmp(&b.1))
                     .map(|(t, _)| t)
             })
@@ -1988,7 +2741,11 @@ impl WaveView {
         if !hist_took {
             if (resp.secondary_clicked() || tr.is_some_and(egui::Response::secondary_clicked))
                 && let Some(pp) = pointer
-                && let Some(t) = near_marker(pp.x)
+                && let Some(t) = near_marker(
+                    pp.x,
+                    // In the plot's band a ▼ triangle is hit over its whole width (U-34).
+                    v_pick(rect.contains(pp) && pp.y <= rect.top() + tri_band()),
+                )
             {
                 // Right click on a marker locks it (only one); again unlocks. Unlocked off
                 // screen, it returns to its place on the screen (U-13).
@@ -2026,15 +2783,22 @@ impl WaveView {
             {
                 let at = s_of(pp.x);
                 // New markers: a double-click no longer brings back the old ones.
-                self.marker_stash = None;
+                self.drop_hidden();
                 let one = |fixed| Drag { fixed, both: None };
                 // As in SA a marker is grabbed only by its ▼ triangle (U-13): the top band of
                 // the triangles is a time scale (U-5) — on a triangle that marker moves,
                 // between them both; elsewhere (also on a marker line below the band) a drag
                 // sets a new pair. A locked marker stays put, as everywhere.
                 // The X scale under the plot works the same way (U-21).
-                let in_band = scale_drag || pp.y <= rect.top() + TRI_BAND;
-                let on_tri = near_marker(pp.x).filter(|_| in_band);
+                let in_band = scale_drag || pp.y <= rect.top() + tri_band();
+                let on_tri = near_marker(pp.x, v_pick(!scale_drag)).filter(|_| in_band);
+                // In every WF (U-25, U-27, U-28) a press in the plot that does not
+                // grab the V markers (a triangle, between them in the band, the X scale) is the
+                // V × H rectangle, as in the sonogram; its V side is this drag.
+                let between = sel
+                    .time
+                    .is_some_and(|(s, e)| pp.x > x_of(s as f64) && pp.x < x_of(e as f64));
+                let rect_drag = !scale_drag && !(in_band && (on_tri.is_some() || between));
                 self.drag = match (sel.time, on_tri, self.locked) {
                     (Some(_), _, Some(l)) => Some(one(l)),
                     (Some((s, e)), Some(t), None) => Some(one(if t == s { e } else { s })),
@@ -2048,12 +2812,29 @@ impl WaveView {
                     }
                     _ => Some(one(at)),
                 };
-                // The moved markers leave their peaks (U-23): their refinements go.
+                // The moved markers leave their peaks (U-23): their refinements go (a
+                // rectangle: once it moves the V markers).
                 self.drag_to = None;
                 match self.drag {
+                    _ if rect_drag => {}
                     Some(Drag { fixed, both: None }) => self.refined.retain(|(k, _)| *k == fixed),
                     _ => self.refined.clear(),
                 }
+                self.h_drag = match self.drag {
+                    Some(Drag { fixed, both: None }) if rect_drag => {
+                        self.drop_hidden();
+                        Some(MDrag::Rect {
+                            s0: fixed,
+                            f0: self.hist.fixed_value().unwrap_or(Self::h_value(ym, pp.y)),
+                            orig: Selection {
+                                time: sel.time,
+                                freq: self.hist.pair(),
+                            },
+                            scale: None,
+                        })
+                    }
+                    _ => None,
+                };
             }
             if (resp.dragged_by(PointerButton::Primary)
                 || tr.is_some_and(|r| r.dragged_by(PointerButton::Primary)))
@@ -2078,10 +2859,41 @@ impl WaveView {
                         );
                         sel.with_time(a.round() as usize, b.round() as usize)
                     }
-                    None => {
-                        self.drag_to = Some(to);
-                        sel.with_time(d.fixed, to)
-                    }
+                    None => match self.h_drag {
+                        // The V × H rectangle (U-25): an axis moved ≤ MIN_RECT_PX keeps its
+                        // markers.
+                        Some(r @ MDrag::Rect { orig, .. }) => {
+                            let moved = ui
+                                .input(|i| i.pointer.press_origin())
+                                .map(|o| (pp.x - o.x, pp.y - o.y));
+                            let local = Selection {
+                                time: sel.time,
+                                freq: self.hist.pair(),
+                            };
+                            let out = crate::markers::update_moved(
+                                r,
+                                local,
+                                to,
+                                Self::h_value(ym, pp.y),
+                                moved,
+                            );
+                            self.hist.set_pair(out.freq);
+                            if out.time != orig.time {
+                                self.drag_to = Some(to);
+                                self.refined.retain(|(k, _)| *k == d.fixed);
+                            } else {
+                                self.drag_to = None;
+                            }
+                            Selection {
+                                time: out.time,
+                                ..*sel
+                            }
+                        }
+                        _ => {
+                            self.drag_to = Some(to);
+                            sel.with_time(d.fixed, to)
+                        }
+                    },
                 };
                 ui.ctx().request_repaint();
             }
@@ -2103,15 +2915,29 @@ impl WaveView {
                 }
                 self.drag = None;
                 self.drag_to = None;
+                self.h_drag = None;
             }
         }
         if let Some((a, b)) = unlocked_to {
             *sel = sel.with_time(a, b);
         }
-        // Double-click in the plot: this window's V markers off, again: back on (U-2). The
-        // H markers (not shown here) stay.
+        // Double-click in the plot: this window's V and H markers off, again: back on (U-2,
+        // as the sonogram's; U-25, U-28).
         if resp.double_clicked() {
-            crate::markers::toggle_pair(&mut sel.time, &mut self.marker_stash);
+            // On a CCF label at the right edge of a zoomed CCF: the CCF back to ±1 (U-29);
+            // otherwise (also at ±1) the markers as everywhere.
+            let on_ccf_scale = self.ccf.is_some()
+                && self.ccf_zoom != 1.0
+                && resp.interact_pointer_pos().is_some_and(|p| {
+                    self.last_labels[2]
+                        .iter()
+                        .any(|r| r.expand(3.0).contains(p))
+                });
+            if on_ccf_scale {
+                self.reset_ccf_zoom();
+            } else {
+                self.toggle_markers(sel);
+            }
         }
         if let Some(pp) = resp.hover_pos() {
             let i = s_of(pp.x);
@@ -2124,13 +2950,32 @@ impl WaveView {
                 // The CCF overlay's scale value at the pointer (its right-edge labels).
                 let (lo, hi) = self.ccf_range();
                 let c = lo + f64::from((rect.bottom() - pp.y) / rect.height().max(1.0)) * (hi - lo);
-                self.readout.push_str(&format!("   CCF {c:.4}"));
+                // Enough decimals to resolve a pixel of the zoomed CCF (U-29), at least 4.
+                let upp = (hi - lo) / f64::from(rect.height().max(1.0));
+                let dc = (-upp.log10()).ceil() + 1.0;
+                let dc = if dc.is_nan() {
+                    4
+                } else {
+                    dc.clamp(4.0, 15.0) as usize
+                };
+                self.readout.push_str(&format!("   CCF {c:.dc$}"));
             }
         }
         let dragging = resp.dragged() || tr.is_some_and(egui::Response::dragged);
+        let dragging = dragging || yresp.as_ref().is_some_and(egui::Response::dragged);
         let scale_hover = tr.and_then(egui::Response::hover_pos);
-        self.set_cursor(ui, &resp, scale_hover, dragging, sel, ym, x_of);
+        let yscale_hover = yresp.as_ref().and_then(egui::Response::hover_pos);
+        self.set_cursor(
+            ui,
+            &resp,
+            (scale_hover, yscale_hover),
+            dragging,
+            sel,
+            ym,
+            x_of,
+        );
         self.view = Some(v);
+        self.fit_view = (v == clamp_view(fit, w, len)).then_some(v);
         // Double-click on a scale: the full view (U-10, as the other windows' scales).
         if on_scale(&tresp, egui::Response::double_clicked)
             || on_scale(&yresp, egui::Response::double_clicked)
@@ -2163,12 +3008,16 @@ impl WaveView {
     }
 
     /// Lines of the Info overlay: on a Hz scale (Sum or the phase detector's H markers)
-    /// `Fu Fc Fl dF Hz/pix` first, then `t1 t2 dT S Br` (without V markers t1/t2 are the
-    /// view's range), and the component of Sum / VMW for I/Q.
+    /// `Fu Fc Fl dF Hz/pix` first, in the ACF window with H markers (U-27) `A B A-B B/A`,
+    /// then `t1 t2 dT S Br` / `lag1 lag2 dlag S` (without V markers t1/t2 are the view's
+    /// range), and the component of Sum / VMW for I/Q.
     fn info_lines(&self, sel: &Selection, ym: YMap) -> Vec<String> {
         let mut lines = Vec::new();
         if self.mode == WaveMode::Signal && self.hz_scale {
             lines.extend(self.hist.info_lines(ym, true));
+        }
+        if self.mode == WaveMode::Lag {
+            lines.extend(self.hist.level_lines(ym));
         }
         // The markers at their refined positions after a peak snap (U-23), shown with enough
         // decimals for a thousandth of a sample.
@@ -2266,7 +3115,7 @@ impl WaveView {
                     ui.horizontal(|ui| {
                         ui.label("cut-off");
                         ui.add(
-                            egui::DragValue::new(&mut self.hpf_fc)
+                            crate::ui_kit::NumDrag::new(&mut self.hpf_fc)
                                 .range(0.01..=self.sr / 2.0 * 0.98)
                                 .speed(0.5)
                                 .max_decimals(3)
@@ -2305,7 +3154,7 @@ impl WaveView {
                 ui.checkbox(&mut self.show_peaks, "ACF peaks list");
             }
             if self.ccf.is_some() && ui.button("Clear CCF").clicked() {
-                self.ccf = None;
+                self.clear_ccf();
                 ui.close();
             }
             ui.separator();
@@ -2354,23 +3203,47 @@ impl WaveView {
 
     /// Mouse cursor over the plot (U-14): resize near a V marker (and while dragging one),
     /// NotAllowed on the locked (red) marker (also at its edge mark off screen), grab in the top
-    /// band between the markers (a drag moves both, U-5) and grabbing while moving them, resize-vertical on the H markers of Sum / the
-    /// phase detector (NotAllowed on the fixed one), crosshair elsewhere (a drag sets the V
-    /// markers). Uses the same pick distances as the mouse handling in [`Self::canvas`].
+    /// band between the markers (a drag moves both, U-5) and grabbing while moving them, resize-vertical on the H markers
+    /// (NotAllowed on the fixed one), crosshair elsewhere (a drag sets the V markers or the
+    /// V × H rectangle). In every WF (U-25, U-28) the left / right band and the Y scale
+    /// (`scale_hover.1`)
+    /// as the sonogram's frequency scale: grab between the H markers, resize-vertical on one
+    /// or elsewhere. Uses the same pick distances as the mouse handling in [`Self::canvas`].
     #[allow(clippy::too_many_arguments)]
     fn set_cursor(
         &self,
         ui: &egui::Ui,
         resp: &egui::Response,
-        scale_hover: Option<Pos2>,
+        scale_hover: (Option<Pos2>, Option<Pos2>),
         dragging: bool,
         sel: &Selection,
         ym: YMap,
         x_of: impl Fn(f64) -> f32,
     ) {
         use crate::plot_cursor::{PlotDrag, PlotHit, apply, nearest};
-        let hist_on = (self.sum || self.hz_scale) && self.mode == WaveMode::Signal;
+        let (scale_hover, yscale_hover) = scale_hover;
         let rect = self.last_canvas;
+        // The H markers' scale (U-25): NotAllowed on the fixed marker; a drag between the
+        // markers moves both, elsewhere one / a new pair (with a fixed one: the other).
+        let fixed_y = self.hist.fixed_value().map(|v| ym.y(v));
+        let h_scale = |p: Pos2| {
+            if fixed_y.is_some_and(|y| (y - p.y).abs() <= h_pick(rect, p)) {
+                return PlotHit::Locked;
+            }
+            let pair = self.hist.pair().map(|(lo, hi)| (ym.y(lo), ym.y(hi)));
+            match crate::markers::scale_hit(pair, p.y, h_pick(rect, p)) {
+                crate::markers::ScaleHit::Between if fixed_y.is_none() => PlotHit::Pair,
+                _ => PlotHit::HMarker,
+            }
+        };
+        let plain = ui.input(|i| !i.modifiers.shift && !i.modifiers.command);
+        let h_hit = yscale_hover.map(h_scale).or_else(|| {
+            let p = resp.hover_pos().filter(|_| plain)?;
+            let (lines, fixed_x) = self.line_pos(sel, ym, &x_of);
+            (crate::sonogram_view::edge_zone(rect, p, &lines, fixed_x, wf_tris())
+                == Some(Zone::FreqAxis))
+            .then(|| h_scale(p))
+        });
         // The X scale (U-21) as the sonogram's time scale: NotAllowed on the locked marker,
         // resize on a marker and elsewhere (a drag sets a new pair, or with a locked marker
         // the other end), grab between the markers (a drag moves both).
@@ -2385,31 +3258,24 @@ impl WaveView {
                 _ => PlotHit::VMarker,
             }
         });
-        let hit = scale_hit.or_else(|| {
+        let hit = h_hit.or(scale_hit).or_else(|| {
             resp.hover_pos().map(|pp| {
-                if let Some(fixed) = hist_on.then(|| self.hist.hover_hit(ym, pp)).flatten() {
-                    return if fixed {
-                        PlotHit::Locked
-                    } else {
-                        PlotHit::HMarker
-                    };
-                }
                 let Some((s, e)) = sel.time else {
                     return PlotHit::Select;
                 };
                 // Below the band of the ▼ triangles a drag sets a new pair, also on a marker
                 // line (U-13): crosshair.
-                if pp.y > rect.top() + TRI_BAND {
+                if pp.y > rect.top() + tri_band() {
                     return PlotHit::Select;
                 }
                 let xs = [s, e].map(|t| marker_x(rect, x_of(t as f64), self.locked == Some(t)));
-                match nearest(pp.x, xs, HIT).map(|i| [s, e][i]) {
+                match nearest(pp.x, xs, v_pick(true)).map(|i| [s, e][i]) {
                     Some(t) if self.locked == Some(t) => PlotHit::Locked,
                     Some(_) => PlotHit::VMarker,
                     // The top band of the triangles between the markers: a drag moves both
                     // (U-5), the same condition as the drag start in `canvas`.
                     None if self.locked.is_none()
-                        && pp.y <= rect.top() + TRI_BAND
+                        && pp.y <= rect.top() + tri_band()
                         && pp.x > xs[0]
                         && pp.x < xs[1] =>
                     {
@@ -2419,8 +3285,19 @@ impl WaveView {
                 }
             })
         });
-        let drag = if hist_on && self.hist.dragging() {
-            Some(PlotDrag::HMarker)
+        // A press on the fixed H marker (no drag, U-25): NotAllowed until the release.
+        let hit = if dragging && matches!(self.h_drag, Some(MDrag::Pan)) {
+            Some(PlotHit::Locked)
+        } else {
+            hit
+        };
+        let drag = if let Some(d) = self.h_drag.filter(|_| dragging) {
+            match d {
+                MDrag::Pan => None,
+                MDrag::MoveH { .. } => Some(PlotDrag::Pair),
+                MDrag::Rect { .. } => Some(PlotDrag::Select),
+                _ => Some(PlotDrag::HMarker),
+            }
         } else {
             self.drag.filter(|_| dragging).map(|d| match d.both {
                 Some(_) => PlotDrag::Pair,
@@ -2429,6 +3306,13 @@ impl WaveView {
         };
         apply(ui.ctx(), hit, drag);
     }
+}
+
+/// Pick distance of an H marker at `p`: in the left band of the plot `rect` (the ▶
+/// triangles) the triangle's drawn half height (U-34); elsewhere (the right band, the Y
+/// scale) [`crate::markers::PICK_PX`].
+fn h_pick(rect: Rect, p: Pos2) -> f32 {
+    crate::sonogram_view::tri_pick(rect, p, wf_tris(), false)
 }
 
 /// Screen x where the V marker at `x` is hit: a locked marker off screen is hit at its red
@@ -2514,41 +3398,96 @@ pub fn lag_text(t: f64) -> String {
     }
 }
 
-/// The strongest ACF peaks beyond the zero-lag lobe (first local minimum), at least that far
-/// apart, best first.
-fn lag_peaks(r: &[f32], n: usize) -> Vec<LagPeak> {
-    if r.len() < 4 {
-        return Vec::new();
-    }
-    let mut k0 = 1;
-    while k0 + 1 < r.len() && r[k0 + 1] <= r[k0] {
-        k0 += 1;
-    }
-    let sep = k0.max(2);
-    let mut cand: Vec<LagPeak> = (k0.max(1)..r.len() - 1)
-        .filter(|&k| r[k] > r[k - 1] && r[k] >= r[k + 1] && r[k] > 0.0)
-        .map(|k| LagPeak {
-            lag: k,
-            lagf: sa_dsp::peak::refine_peak(|i| f64::from(r[i]), r.len(), k),
-            value: r[k],
-        })
-        .collect();
-    cand.sort_by(|a, b| b.value.total_cmp(&a.value));
-    let mut out: Vec<LagPeak> = Vec::new();
-    for c in cand {
-        if out.iter().all(|o| o.lag.abs_diff(c.lag) >= sep) {
-            out.push(c);
-            if out.len() == n {
-                break;
-            }
-        }
-    }
-    out
-}
+#[cfg(test)]
+mod u25_tests;
+
+#[cfg(test)]
+mod u25_tester_tests;
+
+#[cfg(test)]
+mod u27_tests;
+
+#[cfg(test)]
+mod u28_tests;
+
+#[cfg(test)]
+mod u29_tests;
+
+#[cfg(test)]
+mod u27_tester_tests;
+
+#[cfg(test)]
+mod lock_tester_tests;
+
+#[cfg(test)]
+mod u28_u30_tester_tests;
+
+#[cfg(test)]
+mod u32t_tester_tests;
+
+#[cfg(test)]
+mod u34o_tester_tests;
+#[cfg(test)]
+mod u34t_tester_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P-11 / P-14: the RRC row's Br goes up to 0.8·Fd on an I/Q record (Fd/2 on a real one),
+    /// the limit of the RRC op; the LPF cut-off stays under Fd/2.
+    #[test]
+    fn rrc_br_limit_follows_the_record_kind() {
+        let sr = 48_000.0;
+        let iq = Signal::new(
+            Samples::Complex(vec![sa_core::Complex32::new(0.0, 0.0); 4800].into()),
+            sr,
+            "iq",
+        );
+        let real = Signal::new(Samples::Real(vec![0.0; 4800].into()), sr, "real");
+        let m = WfFilterMemory {
+            filter: WfFilter::Rrc,
+            lpf_fc: 30_000.0,
+            lpf_cycles: 1,
+            rrc_br: 30_000.0,
+            rrc_alpha: 0.35,
+        };
+        let mut w = WaveView::new(1, &iq, WaveMode::Signal);
+        w.apply_filter_memory(&m);
+        assert_eq!(w.rrc_br, 30_000.0);
+        assert!(w.lpf_fc < sr / 2.0);
+        w.apply_filter_memory(&WfFilterMemory { rrc_br: 1e9, ..m });
+        assert_eq!(w.rrc_br, 0.8 * sr);
+        assert!(w.rrc_fold_warning().is_some(), "38400 Bd, α 0.35 at 48 kHz");
+        w.apply_filter_memory(&m);
+        assert!(w.rrc_fold_warning().is_none(), "30000 Bd, α 0.35 fits");
+        let mut w = WaveView::new(2, &real, WaveMode::Signal);
+        w.apply_filter_memory(&m);
+        assert_eq!(w.rrc_br, sr / 2.0);
+        assert!(w.rrc_fold_warning().is_none());
+    }
+
+    /// U-34 follow-up: with Options ▸ Cursor marks ▸ Normal the WF window's bands and picks
+    /// are those of before #32 (▼ band 12, `edge_zone` bands 10, V / H picks 5); Large grows
+    /// them with the drawn triangles.
+    #[test]
+    fn cursor_marks_bands_and_picks() {
+        use crate::marker_tri::{MarkSize, set_mark_size};
+        let rect = Rect::from_min_size(Pos2::new(100.0, 100.0), egui::vec2(600.0, 400.0));
+        set_mark_size(MarkSize::Normal);
+        assert_eq!(tri_band(), 12.0);
+        assert_eq!((wf_tris().0.band(), wf_tris().1.band()), (10.0, 10.0));
+        assert_eq!((v_pick(true), v_pick(false)), (HIT, HIT));
+        assert_eq!(h_pick(rect, Pos2::new(101.0, 300.0)), 5.0);
+        set_mark_size(MarkSize::Large);
+        assert_eq!(tri_band(), 22.0);
+        assert_eq!((wf_tris().0.band(), wf_tris().1.band()), (22.0, 24.0));
+        assert!(v_pick(true) > 14.0 && v_pick(false) == HIT);
+        assert!(h_pick(rect, Pos2::new(101.0, 300.0)) > 14.0);
+        // Outside the ▶ band (the right band) the line's pick in both.
+        assert_eq!(h_pick(rect, Pos2::new(699.0, 300.0)), 5.0);
+        set_mark_size(MarkSize::Normal);
+    }
 
     #[test]
     fn lag_peaks_skip_zero_lobe() {
@@ -2575,15 +3514,18 @@ mod tests {
         assert_eq!(lag_text_ns(12.5), "12.5 s");
     }
 
+    /// `zoom_view` itself (the anchor-pixel rule): the sample under the anchor pixel stays
+    /// there and the result stays inside the signal. (This was the zoom buttons' test while
+    /// they zoomed at the centre; the buttons are tested below with `zoom_from_left`.)
     #[test]
-    fn zoom_buttons_keep_the_centre_and_stay_inside() {
+    fn zoom_view_keeps_the_anchor_and_stays_inside() {
         let v = HView {
             x0: 1000.0,
             spp: 10.0,
         };
         let z = zoom_view(v, 0.5, 50.0, 100.0, 100_000);
         assert_eq!(z.spp, 5.0);
-        // Centre sample 1500 stays under pixel 50.
+        // Sample 1500 stays under the anchor pixel 50.
         assert!((z.x0 + 50.0 * z.spp - 1500.0).abs() < 1e-9);
         // Shrinking beyond the whole signal fits it.
         let z = zoom_view(v, 1e6, 50.0, 100.0, 100_000);
@@ -2592,6 +3534,108 @@ mod tests {
         // Scrolling past the end is clamped.
         let c = clamp_view(HView { x0: 1e9, spp: 10.0 }, 100.0, 100_000);
         assert_eq!(c.x0, 99_000.0);
+    }
+
+    /// W-2, as SA: ◀▶ from the full view keeps x0 = 0 (an ACF's lag 0 stays at the left
+    /// edge) and halves the samples per pixel; ▶◀ goes back to the full view.
+    #[test]
+    fn stretch_from_full_view_keeps_the_left_edge() {
+        let (w, len) = (100.0, 100_000);
+        let full = HView {
+            x0: 0.0,
+            spp: 1000.0,
+        };
+        let z = zoom_from_left(full, 0.5, w, len);
+        assert_eq!((z.x0, z.spp), (0.0, 500.0));
+        let z2 = zoom_from_left(z, 0.5, w, len);
+        assert_eq!((z2.x0, z2.spp), (0.0, 250.0));
+        let back = zoom_from_left(z2, 2.0, w, len);
+        assert_eq!((back.x0, back.spp), (0.0, 500.0));
+        let back = zoom_from_left(back, 2.0, w, len);
+        assert_eq!((back.x0, back.spp), (0.0, 1000.0));
+    }
+
+    /// W-2: from a scrolled view (x0 > 0) ◀▶ and ▶◀ keep x0 while there is room: the view
+    /// stays in that region (not around the old centre).
+    #[test]
+    fn stretch_and_shrink_from_a_scrolled_view_keep_x0() {
+        let (w, len) = (100.0, 100_000);
+        let v = HView {
+            x0: 40_000.0,
+            spp: 100.0,
+        };
+        let z = zoom_from_left(v, 0.5, w, len);
+        assert_eq!((z.x0, z.spp), (40_000.0, 50.0));
+        let z = zoom_from_left(z, 2.0, w, len);
+        assert_eq!((z.x0, z.spp), (40_000.0, 100.0));
+        // 40 000 + 100 px × 200 = 60 000 ≤ len: room, x0 kept.
+        let z = zoom_from_left(z, 2.0, w, len);
+        assert_eq!((z.x0, z.spp), (40_000.0, 200.0));
+        // At the finest zoom (1/64 sample per pixel) ◀▶ changes nothing.
+        let fine = HView {
+            x0: 123.0,
+            spp: 1.0 / 64.0,
+        };
+        let z = zoom_from_left(fine, 0.5, w, len);
+        assert_eq!((z.x0, z.spp), (fine.x0, fine.spp));
+    }
+
+    /// W-2: ▶◀ near the end of the record moves x0 back only as far as needed to keep the
+    /// view inside the record; beyond the whole record x0 is 0.
+    #[test]
+    fn shrink_at_the_end_stays_inside_the_record() {
+        let (w, len) = (100.0, 100_000);
+        let v = HView {
+            x0: 90_000.0,
+            spp: 50.0,
+        };
+        let z = zoom_from_left(v, 2.0, w, len);
+        // 90 000 + 100 px × 100 = 100 000: still fits, x0 kept.
+        assert_eq!((z.x0, z.spp), (90_000.0, 100.0));
+        let z = zoom_from_left(z, 2.0, w, len);
+        // The page is 20 000 samples: the view ends at the record's end.
+        assert_eq!((z.x0, z.spp), (80_000.0, 200.0));
+        assert_eq!(z.x0 + z.spp * w, len as f64);
+        // Shrinking beyond the whole record shows all of it.
+        let z = zoom_from_left(z, 1e6, w, len);
+        assert_eq!((z.x0, z.spp), (0.0, 1000.0));
+    }
+
+    /// U-10 is unchanged by the W-2 buttons: a pinch zoom in the WF window keeps the sample
+    /// under the pointer at the pointer, so x0 moves.
+    #[test]
+    fn pinch_zoom_still_anchored_at_the_pointer() {
+        let (mut w, s, mut sel, mut h) = u13_window();
+        let r = w.last_canvas;
+        let v = w.view.unwrap();
+        let px = 0.3 * f64::from(r.width());
+        let p = Pos2::new(r.left() + px as f32, r.center().y);
+        let at = v.x0 + px * v.spp;
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        h.frame(vec![egui::Event::PointerMoved(p)], &mut f);
+        h.frame(vec![egui::Event::Zoom(2.0)], &mut f);
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        let z = w.view.unwrap();
+        assert!(
+            (z.spp - v.spp / 2.0).abs() < 1e-9 * v.spp,
+            "zoomed ×2: {} vs {}",
+            z.spp,
+            v.spp
+        );
+        assert!(
+            (z.x0 + px * z.spp - at).abs() < 1e-3 * v.spp,
+            "sample under the pointer kept: {} vs {at}",
+            z.x0 + px * z.spp
+        );
+        assert!(
+            z.x0 > v.x0,
+            "x0 moved toward the pointer: {} vs {}",
+            z.x0,
+            v.x0
+        );
     }
 
     #[test]
@@ -2855,7 +3899,7 @@ mod tests {
         };
         h.click(
             Pos2::new(
-                r.left() + crate::sonogram_view::FIXED_EDGE_INSET,
+                r.left() + crate::sonogram_view::fixed_edge_inset(),
                 r.center().y,
             ),
             PointerButton::Secondary,
@@ -3138,7 +4182,7 @@ mod tests {
         };
         // The edge mark is drawn in the band of the triangles.
         let edge = Pos2::new(
-            r.left() + crate::sonogram_view::FIXED_EDGE_INSET,
+            r.left() + crate::sonogram_view::fixed_edge_inset(),
             r.top() + 4.0,
         );
         assert_eq!(
@@ -3681,10 +4725,10 @@ mod tests {
     // ---- U-23 (GitHub issue #15): peak snapping with a refined lag ----
 
     /// 106.667 ms at 8 kHz: 853.336 samples, not a whole number.
-    const U23_P: f64 = 0.106_667 * 8000.0;
+    pub(super) const U23_P: f64 = 0.106_667 * 8000.0;
 
     /// A frame-periodic signal (harmonics 1…40 of 1/106.667 ms, fixed phases), 5 s at 8 kHz.
-    fn u23_periodic() -> Samples {
+    pub(super) fn u23_periodic() -> Samples {
         let f0 = 8000.0 / U23_P;
         let tones: Vec<(f64, f64, f64)> = (1..=40)
             .map(|h| {
@@ -3700,7 +4744,7 @@ mod tests {
     }
 
     /// The ACF window of [`u23_periodic`] (lags up to 4000), settled.
-    fn u23_acf_window() -> (WaveView, Signal, crate::ui_kit::harness::Harness) {
+    pub(super) fn u23_acf_window() -> (WaveView, Signal, crate::ui_kit::harness::Harness) {
         let r = sa_dsp::correlate::acf(&u23_periodic(), 4000, true, &sa_dsp::no_progress).unwrap();
         let s = Signal::new(r.into(), 8000.0, "acf");
         let mut w = WaveView::new(1, &s, WaveMode::Lag);
@@ -4044,4 +5088,532 @@ mod tests {
         assert_eq!(w3.filter(), WfFilter::Lpf);
         assert_eq!(w3.rrc_br, 1200.0, "the RRC's Br from the LPF value");
     }
+
+    // ---- U-32 (GitHub #29): the filter row keeps its last used values ----
+
+    /// A changed filter row (type, α, value) and a ▶LPF / ▶RRC run are remembered; a new WF
+    /// window (another phase-detector run, another document, another sample rate) starts with
+    /// them instead of Br, clamped to its Fd/2; a session keeps its own values.
+    #[test]
+    fn u32_new_windows_take_the_last_used_filter_row() {
+        let s = Signal::new(vec![0.0f32; 16_000].into(), 8000.0, "t");
+        let mut p = SignalParams::default();
+        p.set_baud_rate(Some(1200.0), sa_core::ParamSource::Adp);
+        let mut sh = Shared::default();
+        sh.set_br(1200.0);
+        let mut h = crate::ui_kit::harness::Harness::new();
+        crate::tour::set_active(&h.ctx, true);
+        assert_eq!(remembered_wf_filter(&h.ctx), None);
+        let mut w = WaveView::new(1, &s, WaveMode::Signal);
+        w.set_doc_params(&p, &sh);
+        let mut sel = Selection::default().with_time(1000, 3000);
+        settle(&mut h, &mut w, &mut sel, &s);
+        assert_eq!(remembered_wf_filter(&h.ctx), None, "nothing used yet");
+        let click = |h: &mut crate::ui_kit::harness::Harness,
+                     w: &mut WaveView,
+                     sel: &mut Selection,
+                     s: &Signal,
+                     name: &str| {
+            let b = crate::tour::find_anchor(&h.ctx, name, None).expect(name);
+            let mut f = |ui: &mut egui::Ui| {
+                let _ = w.ui(ui, sel, s);
+            };
+            h.click(b.center(), PointerButton::Primary, &mut f);
+            h.frame(Vec::new(), &mut f);
+        };
+        // ▶LPF with the value copied from Br: remembered as used.
+        click(&mut h, &mut w, &mut sel, &s, "tool:▶LPF");
+        let m = remembered_wf_filter(&h.ctx).expect("run remembered");
+        assert_eq!((m.filter, m.lpf_fc), (WfFilter::Lpf, 1200.0));
+        // Typed values (as the combo / α field would) and the switch to RRC.
+        w.rrc_br = 600.0;
+        w.rrc_alpha = 0.3;
+        w.lpf_fc = 250.0;
+        click(&mut h, &mut w, &mut sel, &s, "tool:filter switch");
+        let m = remembered_wf_filter(&h.ctx).expect("switch remembered");
+        assert_eq!(m, w.filter_memory());
+        assert_eq!(
+            (m.filter, m.rrc_br, m.rrc_alpha, m.lpf_fc),
+            (WfFilter::Rrc, 600.0, 0.3, 250.0)
+        );
+        // A new window on another document with another Br starts with them.
+        let mut p2 = SignalParams::default();
+        p2.set_baud_rate(Some(75.0), sa_core::ParamSource::Adp);
+        let mut sh2 = Shared::default();
+        sh2.set_br(75.0);
+        let mut w2 = WaveView::new(2, &s, WaveMode::Signal);
+        w2.set_doc_params(&p2, &sh2);
+        let mut sel2 = Selection::default();
+        settle(&mut h, &mut w2, &mut sel2, &s);
+        assert_eq!(w2.filter_memory(), m);
+        assert_eq!(w2.run_label(), "▶RRC");
+        // A slower record: the values are clamped to its Fd/2.
+        let slow = Signal::new(vec![0.0f32; 4000].into(), 400.0, "slow");
+        let mut w3 = WaveView::new(3, &slow, WaveMode::Signal);
+        w3.set_doc_params(&p2, &sh2);
+        settle(&mut h, &mut w3, &mut sel2, &slow);
+        assert_eq!(w3.filter(), WfFilter::Rrc);
+        assert_eq!(w3.rrc_br, 200.0);
+        assert_eq!(w3.lpf_fc, 196.0);
+        // A session restores its own values, not the remembered ones.
+        let mut st = w.session_state();
+        st.filter = WfFilter::Lpf;
+        st.lpf_fc = 33.0;
+        let mut w4 = WaveView::new(4, &s, WaveMode::Signal);
+        w4.restore_session(&st, &s, &sel2);
+        settle(&mut h, &mut w4, &mut sel2, &s);
+        assert_eq!((w4.filter(), w4.lpf_fc), (WfFilter::Lpf, 33.0));
+        // Non-finite remembered values are ignored.
+        remember_wf_filter(
+            &h.ctx,
+            Some(WfFilterMemory {
+                lpf_fc: f64::NAN,
+                rrc_br: f64::INFINITY,
+                rrc_alpha: f64::NAN,
+                ..m
+            }),
+        );
+        let mut w5 = WaveView::new(5, &s, WaveMode::Signal);
+        w5.set_doc_params(&p, &sh);
+        settle(&mut h, &mut w5, &mut sel2, &s);
+        assert_eq!((w5.lpf_fc, w5.rrc_br, w5.rrc_alpha), (1200.0, 1200.0, 0.5));
+    }
+
+    // ---- W-10 (GitHub #42): `Sum` stays checked until unchecked by hand ----
+
+    /// A click on `Sum` is remembered; a new WaveForm window opens with it (checked and
+    /// unchecked); a session restores its own state without changing the memory; an ACF
+    /// window never takes it; the screenshot mode's histogram stays on.
+    #[test]
+    fn w10_new_windows_take_the_last_sum_state() {
+        let s = Signal::new(vec![0.0f32; 16_000].into(), 8000.0, "t");
+        let mut h = crate::ui_kit::harness::Harness::new();
+        crate::tour::set_active(&h.ctx, true);
+        assert!(!remembered_wf_sum(&h.ctx), "off until set");
+        let mut w = WaveView::new(1, &s, WaveMode::Signal);
+        let mut sel = Selection::default();
+        settle(&mut h, &mut w, &mut sel, &s);
+        assert!(!w.sum);
+        let click =
+            |h: &mut crate::ui_kit::harness::Harness, w: &mut WaveView, sel: &mut Selection| {
+                let b = crate::tour::find_anchor(&h.ctx, "tool:Sum", None).expect("Sum");
+                let mut f = |ui: &mut egui::Ui| {
+                    let _ = w.ui(ui, sel, &s);
+                };
+                h.click(b.center(), PointerButton::Primary, &mut f);
+                h.frame(Vec::new(), &mut f);
+            };
+        click(&mut h, &mut w, &mut sel);
+        assert!(w.sum, "checked by the click");
+        assert!(remembered_wf_sum(&h.ctx), "remembered");
+        // The next WaveForm window (another phase-detector run / document) opens with it.
+        let mut w2 = WaveView::new(2, &s, WaveMode::Signal);
+        settle(&mut h, &mut w2, &mut sel, &s);
+        assert!(w2.sum, "a new window opens with Sum checked");
+        // Unchecked by hand in any window: new windows open without it; open ones keep theirs.
+        click(&mut h, &mut w2, &mut sel);
+        assert!(!w2.sum && !remembered_wf_sum(&h.ctx));
+        assert!(w.sum, "the other open window keeps its state");
+        let mut w3 = WaveView::new(3, &s, WaveMode::Signal);
+        settle(&mut h, &mut w3, &mut sel, &s);
+        assert!(!w3.sum);
+        // A session restores its own state and leaves the memory alone.
+        let st = w.session_state();
+        assert!(st.sum);
+        let mut w4 = WaveView::new(4, &s, WaveMode::Signal);
+        w4.restore_session(&st, &s, &sel);
+        settle(&mut h, &mut w4, &mut sel, &s);
+        assert!(w4.sum, "the session's Sum");
+        assert!(!remembered_wf_sum(&h.ctx), "memory unchanged by a session");
+        remember_wf_sum(&h.ctx, true);
+        let st = w3.session_state();
+        assert!(!st.sum);
+        let mut w5 = WaveView::new(5, &s, WaveMode::Signal);
+        w5.restore_session(&st, &s, &sel);
+        settle(&mut h, &mut w5, &mut sel, &s);
+        assert!(!w5.sum, "a session saved without Sum opens without it");
+        assert!(remembered_wf_sum(&h.ctx));
+        // An ACF (lag) window has no Sum.
+        let mut acf = WaveView::new(6, &s, WaveMode::Lag);
+        settle(&mut h, &mut acf, &mut sel, &s);
+        assert!(!acf.sum);
+        // Screenshot mode: its histogram stays on whatever the memory.
+        remember_wf_sum(&h.ctx, false);
+        let mut w7 = WaveView::new(7, &s, WaveMode::Signal);
+        w7.startup_hist(&s, &sel, -0.5, 0.5);
+        settle(&mut h, &mut w7, &mut sel, &s);
+        assert!(w7.sum);
+    }
 }
+
+#[cfg(test)]
+mod vmw_tests {
+    //! VMW rework stage 1 (GitHub issue #14): V markers in the raster (V-7), As time with the
+    //! markers (V-8), VMW from the ACF window (V-9).
+    use super::*;
+    use eframe::egui::{Event, Modifiers, PointerButton, Pos2, pos2};
+
+    const SR: f64 = 8000.0;
+
+    fn signal() -> Signal {
+        let x: Vec<f32> = (0..16_000)
+            .map(|k| (k as f32 * 0.05).sin() + if (k / 160) % 2 == 0 { 0.5 } else { 0.0 })
+            .collect();
+        Signal::new(x.into(), SR, "x")
+    }
+
+    fn settle(h: &mut crate::ui_kit::harness::Harness, w: &mut WaveView, sel: &mut Selection) {
+        let s = signal();
+        let t0 = std::time::Instant::now();
+        loop {
+            h.frame(Vec::new(), &mut |ui| {
+                let _ = w.ui(ui, sel, &s);
+            });
+            if w.is_settled() {
+                break;
+            }
+            assert!(t0.elapsed().as_secs() < 30, "jobs");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        for _ in 0..2 {
+            h.frame(Vec::new(), &mut |ui| {
+                let _ = w.ui(ui, sel, &s);
+            });
+        }
+    }
+
+    fn btn(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    /// Left-drag from `a` to `b` in the window (press, six moves, release).
+    fn drag(
+        h: &mut crate::ui_kit::harness::Harness,
+        w: &mut WaveView,
+        sel: &mut Selection,
+        a: Pos2,
+        b: Pos2,
+    ) {
+        let s = signal();
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, sel, &s);
+        };
+        h.frame(vec![Event::PointerMoved(a)], &mut f);
+        h.frame(vec![btn(a, true)], &mut f);
+        for k in 1..=6 {
+            h.frame(
+                vec![Event::PointerMoved(a + (b - a) * (k as f32 / 6.0))],
+                &mut f,
+            );
+        }
+        h.frame(vec![btn(b, false)], &mut f);
+        h.frame(Vec::new(), &mut f);
+    }
+
+    /// V-7: the document's V markers in the raster; as in U-13 a marker is grabbed by its ▼
+    /// in the band at the top, a press on its line in the plot is a press on the empty plot.
+    /// With TS = dT they sit on both edges (V-15); dragging a ▼ moves that marker by
+    /// dx / width × TS, the other one is dragged the same way; Info shows
+    /// dT / S of the moved markers. With a locked marker it stays: a drag on the other ▼
+    /// moves that one, a drag in the plot puts the other marker at the time under the
+    /// pointer; both ▼ within reach: the unlocked one is taken. A left-drag elsewhere sets a
+    /// new pair from the time under the press.
+    #[test]
+    fn v7_markers_in_the_raster() {
+        let s = signal();
+        let mut w = WaveView::new(1, &s, WaveMode::Signal);
+        let mut h = crate::ui_kit::harness::Harness::new();
+        let mut sel = Selection::default().with_time(800, 1000);
+        w.open_vmw(&s, &sel);
+        settle(&mut h, &mut w, &mut sel);
+        let v = w.vmw_mut().unwrap();
+        assert!((v.period() - 0.025).abs() < 1e-12, "TS = dT");
+        // V-9: row 0 starts at the first marker, though the whole 2 s fit in the raster.
+        assert_eq!(v.start(), 0.1);
+        let start = 0.1;
+        let r = v.raster_rect();
+        let (band, plot) = (r.top() + 4.0, r.top() + 40.0);
+        let x = |col: f32| r.left() + col * r.width();
+        // TS = dT: the second ▼ on the right edge (V-15); dragged past it, it stays there
+        // (SA); a quarter line to the left: 50 samples.
+        drag(
+            &mut h,
+            &mut w,
+            &mut sel,
+            pos2(x(1.0) - 1.0, band),
+            pos2(x(1.25) - 1.0, band),
+        );
+        assert_eq!(sel.time, Some((800, 1000)), "stopped on the right edge");
+        drag(
+            &mut h,
+            &mut w,
+            &mut sel,
+            pos2(x(1.0) - 1.0, band),
+            pos2(x(0.75) - 1.0, band),
+        );
+        assert_eq!(sel.time, Some((800, 950)));
+        // The first marker (still on column 0), half a line to the right.
+        drag(
+            &mut h,
+            &mut w,
+            &mut sel,
+            pos2(x(0.0) + 1.0, band),
+            pos2(x(0.5) + 1.0, band),
+        );
+        assert_eq!(sel.time, Some((900, 950)));
+        let dt = w.marker_dt(&sel).unwrap();
+        assert_eq!(dt, 50.0 / SR);
+        let info = w.vmw_mut().unwrap().info_text(Some(dt));
+        assert_eq!(info[0], "dT = 00:006.250.000", "{info:?}");
+        assert!(info[1].starts_with("S = 160"), "{info:?}");
+        assert!(info[2].starts_with("TSs = 40"), "{info:?}");
+        // TS unchanged by the marker drags (As time off).
+        assert!((w.vmw_mut().unwrap().period() - 0.025).abs() < 1e-12);
+        // On the second marker's line in the plot (row 20, column 0.25): a new pair.
+        drag(
+            &mut h,
+            &mut w,
+            &mut sel,
+            pos2(x(0.25), plot),
+            pos2(x(0.3), plot),
+        );
+        let (a, b) = sel.time.unwrap();
+        let want = ((start + 20.25 * 0.025) * SR).round() as usize;
+        assert!(
+            a.abs_diff(want) <= 1 && b.abs_diff(want + 10) <= 1,
+            "{a} {b} (want {want})"
+        );
+        // Locked (U-13): the other ▼ moves, a drag in the plot puts the other marker under
+        // the pointer; the locked one stays.
+        sel = Selection::default().with_time(900, 1050);
+        w.set_locked(Some(900));
+        drag(
+            &mut h,
+            &mut w,
+            &mut sel,
+            pos2(x(0.25), band),
+            pos2(x(0.5), band),
+        );
+        assert_eq!(sel.time, Some((900, 1100)), "the unlocked ▼ moves");
+        drag(
+            &mut h,
+            &mut w,
+            &mut sel,
+            pos2(x(0.6), r.top() + 21.0),
+            pos2(x(0.8), r.top() + 21.0),
+        );
+        let (a, b) = sel.time.unwrap();
+        let want = ((start + 10.8 * 0.025) * SR).round() as usize;
+        assert!(a == 900 && b.abs_diff(want) <= 1, "{a} {b} (want {want})");
+        // Both ▼ on one column, the second locked: the first (unlocked) one is taken.
+        sel = Selection::default().with_time(800, 1000);
+        w.set_locked(Some(1000));
+        drag(
+            &mut h,
+            &mut w,
+            &mut sel,
+            pos2(x(0.0) + 1.0, band),
+            pos2(x(0.25) + 1.0, band),
+        );
+        assert_eq!(sel.time, Some((850, 1000)), "the unlocked one of two");
+        w.set_locked(None);
+        // A new pair: row 10 (2 px rows), column 0.8 → t = start + 10.8 × 25 ms; a tenth of
+        // a line long (20 samples).
+        let p0 = pos2(x(0.8), r.top() + 21.0);
+        drag(
+            &mut h,
+            &mut w,
+            &mut sel,
+            p0,
+            p0 + egui::vec2(0.1 * r.width(), 0.0),
+        );
+        let (a, b) = sel.time.unwrap();
+        assert!(
+            a.abs_diff(want) <= 1 && b.abs_diff(want + 20) <= 1,
+            "{a} {b} (want {want})"
+        );
+        // Back in WaveForm the markers are the same.
+        w.vmw_mode = false;
+        assert_eq!(w.marker_dt(&sel), Some((b - a) as f64 / SR));
+    }
+
+    /// V-8 with the markers: As time on → TS = N × dT; dragging a marker in the raster keeps
+    /// TS during the drag, on release TS = N × the new dT.
+    #[test]
+    fn v8_as_time_follows_the_raster_markers() {
+        let s = signal();
+        let mut w = WaveView::new(1, &s, WaveMode::Signal);
+        let mut h = crate::ui_kit::harness::Harness::new();
+        let mut sel = Selection::default().with_time(800, 1997);
+        w.open_vmw(&s, &sel);
+        let dt = 1197.0 / SR;
+        {
+            let v = w.vmw_mut().unwrap();
+            v.set_as_time(true, Some(dt));
+            assert_eq!(v.as_time(), (true, 1));
+            v.set_mult(5);
+        }
+        settle(&mut h, &mut w, &mut sel);
+        let ts = w.vmw_mut().unwrap().period();
+        assert!((ts - 5.0 * dt).abs() < 1e-12, "{ts}");
+        // Drag the second marker (its ▼) an eighth of a line to the right.
+        let v = w.vmw_mut().unwrap();
+        let r = v.raster_rect();
+        let col = crate::vmw_view::marker_column(1997.0 / SR, v.start(), ts) as f32;
+        let a = pos2(r.left() + col * r.width(), r.top() + 4.0);
+        let b = a + egui::vec2(0.125 * r.width(), 0.0);
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        h.frame(vec![Event::PointerMoved(a)], &mut f);
+        h.frame(vec![btn(a, true)], &mut f);
+        for k in 1..=6 {
+            h.frame(
+                vec![Event::PointerMoved(a + (b - a) * (k as f32 / 6.0))],
+                &mut f,
+            );
+        }
+        drop(f);
+        assert_eq!(sel.time, Some((800, 2745)), "moved by 1/8 × 5 dT");
+        assert!(
+            (w.vmw_mut().unwrap().period() - ts).abs() < 1e-12,
+            "TS stays during the drag"
+        );
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        h.frame(vec![btn(b, false)], &mut f);
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        let v = w.vmw_mut().unwrap();
+        assert_eq!(v.as_time(), (true, 5));
+        assert!(
+            (v.period() - 5.0 * 1945.0 / SR).abs() < 1e-12,
+            "{}",
+            v.period()
+        );
+        // Back to WaveForm, new markers, VMW again: As time stays, TS = 5 × the new dT.
+        w.vmw_mode = false;
+        sel = Selection::default().with_time(1000, 1800);
+        w.open_vmw(&s, &sel);
+        let v = w.vmw_mut().unwrap();
+        assert_eq!(v.as_time(), (true, 5));
+        assert!(
+            (v.period() - 5.0 * 800.0 / SR).abs() < 1e-12,
+            "{}",
+            v.period()
+        );
+        assert_eq!(v.start(), 1000.0 / SR);
+    }
+
+    /// V-9: the ACF window's `- VMW -` asks for the source's VMW with TS = the refined lag of
+    /// the markers (U-23), or the strongest peak's refined lag without markers; the source's
+    /// WF opens VMW with that TS. Disabled outside the ACF / without either.
+    #[test]
+    fn v9_vmw_from_the_acf_takes_the_refined_lag() {
+        let (mut w, s, mut h) = super::tests::u23_acf_window();
+        crate::tour::set_active(&h.ctx, true);
+        let mut sel = Selection::default().with_time(0, 848);
+        assert!(w.snap_markers(&mut sel, &s, None));
+        let lag = w.marker_dt(&sel).unwrap();
+        assert!((lag * SR - super::tests::U23_P).abs() < 0.01);
+        assert_eq!(w.acf_vmw_period(&sel), Some(lag));
+        // Without markers: the strongest peak (the first period), refined too.
+        let p = w.acf_vmw_period(&Selection::default()).unwrap();
+        assert!((p * SR - super::tests::U23_P).abs() < 0.01, "{}", p * SR);
+        // The button.
+        let mut acts = Vec::new();
+        let mut f = |ui: &mut egui::Ui| {
+            acts.extend(w.ui(ui, &mut sel, &s));
+        };
+        for _ in 0..2 {
+            h.frame(Vec::new(), &mut f);
+        }
+        let b = crate::tour::find_anchor(&h.ctx, "tool:ACF VMW", None).expect("ACF VMW button");
+        h.click(b.center(), PointerButton::Primary, &mut f);
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        let got: Vec<f64> = acts
+            .iter()
+            .filter_map(|a| match a {
+                ViewAction::VmwPeriod(t) => Some(*t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(got, vec![lag], "one request with the refined lag");
+        // A lag of 8 samples or less: the button is disabled (no silent 100 ms fallback).
+        let mut short = Selection::default().with_time(0, 8);
+        assert_eq!(w.acf_vmw_period(&short), Some(8.0 / SR));
+        let mut acts = Vec::new();
+        let mut f = |ui: &mut egui::Ui| {
+            acts.extend(w.ui(ui, &mut short, &s));
+        };
+        h.click(b.center(), PointerButton::Primary, &mut f);
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        assert!(
+            !acts.iter().any(|a| matches!(a, ViewAction::VmwPeriod(_))),
+            "disabled at 8 samples"
+        );
+        // The source's WF: VMW with TS = the lag (markers there are not used for TS).
+        let src = Signal::new(super::tests::u23_periodic(), SR, "x");
+        let mut wf = WaveView::new(2, &src, WaveMode::Signal);
+        let ssel = Selection::default().with_time(4000, 4400);
+        assert_eq!(wf.acf_vmw_period(&ssel), None, "not an ACF window");
+        wf.open_vmw_with(&src, &ssel, Some(lag));
+        assert!(wf.in_vmw());
+        let v = wf.vmw_mut().unwrap();
+        assert!((v.period() - lag).abs() < 1e-15);
+        assert!((v.period() * 1000.0 - 106.667).abs() < 0.001);
+        assert_eq!(v.start(), 0.5, "rows start at the source's first marker");
+        // As time on in the source's VMW (5 × its markers' 50 ms): the ACF's lag still wins,
+        // As time goes off and TS stays the lag over the next frames.
+        let mut sel2 = ssel;
+        {
+            let v = wf.vmw_mut().unwrap();
+            v.set_as_time(true, Some(0.05));
+            v.set_mult(5);
+        }
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = wf.ui(ui, &mut sel2, &src);
+        };
+        for _ in 0..2 {
+            h.frame(Vec::new(), &mut f);
+        }
+        drop(f);
+        assert!(
+            (wf.vmw_mut().unwrap().period() - 0.25).abs() < 1e-12,
+            "5 × 50 ms"
+        );
+        wf.vmw_mode = false;
+        wf.open_vmw_with(&src, &sel2, Some(lag));
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = wf.ui(ui, &mut sel2, &src);
+        };
+        for _ in 0..4 {
+            h.frame(Vec::new(), &mut f);
+        }
+        drop(f);
+        let v = wf.vmw_mut().unwrap();
+        assert!(!v.as_time().0, "an explicit TS switches As time off");
+        assert!(
+            (v.period() - lag).abs() < 1e-15,
+            "TS {} vs {lag}",
+            v.period()
+        );
+    }
+}
+
+#[cfg(test)]
+mod v14_tester_tests;
+
+#[cfg(test)]
+mod v15_tests;
+
+#[cfg(test)]
+mod v15_tester_tests;

@@ -17,6 +17,7 @@ const SR: f64 = 8000.0;
 
 fn params() -> StftParams {
     StftParams {
+        avg: 1,
         fft_size: 1024,
         hop: 1024,
         window: WindowKind::Kaiser { beta: 8.0 },

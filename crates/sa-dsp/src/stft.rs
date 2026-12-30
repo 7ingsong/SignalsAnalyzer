@@ -15,8 +15,20 @@
 //! * Complex signals give `N` fftshifted bins:
 //!   bin `k` is `(k − N/2)·sr/N`, i.e. `−sr/2 .. +sr/2 − sr/N`.
 //! * Every column also yields its peak (maximum dB over all bins), used by ALC.
-//! * The display converts these levels to SA's scale ([`crate::level`]); HRes
+//! * The display converts these levels to SA's scale ([`crate::level`]) or to a power
+//!   spectral density in dB/Hz ([`crate::level::psd_offset_db`], S-10); HRes
 //!   ([`crate::hres`]) is a display post-process of the pooled columns, not part of the STFT.
+//! * **Avg** (S-10, GitHub #45; [`StftParams::avg`] = K > 1): Welch averaging. Column `c` is
+//!   the mean power of K blocks of N samples with 50 % overlap (step N/2), centred on the
+//!   centre of the plain column's window: block `j` starts at
+//!   `c·hop − (K − 1)·N/4 + j·N/2`, the whole column spans `(K + 1)·N/2` samples. The powers
+//!   are averaged in linear power, then converted to dB with the same normalization, so a
+//!   steady tone keeps its level and the noise floor its mean (its speckle falls by about
+//!   √K). Every block that overlaps the signal counts; its samples outside the signal are
+//!   zero, as in the plain column's zero padding (so every sample, also the first and last
+//!   N/4, is in some block; edge columns read a little lower, as a partial plain column
+//!   does). A column with no such block (not reachable for a column inside the signal) is
+//!   the plain column. K = 1 is the plain STFT above, bit for bit.
 //!
 //! FFT plans are shared; per-thread scratch buffers are allocated once per rayon work item
 //! (via `map_init`), never per column.
@@ -40,8 +52,16 @@ pub const MAX_FFT_SIZE: usize = 65536;
 pub const FLOOR_DB: f32 = -300.0;
 /// Correction applied to the DC and Nyquist bins of a real signal (`20·log10(2)`).
 const DC_NYQUIST_DB: f32 = 6.020_6;
-/// Columns between cancellation checks inside one pooled output column.
+/// Columns between cancellation checks inside one pooled output column (divided by Avg).
 const CANCEL_EVERY: usize = 64;
+/// Largest Avg (Welch blocks per column, S-10).
+pub const MAX_AVG: usize = 8;
+/// The Avg values the UI and the CLI offer (S-10).
+pub const AVG_CHOICES: [usize; 4] = [1, 2, 4, 8];
+
+fn default_avg() -> usize {
+    1
+}
 
 /// STFT parameters (the sonogram's SizeFFT / Shear / WinF).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -52,6 +72,10 @@ pub struct StftParams {
     pub hop: usize,
     /// Window function.
     pub window: WindowKind,
+    /// Avg (S-10): Welch blocks averaged per column, `1..=MAX_AVG` (1: plain STFT; see the
+    /// module docs). Absent in data saved before it existed: 1.
+    #[serde(default = "default_avg")]
+    pub avg: usize,
 }
 
 impl Default for StftParams {
@@ -60,6 +84,7 @@ impl Default for StftParams {
             fft_size: 1024,
             hop: 1024,
             window: WindowKind::default(),
+            avg: 1,
         }
     }
 }
@@ -71,6 +96,8 @@ pub enum StftError {
     BadFftSize(usize),
     /// `hop` is zero.
     BadHop,
+    /// `avg` is not in `1..=MAX_AVG`.
+    BadAvg(usize),
 }
 
 impl std::fmt::Display for StftError {
@@ -81,6 +108,7 @@ impl std::fmt::Display for StftError {
                 "SizeFFT must be a power of two between {MIN_FFT_SIZE} and {MAX_FFT_SIZE}, got {n}"
             ),
             StftError::BadHop => f.write_str("Shear must be at least 1 sample"),
+            StftError::BadAvg(k) => write!(f, "Avg must be between 1 and {MAX_AVG}, got {k}"),
         }
     }
 }
@@ -102,7 +130,25 @@ impl StftParams {
         if self.hop == 0 {
             return Err(StftError::BadHop);
         }
+        if !(1..=MAX_AVG).contains(&self.avg) {
+            return Err(StftError::BadAvg(self.avg));
+        }
         Ok(())
+    }
+
+    /// Samples one column spans: N, with Avg K > 1 `(K + 1)·N/2` (S-10).
+    pub fn column_span(&self) -> usize {
+        if self.avg <= 1 {
+            self.fft_size
+        } else {
+            (self.avg + 1) * self.fft_size / 2
+        }
+    }
+
+    /// Start (may be negative) of Welch block `j` of column `c` (see the module docs).
+    fn block_start(&self, c: usize, j: usize) -> i64 {
+        let n = self.fft_size as i64;
+        (c * self.hop) as i64 - (self.avg.max(1) as i64 - 1) * n / 4 + j as i64 * n / 2
     }
 
     /// Number of columns for a signal of `len` samples (see the module docs).
@@ -181,6 +227,8 @@ struct Worker {
     scratch: Vec<Complex<f32>>,
     col: Vec<f32>,
     acc: Vec<f32>,
+    /// Welch power accumulator (Avg > 1).
+    pow: Vec<f32>,
 }
 
 /// A full (or partial) spectrogram: `cols × bins` dB values, column-major.
@@ -274,7 +322,92 @@ impl Stft {
             scratch: vec![Complex::new(0.0, 0.0); scratch_len],
             col: vec![0.0; self.n_bins()],
             acc: vec![0.0; self.n_bins()],
+            pow: if self.params.avg > 1 {
+                vec![0.0; self.n_bins()]
+            } else {
+                Vec::new()
+            },
         }
+    }
+
+    /// Column `c` with Avg K > 1 (Welch, see the module docs) into `out`; returns its peak.
+    fn welch_column_into(
+        &self,
+        w: &mut Worker,
+        samples: &Samples,
+        c: usize,
+        out: &mut [f32],
+    ) -> f32 {
+        let n = self.params.fft_size;
+        let len = samples.len() as i64;
+        let mut pow = std::mem::take(&mut w.pow);
+        pow.fill(0.0);
+        let mut count = 0usize;
+        for j in 0..self.params.avg {
+            let s = self.params.block_start(c, j);
+            if s + n as i64 <= 0 || s >= len {
+                continue;
+            }
+            // The part of the block inside the signal: offsets [i0, i1) of samples s + i.
+            let i0 = (-s).max(0) as usize;
+            let i1 = (len - s).min(n as i64) as usize;
+            let s0 = (s + i0 as i64) as usize;
+            count += 1;
+            match (&self.plan, samples) {
+                (Plan::Real(plan), Samples::Real(x)) => {
+                    w.real_in.fill(0.0);
+                    for ((d, &v), &wi) in w.real_in[i0..i1]
+                        .iter_mut()
+                        .zip(&x[s0..s0 + (i1 - i0)])
+                        .zip(&self.win[i0..i1])
+                    {
+                        *d = v * wi;
+                    }
+                    plan.process_with_scratch(&mut w.real_in, &mut w.spec, &mut w.scratch)
+                        .expect("buffer sizes match the plan");
+                    for (p, v) in pow.iter_mut().zip(&w.spec) {
+                        *p += v.norm_sqr();
+                    }
+                }
+                (Plan::Complex(plan), Samples::Complex(x)) => {
+                    w.spec.fill(Complex::new(0.0, 0.0));
+                    for ((d, &v), &wi) in w.spec[i0..i1]
+                        .iter_mut()
+                        .zip(&x[s0..s0 + (i1 - i0)])
+                        .zip(&self.win[i0..i1])
+                    {
+                        *d = Complex::new(v.re * wi, v.im * wi);
+                    }
+                    plan.process_with_scratch(&mut w.spec, &mut w.scratch);
+                    let half = n / 2;
+                    for (k, p) in pow.iter_mut().enumerate().take(n) {
+                        *p += w.spec[(k + half) % n].norm_sqr();
+                    }
+                }
+                _ => panic!("Stft planned for {:?} got other samples", self.kind),
+            }
+        }
+        if count == 0 {
+            // No block overlaps the signal: the plain (zero-padded) column.
+            w.pow = pow;
+            return self.plain_column_into(w, samples, c, out);
+        }
+        let inv = 1.0 / count as f32;
+        for (o, &p) in out.iter_mut().zip(&pow) {
+            *o = self.to_db(p * inv);
+        }
+        w.pow = pow;
+        if self.kind == SignalKind::Real {
+            for k in [0, n / 2] {
+                if out[k] > FLOOR_DB {
+                    out[k] = (out[k] - DC_NYQUIST_DB).max(FLOOR_DB);
+                }
+            }
+        }
+        out.iter()
+            .take(self.n_bins())
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max)
     }
 
     /// Compute column `c` of `samples` into `out` (`n_bins` values) and return its peak.
@@ -282,6 +415,21 @@ impl Stft {
     /// # Panics
     /// If `samples` is not of the kind this engine was planned for, or `out` is too short.
     fn column_into(&self, w: &mut Worker, samples: &Samples, c: usize, out: &mut [f32]) -> f32 {
+        if self.params.avg > 1 {
+            self.welch_column_into(w, samples, c, out)
+        } else {
+            self.plain_column_into(w, samples, c, out)
+        }
+    }
+
+    /// Column `c` of the plain STFT (Avg 1) into `out`; returns its peak.
+    fn plain_column_into(
+        &self,
+        w: &mut Worker,
+        samples: &Samples,
+        c: usize,
+        out: &mut [f32],
+    ) -> f32 {
         let n = self.params.fft_size;
         let start = self.params.column_start(c);
         match (&self.plan, samples) {
@@ -401,6 +549,8 @@ impl Stft {
             return if cancel() { Err(Cancelled) } else { Ok(()) };
         }
         let src = bin_range.start * bin_pool..(bin_range.end * bin_pool).min(self.n_bins());
+        // Avg K costs K FFTs per column: check as often in FFTs as with K = 1.
+        let cancel_every = (CANCEL_EVERY / self.params.avg.max(1)).max(1);
         out.par_chunks_mut(nb)
             .zip(peaks.par_iter_mut())
             .enumerate()
@@ -421,7 +571,7 @@ impl Stft {
                     let mut acc = std::mem::take(&mut w.acc);
                     *p = self.column_into(w, samples, c0, &mut acc);
                     for c in c0 + 1..c1 {
-                        if (c - c0).is_multiple_of(CANCEL_EVERY) && cancel() {
+                        if (c - c0).is_multiple_of(cancel_every) && cancel() {
                             w.col = col;
                             w.acc = acc;
                             return Err(Cancelled);
@@ -482,6 +632,7 @@ mod tests {
             fft_size: n,
             hop,
             window,
+            avg: 1,
         }
     }
 
@@ -760,6 +911,197 @@ mod tests {
         assert_eq!(s.cols, 1 + (4096 - 1024) / 256);
         for c in 0..s.cols {
             assert_eq!(argmax(s.column(c)), 64);
+        }
+    }
+
+    fn avg_params(n: usize, hop: usize, window: WindowKind, avg: usize) -> StftParams {
+        StftParams {
+            avg,
+            ..params(n, hop, window)
+        }
+    }
+
+    /// Avg 1 is the plain STFT bit for bit: a reference written out here (window, real FFT,
+    /// `10·log10 + offset`, DC/Nyquist correction) gives the same bits.
+    #[test]
+    fn avg1_is_the_plain_stft_bit_for_bit() {
+        let n = 256;
+        let x = sa_gen::add_awgn(&sa_gen::tone(8000.0, n * 9 + 77, 1234.5, 0.4, 0.1), 5.0, 11);
+        let stft = Stft::new(params(n, 96, WindowKind::default()), SignalKind::Real).unwrap();
+        let s = stft.compute_all(&x, 1);
+        let v = x.as_real().unwrap();
+        let win = Window::new_symmetric(WindowKind::default(), n).coeffs_f32();
+        let offset =
+            (-20.0 * (Window::new_symmetric(WindowKind::default(), n).sum() / 2.0).log10()) as f32;
+        let plan = RealFftPlanner::<f32>::new().plan_fft_forward(n);
+        for c in 0..s.cols {
+            let mut buf = vec![0.0f32; n];
+            for i in 0..n {
+                if let Some(&xv) = v.get(c * 96 + i) {
+                    buf[i] = xv * win[i];
+                }
+            }
+            let mut spec = plan.make_output_vec();
+            plan.process(&mut buf, &mut spec).unwrap();
+            let mut want: Vec<f32> = spec
+                .iter()
+                .map(|z| {
+                    let p = z.norm_sqr();
+                    if p > 0.0 {
+                        (10.0 * p.log10() + offset).max(FLOOR_DB)
+                    } else {
+                        FLOOR_DB
+                    }
+                })
+                .collect();
+            for k in [0, n / 2] {
+                if want[k] > FLOOR_DB {
+                    want[k] = (want[k] - DC_NYQUIST_DB).max(FLOOR_DB);
+                }
+            }
+            let got = s.column(c);
+            for k in 0..want.len() {
+                assert_eq!(got[k].to_bits(), want[k].to_bits(), "col {c} bin {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn avg_validation_and_span() {
+        assert_eq!(
+            avg_params(1024, 256, WindowKind::Hann, 0).validate(),
+            Err(StftError::BadAvg(0))
+        );
+        assert_eq!(
+            avg_params(1024, 256, WindowKind::Hann, 9).validate(),
+            Err(StftError::BadAvg(9))
+        );
+        for k in AVG_CHOICES {
+            assert!(
+                avg_params(1024, 256, WindowKind::Hann, k)
+                    .validate()
+                    .is_ok()
+            );
+        }
+        assert_eq!(
+            avg_params(1024, 256, WindowKind::Hann, 1).column_span(),
+            1024
+        );
+        assert_eq!(
+            avg_params(1024, 256, WindowKind::Hann, 4).column_span(),
+            2560
+        );
+        assert_eq!(
+            avg_params(1024, 256, WindowKind::Hann, 8).column_span(),
+            4608
+        );
+        // Blocks are centred on the plain column's window centre.
+        let p = avg_params(1024, 256, WindowKind::Hann, 4);
+        let c = 10;
+        let first = p.block_start(c, 0);
+        let last = p.block_start(c, 3) + 1024;
+        assert_eq!(first + last, 2 * (c as i64 * 256 + 512));
+        // Old data without the field reads Avg 1.
+        let old: StftParams =
+            serde_json::from_str(r#"{"fft_size":512,"hop":128,"window":"Hann"}"#).unwrap();
+        assert_eq!(old.avg, 1);
+    }
+
+    /// Welch: a steady tone keeps its level, a single block equals the plain column when only
+    /// one whole block fits, and a mean of K identical blocks of a periodic signal equals one.
+    #[test]
+    fn welch_keeps_tone_level_and_handles_edges() {
+        let sr = 8000.0;
+        let n = 256;
+        let x = sa_gen::tone(sr, n * 40, 100.0 * sr / n as f64 * 0.25, 1.0, 0.3);
+        let plain = Stft::new(params(n, 64, WindowKind::Hann), SignalKind::Real)
+            .unwrap()
+            .compute_all(&x, 1);
+        for k in [2usize, 4, 8] {
+            let st = Stft::new(avg_params(n, 64, WindowKind::Hann, k), SignalKind::Real).unwrap();
+            let s = st.compute_all(&x, 1);
+            assert_eq!(s.cols, plain.cols);
+            let mid = s.cols / 2;
+            assert_eq!(argmax(s.column(mid)), 25);
+            assert!(
+                (s.column(mid)[25] - plain.column(mid)[25]).abs() < 0.02,
+                "K {k}: {} vs {}",
+                s.column(mid)[25],
+                plain.column(mid)[25]
+            );
+            // Every column has some value (edges: fewer blocks or the plain column).
+            assert!(s.peaks.iter().all(|&p| p > -10.0), "K {k}");
+        }
+        // A signal shorter than N: one column of zero-padded blocks, the tone in its bin.
+        let short = sa_gen::tone(sr, 200, 1000.0, 1.0, 0.0);
+        let b = Stft::new(avg_params(n, 64, WindowKind::Hann, 4), SignalKind::Real)
+            .unwrap()
+            .compute_all(&short, 1);
+        assert_eq!(b.cols, 1);
+        assert_eq!(argmax(b.column(0)), 32);
+        // Complex signals: the tone at its fftshifted bin, the same level.
+        let z = sa_gen::complex_tone(sr, n * 20, -1000.0, 1.0);
+        let s = Stft::new(avg_params(n, n, WindowKind::Hann, 4), SignalKind::Complex)
+            .unwrap()
+            .compute_all(&z, 1);
+        let b = argmax(s.column(10));
+        assert_eq!(b, n / 2 - 32);
+        assert!(s.column(10)[b].abs() < 0.01);
+    }
+
+    /// Welch reduces the speckle of a noise floor (std of the dB values) by about √K.
+    #[test]
+    fn welch_reduces_the_noise_speckle() {
+        let n = 512;
+        let x = sa_gen::white_noise(n * 400, 0.1, false, 5);
+        let std_db = |k: usize| {
+            let s = Stft::new(avg_params(n, n, WindowKind::Hann, k), SignalKind::Real)
+                .unwrap()
+                .compute_all(&x, 1);
+            let vals: Vec<f64> = (8..s.cols - 8)
+                .flat_map(|c| s.column(c)[1..s.bins - 1].to_vec())
+                .map(f64::from)
+                .collect();
+            let m = vals.iter().sum::<f64>() / vals.len() as f64;
+            (vals.iter().map(|v| (v - m) * (v - m)).sum::<f64>() / vals.len() as f64).sqrt()
+        };
+        let s1 = std_db(1);
+        assert!((5.0..6.2).contains(&s1), "K 1: {s1}");
+        let mut prev = s1;
+        for k in [2usize, 4, 8] {
+            let sk = std_db(k);
+            // Overlapping Hann blocks are slightly correlated: within 1.35× of σ/√K.
+            assert!(sk < prev, "K {k}: {sk} ≥ {prev}");
+            assert!(sk < 1.35 * s1 / (k as f64).sqrt(), "K {k}: {sk} vs {s1}");
+            assert!(sk > 0.8 * s1 / (k as f64).sqrt(), "K {k}: {sk} vs {s1}");
+            prev = sk;
+        }
+    }
+
+    /// Every sample is in some block: a burst in the first or last N/8 samples (outside every
+    /// whole block when Shear is a multiple of N/2) shows in the edge column at every Avg.
+    #[test]
+    fn welch_edge_bursts_are_visible() {
+        let sr = 8000.0;
+        let n = 256;
+        let len = n * 16;
+        let tone = sa_gen::tone(sr, n / 8, 2000.0, 1.0, 0.0);
+        for at_end in [false, true] {
+            let mut v = vec![0.0f32; len];
+            let o = if at_end { len - n / 8 } else { 0 };
+            v[o..o + n / 8].copy_from_slice(tone.as_real().unwrap());
+            let x: Samples = v.into();
+            for hop in [n / 2, n] {
+                for k in [2usize, 4, 8] {
+                    let s = Stft::new(avg_params(n, hop, WindowKind::Hann, k), SignalKind::Real)
+                        .unwrap()
+                        .compute_all(&x, 1);
+                    let c = if at_end { s.cols - 1 } else { 0 };
+                    let col = s.column(c);
+                    assert_eq!(argmax(col), 64, "end {at_end} hop {hop} K {k}");
+                    assert!(col[64] > -40.0, "end {at_end} hop {hop} K {k}: {}", col[64]);
+                }
+            }
         }
     }
 }

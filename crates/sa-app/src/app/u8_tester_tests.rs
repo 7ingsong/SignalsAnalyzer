@@ -12,6 +12,8 @@ use sa_core::{Complex32, Samples};
 use std::time::{Duration, Instant};
 
 const SCREEN: egui::Vec2 = egui::vec2(1400.0, 900.0);
+/// Longest wait of [`Run::shot_when`] for a trace to be drawn.
+const SHOT_WAIT: Duration = Duration::from_secs(20);
 const SR: f64 = 8000.0;
 /// Burst onset / end (samples) of the test records (2 s at 8 kHz).
 const LEN: usize = 16_000;
@@ -62,6 +64,23 @@ impl Run {
         let sh = shapes(&out);
         out.drop_without_applying_deltas();
         sh
+    }
+
+    /// Shots until `ready` accepts the painted shapes (jobs polled in between), at most
+    /// [`SHOT_WAIT`]; returns the last shapes either way (the caller's assertion reports a
+    /// timeout). A slow runner (CI) can deliver a background result after `settle`, or show a
+    /// window still fading in (its colours not yet the trace colours): a fixed number of
+    /// frames before the read-back was flaky there.
+    fn shot_when(&mut self, mut ready: impl FnMut(&mut Run, &[Shape]) -> bool) -> Vec<Shape> {
+        let t0 = Instant::now();
+        loop {
+            let sh = self.shot();
+            if ready(self, &sh) || t0.elapsed() > SHOT_WAIT {
+                return sh;
+            }
+            self.a.poll_jobs();
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn frames(&mut self, n: usize) {
@@ -156,13 +175,13 @@ impl Run {
         *self.a.graph.ids().last().unwrap()
     }
 
-    /// Frames until the sonogram (and its strip's pyramid) are settled.
+    /// Frames until the sonogram (and its strip's pyramid) are settled and no job runs.
     fn settle(&mut self, id: DocId) {
         let t0 = Instant::now();
         loop {
             self.frame(Vec::new());
             self.a.poll_jobs();
-            if self.sono(id).is_settled() {
+            if self.sono(id).is_settled() && self.a.jobs.is_empty() {
                 break;
             }
             assert!(t0.elapsed() < Duration::from_secs(60), "settle timed out");
@@ -346,6 +365,30 @@ fn trace(sh: &[Shape], col: Color32, rect: Rect) -> Vec<Pos2> {
     best
 }
 
+/// What the strip painted (for a failed trace read-back): the strip state and the colours
+/// and point counts of the paths in its rectangle.
+fn strip_diag(r: &Run, id: DocId, sh: &[Shape]) -> String {
+    let rect = r.strip(id);
+    let paths: Vec<String> = sh
+        .iter()
+        .filter_map(|s| match s {
+            Shape::Path(p) if p.points.iter().any(|q| rect.expand(3.0).contains(*q)) => {
+                Some(format!("{:?} × {}", p.stroke.color, p.points.len()))
+            }
+            _ => None,
+        })
+        .collect();
+    let v = r.sono(id);
+    format!(
+        "strip {rect:?}, plot {:?}, show {}, settled {}, jobs {}, range {:?}, paths {paths:?}",
+        v.last_plot(),
+        v.show_waveform,
+        v.is_settled(),
+        r.a.jobs.len(),
+        v.session_state().range,
+    )
+}
+
 /// Vertical line segments of colour `col` spanning `rect` (marker lines): their x.
 fn v_lines(sh: &[Shape], col: Color32, rect: Rect) -> Vec<f32> {
     let mut xs: Vec<f32> = sh
@@ -435,7 +478,13 @@ fn median_dx(pts: &[Pos2]) -> f32 {
 
 /// The strip's burst onset is at the x of the onset time on the sonogram's drawn time axis.
 fn check_alignment(r: &mut Run, id: DocId, complex: bool, what: &str) {
-    let sh = r.shot();
+    let iq = r.sono(id).session_state().waveform_iq.unwrap_or_default();
+    let col = if complex && iq == IqTrace::Magnitude {
+        STRIP_MAG
+    } else {
+        STRIP_REAL
+    };
+    let sh = r.shot_when(|r, sh| trace(sh, col, r.strip(id)).len() > 1);
     let plot = r.sono(id).last_plot();
     let strip = r.strip(id);
     assert_eq!(
@@ -457,14 +506,17 @@ fn check_alignment(r: &mut Run, id: DocId, complex: bool, what: &str) {
     // samples (straight or band-limited) crosses half the peak half-way, at ON − ½.
     let t_on = (ON as f64 - 0.5) / SR;
     let want = axis_x(&ticks, t_on);
-    let iq = r.sono(id).session_state().waveform_iq.unwrap_or_default();
-    let (col, zero) = if complex && iq == IqTrace::Magnitude {
-        (STRIP_MAG, strip.bottom() - 3.0)
+    let zero = if col == STRIP_MAG {
+        strip.bottom() - 3.0
     } else {
-        (STRIP_REAL, strip.center().y)
+        strip.center().y
     };
     let pts = trace(&sh, col, strip);
-    assert!(pts.len() > 1, "{what}: no strip trace");
+    assert!(
+        pts.len() > 1,
+        "{what}: no strip trace; {}",
+        strip_diag(r, id, &sh)
+    );
     let got = onset_x(&pts, zero).unwrap_or_else(|| panic!("{what}: no onset"));
     let px_per_sample = plot.width() as f64 / ((t1 - t0) * SR);
     let tol = 1.5 + 0.15 * px_per_sample as f32;
@@ -548,7 +600,7 @@ fn strip_trace_at(r: &mut Run, id: DocId, pps: f64, col: Color32) -> (Vec<Pos2>,
     let t0 = 0.95;
     r.set_span(id, t0, t0 + span);
     r.settle(id);
-    let sh = r.shot();
+    let sh = r.shot_when(|r, sh| trace(sh, col, r.strip(id)).len() > 1);
     let [a, b, ..] = r.range(id);
     assert!(
         ((b - a) - span).abs() < 1e-9,
@@ -655,9 +707,16 @@ fn wf_switches_to_sinc_at_four_px_per_sample() {
             .unwrap()
             .set_time_span((t0, t0 + span_s));
         r.frames(4);
-        let sh = r.shot();
-        let (a, b) = r.a.views[&id].wave.as_ref().unwrap().time_span().unwrap();
         let screen = Rect::from_min_size(Pos2::ZERO, SCREEN);
+        let sh = r.shot_when(|r, sh| {
+            let settled =
+                r.a.views
+                    .get_mut(&id)
+                    .and_then(|v| v.wave.as_mut())
+                    .is_some_and(|w| w.is_settled());
+            settled && trace(sh, WF_TRACE, screen).len() > 1
+        });
+        let (a, b) = r.a.views[&id].wave.as_ref().unwrap().time_span().unwrap();
         (trace(&sh, WF_TRACE, screen), (b - a) * SR)
     };
     // The canvas width from a lines view: one vertex per sample.
@@ -948,7 +1007,10 @@ fn strip_session_round_trip_off_keeps_settings() {
     b.click(cb.center());
     b.settle(id2);
     assert!((b.strip(id2).height() - 222.0).abs() < 0.5);
-    let sh = b.shot();
+    let sh = b.shot_when(|b, sh| {
+        let s = b.strip(id2);
+        trace(sh, STRIP_REAL, s).len() > 1 && trace(sh, STRIP_Q, s).len() > 1
+    });
     let s = b.strip(id2);
     assert!(trace(&sh, STRIP_REAL, s).len() > 1, "I drawn");
     assert!(trace(&sh, STRIP_Q, s).len() > 1, "Q drawn");
@@ -991,7 +1053,8 @@ fn strip_context_menu() {
     };
     pick(&mut r, "I and Q");
     assert_eq!(r.sono(id).session_state().waveform_iq, Some(IqTrace::IandQ));
-    let sh = r.shot();
+    let sh =
+        r.shot_when(|_, sh| trace(sh, STRIP_REAL, s).len() > 1 && trace(sh, STRIP_Q, s).len() > 1);
     assert!(trace(&sh, STRIP_REAL, s).len() > 1 && trace(&sh, STRIP_Q, s).len() > 1);
     assert!(trace(&sh, STRIP_MAG, s).is_empty());
     pick(&mut r, "|I+jQ| (envelope)");
@@ -999,7 +1062,7 @@ fn strip_context_menu() {
         r.sono(id).session_state().waveform_iq,
         Some(IqTrace::Magnitude)
     );
-    let sh = r.shot();
+    let sh = r.shot_when(|_, sh| trace(sh, STRIP_MAG, s).len() > 1);
     assert!(trace(&sh, STRIP_MAG, s).len() > 1);
     assert!(trace(&sh, STRIP_Q, s).is_empty());
     assert_eq!(

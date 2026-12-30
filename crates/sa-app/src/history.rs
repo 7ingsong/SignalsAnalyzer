@@ -7,13 +7,18 @@
 //!   of the samples when that is still in memory, else by replaying the operation from the
 //!   parent (or source).
 //! * **Closed** (the user closed one window, or a branch): Undo reopens, Redo closes again.
-//! * **Edit** of a window by the user: V/H markers and the sonogram toolbar settings
+//! * **Edit** of a window by the user: V/H markers (also the H markers of a phase-detector
+//!   WF window, U-25, and the VMW raster's row markers, V-12) and the sonogram toolbar settings
 //!   (SizeFFT, Shear, WinF, Image…). A change is committed when no mouse button is down, so a
 //!   marker drag is one step; further changes of the same kind on the same window within
 //!   [`COALESCE_SECS`] merge into that step (typing, scrolling a combo) — never across an Undo
 //!   or Redo. The document's parameters (Br, carrier, n-Ary…) are not edits: they are
 //!   measurement results written by the program (and shared with the session's Br / Sc), so
-//!   Undo never rewinds them.
+//!   Undo never rewinds them — except when the user writes several of them at once:
+//! * **Params**: Classify's "Apply to document" (K-5) wrote Br / carrier / n-Ary / shift; Undo
+//!   puts back only the fields it changed, Redo writes them again ([`ParamsChange`]). A field
+//!   another tool wrote since (ADP's "Set as Br", Find CT…) is left as it is, with a note in
+//!   the status bar. The session's Br / Sc stay: they are the last measurement.
 //!
 //! Reopening is a background job: the step waits in [`History::pending`] and moves to the
 //! other stack only when the documents are back ([`History::finish`]); if none came back it
@@ -25,7 +30,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use sa_core::{DocId, Selection, Signal};
+use sa_core::{DocId, Param, Selection, Signal, SignalParams};
 use sa_session::{NodeRecord, Recipe, SourceRecord, WindowRecord};
 
 use crate::sonogram_view::SonoSettings;
@@ -42,8 +47,22 @@ pub const KEEP_MAX_BYTES: u64 = 256 << 20;
 pub struct DocState {
     /// V/H markers.
     pub selection: Selection,
+    /// The WF window's own H markers (Sum / phase-detector output, U-25); `[None, None]`
+    /// without a WF window.
+    pub wave_h: [Option<f64>; 2],
+    /// Value of the WF window's fixed (red) H marker (D-20, U-25). Fixing / freeing a marker
+    /// is not an Undo step of its own; a step that changes the markers keeps it.
+    pub wave_h_fixed: Option<f64>,
     /// Sonogram toolbar settings (`None` for a window without a sonogram).
     pub sono: Option<SonoSettings>,
+    /// The VMW raster's row markers (V-12), absolute times (s); `None` without them.
+    pub vmw_rows: Option<(f64, f64)>,
+    /// Sub-sample refinements of the WF window's V markers `(sample, offset)` (U-23 Peak,
+    /// V-15 VMW edge snap): carried with the markers so that Undo / Redo of a snap give the
+    /// exact dT back, with the key of the correlation curve they were measured on (a step
+    /// restored after the curve changed drops them). Not an edit of its own (like the fixed
+    /// H marker).
+    pub wave_refined: (Option<usize>, Vec<(usize, f64)>),
 }
 
 /// Kind of an edit (coalescing groups only edits of one kind).
@@ -57,7 +76,10 @@ pub enum EditKind {
 impl EditKind {
     fn of(a: &DocState, b: &DocState) -> Option<EditKind> {
         let k = [
-            (a.selection != b.selection, EditKind::Markers),
+            (
+                a.selection != b.selection || a.wave_h != b.wave_h || a.vmw_rows != b.vmw_rows,
+                EditKind::Markers,
+            ),
             (a.sono != b.sono, EditKind::Settings),
         ];
         let mut changed = k.iter().filter(|(c, _)| *c).map(|(_, k)| *k);
@@ -95,6 +117,70 @@ pub enum UndoEntry {
         /// Time of the last change merged into this step (s).
         at: f64,
     },
+    /// The document's parameters were written at the user's request (K-5): only the fields
+    /// that changed, each with its value before and after.
+    Params {
+        doc: DocId,
+        change: Box<ParamsChange>,
+        label: String,
+    },
+}
+
+/// The fields of [`SignalParams`] one "Apply to document" (K-5) changed: `(before, after)`
+/// per field, `None` for a field it left alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ParamsChange {
+    pub baud_rate: Option<(Option<Param>, Option<Param>)>,
+    pub carrier: Option<(Option<Param>, Option<Param>)>,
+    pub n_ary: Option<(Option<u32>, Option<u32>)>,
+    pub shift: Option<(Option<Param>, Option<Param>)>,
+}
+
+impl ParamsChange {
+    /// The fields Apply writes that differ between `before` and `after`.
+    pub fn between(before: &SignalParams, after: &SignalParams) -> Self {
+        fn d<T: PartialEq + Copy>(b: T, a: T) -> Option<(T, T)> {
+            (b != a).then_some((b, a))
+        }
+        Self {
+            baud_rate: d(before.baud_rate, after.baud_rate),
+            carrier: d(before.carrier, after.carrier),
+            n_ary: d(before.n_ary, after.n_ary),
+            shift: d(before.shift, after.shift),
+        }
+    }
+
+    /// Undo (`undo`) or redo the change on `p`. A field moves only if it still holds the value
+    /// this step left there (undo: `after`, redo: `before`); the names of the fields left
+    /// alone (written since by another tool) are returned.
+    pub fn restore(&self, p: &mut SignalParams, undo: bool) -> Vec<&'static str> {
+        fn step<T: PartialEq + Copy>(
+            field: &mut T,
+            change: Option<(T, T)>,
+            undo: bool,
+            name: &'static str,
+            kept: &mut Vec<&'static str>,
+        ) {
+            if let Some((before, after)) = change {
+                let (from, to) = if undo {
+                    (after, before)
+                } else {
+                    (before, after)
+                };
+                if *field == from {
+                    *field = to;
+                } else {
+                    kept.push(name);
+                }
+            }
+        }
+        let mut kept = Vec::new();
+        step(&mut p.baud_rate, self.baud_rate, undo, "Br", &mut kept);
+        step(&mut p.carrier, self.carrier, undo, "carrier", &mut kept);
+        step(&mut p.n_ary, self.n_ary, undo, "n-Ary", &mut kept);
+        step(&mut p.shift, self.shift, undo, "shift", &mut kept);
+        kept
+    }
 }
 
 /// What a pending step does once its documents are back.
@@ -123,7 +209,7 @@ impl UndoEntry {
     pub fn docs(&self) -> &[DocId] {
         match self {
             UndoEntry::Created { docs, .. } | UndoEntry::Closed { docs, .. } => docs,
-            UndoEntry::Edit { .. } => &[],
+            UndoEntry::Edit { .. } | UndoEntry::Params { .. } => &[],
         }
     }
 
@@ -140,7 +226,8 @@ impl UndoEntry {
         match self {
             UndoEntry::Created { label, .. }
             | UndoEntry::Closed { label, .. }
-            | UndoEntry::Edit { label, .. } => label,
+            | UndoEntry::Edit { label, .. }
+            | UndoEntry::Params { label, .. } => label,
         }
     }
 }
@@ -266,7 +353,13 @@ impl History {
         {
             *a0 = after.clone();
             *t0 = *at;
-            if a0 == b0 {
+            // The fixed H marker and the markers' refinements alone are not edits (no step of
+            // their own): left out of the comparison.
+            let same = a0.selection == b0.selection
+                && a0.wave_h == b0.wave_h
+                && a0.vmw_rows == b0.vmw_rows
+                && a0.sono == b0.sono;
+            if same {
                 // Back where it started: nothing to undo.
                 self.undo.pop_back();
             }
@@ -288,6 +381,21 @@ impl History {
             return false;
         };
         let Some(kind) = EditKind::of(old, &now_state) else {
+            // Only the fixed H marker changed: no step, but the next step's `before` has it,
+            // and so does the `after` of the step that led here (its Redo brings it back).
+            // The same for the markers' refinements (V-15).
+            if old.wave_h_fixed != now_state.wave_h_fixed
+                || old.wave_refined != now_state.wave_refined
+            {
+                if let Some(UndoEntry::Edit { doc: d, after, .. }) = self.undo.back_mut()
+                    && *d == doc
+                    && **after == *old
+                {
+                    after.wave_h_fixed = now_state.wave_h_fixed;
+                    after.wave_refined = now_state.wave_refined.clone();
+                }
+                self.committed.insert(doc, now_state);
+            }
             return false;
         };
         let before = old.clone();
@@ -484,7 +592,11 @@ mod tests {
     fn st(t: usize) -> DocState {
         DocState {
             selection: Selection::default().with_time(0, t),
+            wave_h: [None, None],
+            wave_h_fixed: None,
             sono: None,
+            vmw_rows: None,
+            wave_refined: (None, Vec::new()),
         }
     }
 
@@ -525,6 +637,7 @@ mod tests {
             level_scale: crate::sonogram_view::LEVEL_SCALE_SA,
             range_auto: true,
             interp: true,
+            avg: 1,
         }
     }
 
@@ -590,6 +703,31 @@ mod tests {
         assert_eq!(h.depth(), (3, 0));
         // No change → nothing.
         assert!(!h.track(d, p, "a", 9.0));
+    }
+
+    /// A coalesced marker step whose V markers come back to the start but whose VMW row
+    /// markers changed is kept (V-12); one whose only other change is the refinements is
+    /// dropped (not an edit of its own, V-15).
+    #[test]
+    fn coalescing_back_to_start_keeps_row_marker_changes() {
+        let mut h = History::default();
+        let d = DocId(1);
+        h.track(d, st(10), "a", 0.0);
+        let mut moved = st(20);
+        moved.vmw_rows = Some((1.0, 2.0));
+        assert!(h.track(d, moved, "a", 1.0));
+        let mut back = st(10);
+        back.vmw_rows = Some((1.0, 2.0));
+        h.track(d, back, "a", 1.2);
+        assert_eq!(h.depth(), (1, 0), "row markers changed: the step stays");
+        // Refinements only: back to the start drops the step.
+        let mut h = History::default();
+        h.track(d, st(10), "a", 0.0);
+        assert!(h.track(d, st(20), "a", 1.0));
+        let mut back = st(10);
+        back.wave_refined = (Some(0), vec![(10, 0.25)]);
+        h.track(d, back, "a", 1.2);
+        assert_eq!(h.depth(), (0, 0), "refinements are no edit of their own");
     }
 
     #[test]
@@ -773,3 +911,6 @@ mod tests {
         assert!(h.sources.is_empty() && h.closed.is_empty());
     }
 }
+
+#[cfg(test)]
+mod v15_tester_tests;
