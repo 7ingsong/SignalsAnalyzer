@@ -1,6 +1,8 @@
 //! Whittaker–Shannon (band-limited) reconstruction of a sampled series between its samples,
 //! for drawing strongly zoomed time plots (U-9: WF, the sonogram's Waveform strip, the FSK
-//! trace, the OFDM review). **Display only**: no measurement or processing uses it.
+//! trace, the OFDM review), and for the FSK / MFSK demodulator's values at the decision
+//! instants below 3 samples per symbol (D-1: a phase-detector output near 2 samples per
+//! symbol, where cubic interpolation loses the levels).
 //!
 //! The kernel is a Kaiser-windowed sinc of ±[`HALF_TAPS`] samples (β = [`BETA`]):
 //! `k(x) = sinc(x) · I0(β·√(1 − (x/32)²)) / I0(β)` for `|x| < 32`. Accuracy targets:

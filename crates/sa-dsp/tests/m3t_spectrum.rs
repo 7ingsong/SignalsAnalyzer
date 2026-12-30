@@ -114,6 +114,7 @@ fn sp1_dc_and_nyquist_convention() {
     assert!((f64::from(last) - 20.0 * 0.25f64.log10()).abs() < 0.02);
     // STFT says the same for DC.
     let st = sa_dsp::stft::StftParams {
+        avg: 1,
         fft_size: 4096,
         hop: 4096,
         window: WindowKind::BlackmanHarris,

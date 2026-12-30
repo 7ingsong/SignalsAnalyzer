@@ -1,40 +1,50 @@
 //! FSK-2 (D-1…D-4) and universal MFSK (D-10…D-14) demodulator window, laid out as SA's
 //! `SA - MFSK dem` (6.2.3.8, shots item232_1, item192_2; spec §5.4).
 //!
-//! * **Top bar**, left to right: the input filter group (`RRC` + cut-off combo, α field +
-//!   slider — shown as in SA, not available yet) · **BR** field (type, Enter; copied from the
+//! * **Top bar**, left to right: the input filter group (U-26, SA 6.2.1.4: `RRC` check box +
+//!   cut-off combo, α field + slider; unchecked = LPF with the combo value as cut-off
+//!   1 Hz … 0.49·Fd, checked = RRC matched filter with the combo value as Br 5 Hz … 0.6·Fd and α
+//!   0.05 … 1; the value defaults to the dem's Br) · **BR** field (type, Enter; copied from the
 //!   global Br when the window opens, spec §3.3) with columns of ▲/▼ spin buttons, one per
-//!   digit (±10, ±1 │ ±0.1 … ±0.00001 Bd) · phase tools: auto phase sync checkbox + `A`
-//!   (adopt the automatic phase and switch to manual), `<= Exactly` (fine phase of the
-//!   decision instant) and `<= Roughly` (coarse phase, manual mode) sliders · levels (2…256)
+//!   digit (±10, ±1 │ ±0.1 … ±0.00001 Bd; as in SA the Br is found by stepping it until the
+//!   level lines are straight) · phase tools: auto phase sync checkbox (SA's: the best sampling
+//!   instant at the Br in the box, which is taken as correct — no Br estimation, D-2) + `A`
+//!   (adopt the automatic phase and switch to manual), `<= Exactly` (fine phase of
+//!   the decision instant) and `<= Roughly` (coarse phase, manual mode) sliders · levels (2…256)
 //!   and `Raw` (HEX bytes with `x` instead of the default 32-symbol map) · `More ▾` (bit
 //!   mapping, invert, differential, format, integrate-and-dump, double half-wave, equal
 //!   spacing, Copy / Save / Bit viewer — our extras, D-4, D-12, D-14).
-//! * **Level display** (black): the values around every decision instant as green → yellow
-//!   → white dot clouds, one column per `bits per pixel` symbols, one band per level; the
+//! * **Level display** (black): the value at every decision instant (point sample at the
+//!   fractional instant) as dots coloured by the symbols per pixel, one column per `bits per pixel`
+//!   symbols, one band per level; the
 //!   white lines are the lines of solution (FSK-2: the decision line, draggable, D-3), the
 //!   blue ▶ markers on the left edge sit on the extreme levels and can be dragged, inner level
-//!   lines too (D-10); level numbers in a black column on the right. The right scroll bar is the brightness,
-//!   the bottom one moves through the symbols. The popup switches the display to the eye
+//!   lines too (D-10); level numbers in a black column on the right. At the right the
+//!   sonogram's colour strip (GitHub #43: symbols per pixel in dB, Bottom / Top, Auto,
+//!   palette); the bottom scroll bar moves through the symbols. The popup switches the display to the eye
 //!   diagram (D-13), the signal trace with the zero-beat lines (D-1) or the histogram of the
 //!   levels at the sync instants with per-level statistics (D-3).
 //! * **Text output** on the right (cyan on black): `SA - MFSK dem`, Levels, Fd, Br, Data as,
 //!   Data (popup: Copy, Save, Bit viewer).
 //! * **Bottom bar**: X scale `< ◀ [bits/pixel] ▶ >` (1…1000; the automatic fit
-//!   is shown with its fractional value and marked `auto`), vertical zoom, progress, filter
-//!   start / back to initial (shown as in SA, not available), `D` = output the bit stream
-//!   (opens the bit viewer, D-30).
+//!   is shown with its fractional value and marked `auto`), vertical zoom, progress, `▶F`
+//!   (run the input filter on the dem's input as a cancellable job, then demodulate the
+//!   filtered signal; U-26), `↺` (back to the initial, unfiltered input; also stops a
+//!   running filter), `D` = output the bit stream (opens the bit viewer, D-30).
 
 use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use egui_plot::{HLine, Line, Plot, PlotPoints, Points, VLine};
-use sa_analysis::fsk::{self, BitMapping, FskDemodParams, FskDemodResult, demod};
+use sa_analysis::fsk::{self, BitMapping, FskDemodParams, FskDemodResult, InputFilter, demod};
 use sa_analysis::phaseplane::BitFormat;
 use sa_core::{DocId, Selection, Signal, SignalParams};
 use std::sync::Arc;
 
 use sa_jobs::{JobHandle, JobOutcome};
+use sa_render::{LevelMap, Palette};
 
+use crate::color_strip::{ColorStrip, StripAxis};
 use crate::info_overlay::{DEFAULT_BR, Shared};
+use crate::marker_tri::{self, TriDir, TriSize};
 use crate::plot_cursor::{PlotDrag, PlotHit};
 use crate::ui_kit;
 
@@ -53,8 +63,46 @@ const MAX_BPP: usize = 1000;
 const NUM_W: f32 = 40.0;
 /// Most symbols drawn into one level-display image (caps bits/pixel × width).
 const MAX_IMG_SYMBOLS: usize = 2_000_000;
+/// Preset list of the input filter's value combo (cut-off / Br; SA's list is not described:
+/// the WF LPF's values, U-24). The dem's Br is offered first.
+const FILTER_LIST: [f64; 10] = [
+    10.0, 30.0, 50.0, 100.0, 300.0, 600.0, 1000.0, 1200.0, 2400.0, 4800.0,
+];
+/// Colour of the input filter's refusal / failure message in the lower bar.
+const FILTER_ERR: Color32 = Color32::from_rgb(255, 120, 90);
 /// Steps of the BR spin columns: 2 columns, then 5 (one per decimal shown).
 const BR_STEPS: [&[f64]; 2] = [&[10.0, 1.0], &[0.1, 0.01, 0.001, 0.0001, 0.00001]];
+
+/// The input filter group's values a new FSK dem starts with (U-32, GitHub #29): the last
+/// ones set by hand in any FSK dem window, across repeated phase-detector runs, documents and
+/// (in `settings.json`) restarts. A session restores its own values.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FskFilterMemory {
+    /// The `RRC` check box (off = LPF).
+    pub rrc: bool,
+    /// The combo value (LPF cut-off / RRC Br); `None`: it follows the dem's Br.
+    pub value: Option<f64>,
+    /// RRC roll-off α.
+    pub alpha: f64,
+}
+
+fn fsk_filter_id() -> egui::Id {
+    egui::Id::unique("sa_fsk_filter_memory")
+}
+
+/// The remembered input filter group ([`FskFilterMemory`]; `None`: none set yet).
+pub fn remembered_fsk_filter(ctx: &egui::Context) -> Option<FskFilterMemory> {
+    ctx.data(|d| d.get_temp(fsk_filter_id())).flatten()
+}
+
+/// Remember the input filter group (the app sets it from `settings.json` at start).
+pub fn remember_fsk_filter(ctx: &egui::Context, m: Option<FskFilterMemory>) {
+    ctx.data_mut(|d| d.insert_temp(fsk_filter_id(), m));
+}
+
+/// Default palette of the level display (GitHub #43): black → green → pale green, the
+/// closest of the sonogram palettes to SA's green / yellow dot clouds on black.
+pub const LV_PALETTE: Palette = Palette::Green;
 
 /// Actions for the app.
 #[derive(Debug, Clone)]
@@ -105,9 +153,29 @@ pub struct FskState {
     bpp: usize,
     bpp_auto: bool,
     vzoom: f64,
-    bright: f64,
     display: FskDisplay,
     rrc_alpha: f64,
+    /// Palette of the level display's colour control (GitHub #43); older sessions (which had
+    /// a brightness instead): [`LV_PALETTE`].
+    #[serde(default)]
+    lv_palette: Option<Palette>,
+    /// Manual Bottom / Top of the level display (dB of the symbols per pixel); `None` (also
+    /// older sessions): Auto.
+    #[serde(default)]
+    lv_levels: Option<LevelMap>,
+    /// Input filter group (U-26): the `RRC` check box (off = LPF); older sessions: off.
+    #[serde(default)]
+    filter_rrc: bool,
+    /// The combo value (LPF cut-off or RRC Br); 0 in older sessions (then the dem's Br).
+    #[serde(default)]
+    filter_value: f64,
+    /// The value was edited by hand (otherwise it follows the dem's Br); older sessions: no.
+    #[serde(default)]
+    filter_value_set: bool,
+    /// The filter applied by `▶F` (the dem works on the filtered input); `None` = the initial
+    /// input (older sessions).
+    #[serde(default)]
+    filtered: Option<InputFilter>,
 }
 
 /// A demodulator window.
@@ -117,7 +185,10 @@ pub struct FskWin {
     doc_title: String,
     pub open: bool,
     sel: Selection,
+    /// The signal the dem works on: [`FskWin::source`], or its filtered copy after `▶F`.
     signal: Signal,
+    /// The initial input (what the window was opened with; `↺` returns to it, U-26).
+    source: Signal,
     pub params: FskDemodParams,
     preset: MapPreset,
     map_text: String,
@@ -125,6 +196,15 @@ pub struct FskWin {
     differential: bool,
     format: BitFormat,
     job: Option<JobHandle<Result<FskDemodResult, String>>>,
+    /// A cancelled demodulation job that has not ended yet: no new job starts before it
+    /// ends, the latest parameters wait (they run then). A Br dragged or stepped with the
+    /// autorepeating arrows changes the parameters every frame; cancelling and restarting a
+    /// job each frame piled up jobs on rayon's pool (the VMW crashed from that pattern, see
+    /// `vmw_view.rs`). At most one runs, plus this one draining.
+    stale_job: Option<JobHandle<Result<FskDemodResult, String>>>,
+    /// Demodulation jobs started (tests).
+    #[cfg(test)]
+    starts: usize,
     result: Option<Arc<FskDemodResult>>,
     error: Option<String>,
     dirty: bool,
@@ -142,8 +222,22 @@ pub struct FskWin {
     full_now: bool,
     /// Vertical zoom of the level display.
     vzoom: f64,
-    /// Brightness of the level display (right scroll bar position 0…0.9).
-    bright: f64,
+    /// Colour control of the level display (GitHub #43): the sonogram's colour strip on the
+    /// symbols per pixel in dB ([`count_db`]).
+    strip: ColorStrip,
+    /// Bottom / Top of the level display's colours (dB of the symbols per pixel).
+    lv_map: LevelMap,
+    /// Palette of the level display.
+    lv_palette: Palette,
+    /// The levels follow the picture ([`auto_level_map`], the strip's Auto).
+    lv_auto: bool,
+    /// Symbol counts per pixel of the shown level display (recoloured on the UI thread when
+    /// the levels or the palette change).
+    lv_counts: Option<Arc<LevelCounts>>,
+    /// Levels and palette the texture was coloured with.
+    tex_colour: Option<(LevelMap, Palette)>,
+    /// Rectangle of the colour strip in the last frame (tests).
+    strip_rect: Rect,
     display: FskDisplay,
     /// Drag of a level / decision line in the trace plot (U-20; Y range frozen meanwhile).
     tr_drag: Option<LvDrag>,
@@ -170,14 +264,34 @@ pub struct FskWin {
     /// Level-display texture and its key.
     tex: Option<egui::TextureHandle>,
     tex_key: Option<TexKey>,
-    /// Level-display image being built, with its key.
-    lv_job: Option<(TexKey, JobHandle<ColorImage>)>,
+    /// Level-display counts being built, with their key.
+    lv_job: Option<(TexKey, JobHandle<LevelCounts>)>,
     /// Key the display wants now (screenshot mode: settled when the texture has it).
     lv_wanted: Option<TexKey>,
     /// Width of the display in the last frame.
     disp_w: usize,
-    /// RRC roll-off of SA's input filter group (not available: shown disabled, cut-off blank).
+    /// RRC roll-off α of the input filter group (0.05…1, U-26).
     rrc_alpha: f64,
+    /// The `RRC` check box of the input filter group (off = LPF).
+    filter_rrc: bool,
+    /// The combo of the input filter group: LPF cut-off (Hz) or RRC Br (Bd); follows the
+    /// dem's Br until it is edited by hand ([`FskWin::filter_value_set`]).
+    filter_value: f64,
+    /// The combo value was edited by hand: it no longer follows the dem's Br (picking the
+    /// `(Br)` entry of its list makes it follow again).
+    filter_value_set: bool,
+    /// The filter `signal` was made with (`None` = the initial input).
+    filtered: Option<InputFilter>,
+    /// The remembered input filter group ([`FskFilterMemory`]) was applied (first frame) or a
+    /// session gave the values.
+    filter_seen: bool,
+    /// The input filter job (`▶F`) and its filter.
+    filt_job: Option<(InputFilter, JobHandle<Result<fsk::FilteredInput, String>>)>,
+    /// Index in the record of `signal`'s first sample: 0 for the initial input, the crop's
+    /// offset after `▶F` (only the V fragment plus a margin is filtered and kept, U-26).
+    sig_off: usize,
+    /// Refusal / failure of the input filter (shown in the lower bar until the next `▶F`).
+    filter_msg: Option<String>,
     /// What the window was opened on: an I/Q document is not demodulated (SA's FSK dem works
     /// on the phase-detector output in Hz).
     input: fsk::DemodInput,
@@ -192,9 +306,9 @@ pub struct FskWin {
 /// differential, format, levels.
 type BitsKey = (u64, u8, String, bool, bool, BitFormat, u32);
 
-/// Key of the level-display texture: result generation, first symbol, symbols per pixel,
-/// size, view range bits, brightness bits.
-type TexKey = (u64, usize, u64, [usize; 2], [u64; 2], u64);
+/// Key of the level-display counts: result generation, first symbol, symbols per pixel,
+/// size, view range bits.
+type TexKey = (u64, usize, u64, [usize; 2], [u64; 2]);
 
 /// Mapped bits of a result, with their text and inversion check.
 #[derive(Debug)]
@@ -212,14 +326,35 @@ pub const BITS_SHOWN: usize = 4000;
 /// Tooltip of the "Equal spacing" buttons (next to the level count and in More ▾).
 const EQUAL_SPACING_TIP: &str = "Reset the inner level lines to equal spacing";
 
-/// Width of the marker strip at the left edge of the level display (the ▶ markers), points.
-const LV_STRIP: f32 = 16.0;
-/// Pick distances of the level display (U-20), points: the ▶ markers in the left strip /
-/// level-number column, the inner level lines there, any line across the dot clouds, and the
-/// FSK-2 decision line. The inner-line distances shrink to a quarter of the line spacing when
-/// lines are dense, so a gap for "move all" remains between them.
-const PICK_MARKER: f32 = 7.0;
+/// The ▶ markers of the level display's outer lines (U-20, U-34) in the style in use: the
+/// marker strip at the left edge is as wide as the drawn triangle ([`TriSize::band`], at
+/// least 16 points as before U-34), and a ▶ picks over its drawn half height
+/// ([`TriSize::pick`]) in the strip / level-number column.
+fn lv_tri() -> TriSize {
+    marker_tri::level().with_min_band(16.0)
+}
+/// Pick distances of the level display (U-20), points: the inner level lines in the left
+/// strip / level-number column, any line across the dot clouds, and the FSK-2 decision line
+/// (the ▶ markers: [`lv_tri`]). The inner-line distances shrink to a quarter of the line
+/// spacing when lines are dense, so a gap for "move all" remains between them.
 const PICK_LINE_STRIP: f32 = 6.0;
+/// The ▶ markers' pick distance outside their drawn triangle (the level-number column, the
+/// strip right of the tip) and its floor, as before U-34.
+const PICK_MARKER_MIN: f32 = 7.0;
+
+/// Pick distance of an outer level line's ▶ at `dx` points right of the plot's left edge
+/// with lines `spacing` points apart (U-20, U-34): the drawn (outlined) triangle's half
+/// height there, at least [`PICK_MARKER_MIN`] and at most half the spacing (above that
+/// floor), so that dense MFSK keeps its "move all" gap between the lines.
+fn lv_marker_tol(dx: f32, spacing: f32) -> f32 {
+    let tri = if (0.0..=lv_tri().outer_depth()).contains(&dx) {
+        lv_tri().outer_half() * (1.0 - dx / lv_tri().outer_depth())
+    } else {
+        0.0
+    };
+    tri.min(PICK_MARKER_MIN.max(0.5 * spacing))
+        .max(PICK_MARKER_MIN)
+}
 const PICK_LINE_PLOT: f32 = 4.0;
 const PICK_DECISION: f32 = 6.0;
 
@@ -558,6 +693,8 @@ impl FskWin {
             doc_title: title.to_string(),
             open: true,
             sel,
+            source: signal.clone(),
+            sig_off: 0,
             signal,
             params: p,
             preset: MapPreset::Natural,
@@ -566,6 +703,9 @@ impl FskWin {
             differential: false,
             format: BitFormat::Symbols,
             job: None,
+            stale_job: None,
+            #[cfg(test)]
+            starts: 0,
             result: None,
             error: None,
             // An I/Q input is never demodulated (the window shows why and offers the phase
@@ -581,7 +721,17 @@ impl FskWin {
             vzoom: 1.0,
             lv_drag: None,
             lv_view: None,
-            bright: 0.3,
+            strip: ColorStrip::default(),
+            lv_map: LevelMap {
+                top_db: 10.0,
+                range_db: 16.0,
+                alc: false,
+            },
+            lv_palette: LV_PALETTE,
+            lv_auto: true,
+            lv_counts: None,
+            tex_colour: None,
+            strip_rect: Rect::NOTHING,
             display: FskDisplay::Levels,
             tr_drag: None,
             tr_reauto: false,
@@ -596,7 +746,14 @@ impl FskWin {
             lv_job: None,
             lv_wanted: None,
             disp_w: 600,
-            rrc_alpha: 0.5,
+            rrc_alpha: fsk::input_filter::DEFAULT_ALPHA,
+            filter_rrc: false,
+            filter_value: br,
+            filter_value_set: false,
+            filtered: None,
+            filter_seen: false,
+            filt_job: None,
+            filter_msg: None,
             input,
             pd_pending: false,
         }
@@ -617,9 +774,14 @@ impl FskWin {
             bpp: self.bpp,
             bpp_auto: self.bpp_auto,
             vzoom: self.vzoom,
-            bright: self.bright,
             display: self.display,
+            lv_palette: Some(self.lv_palette),
+            lv_levels: (!self.lv_auto).then_some(self.lv_map),
             rrc_alpha: self.rrc_alpha,
+            filter_rrc: self.filter_rrc,
+            filter_value: self.filter_value,
+            filter_value_set: self.filter_value_set,
+            filtered: self.filtered,
         }
     }
 
@@ -627,6 +789,9 @@ impl FskWin {
     pub fn restore_session(&mut self, st: &FskState) {
         self.sel = st.sel;
         self.params = st.params.clone();
+        // The window has no Br tracking (as SA, D-2): a session saved by development builds
+        // with the `Track` check box on opens with the automatic phase at the entered Br.
+        self.params.track = false;
         self.preset = st.preset;
         self.map_text = st.map_text.clone();
         self.invert = st.invert;
@@ -639,15 +804,201 @@ impl FskWin {
         if st.vzoom.is_finite() && st.vzoom > 0.0 {
             self.vzoom = st.vzoom;
         }
-        if st.bright.is_finite() {
-            self.bright = st.bright;
+        self.lv_palette = st.lv_palette.unwrap_or(LV_PALETTE);
+        match st.lv_levels {
+            Some(m) if m.top_db.is_finite() && m.range_db.is_finite() && m.range_db > 0.0 => {
+                self.lv_map = m;
+                self.lv_auto = false;
+            }
+            _ => self.lv_auto = true,
         }
+        self.tex_colour = None;
         self.display = st.display;
         if st.rrc_alpha.is_finite() {
-            self.rrc_alpha = st.rrc_alpha;
+            self.rrc_alpha = st.rrc_alpha.clamp(0.05, 1.0);
+        }
+        self.filter_rrc = st.filter_rrc;
+        // The session's values win over the remembered ones (U-32).
+        self.filter_seen = true;
+        self.filter_value_set =
+            st.filter_value_set && st.filter_value.is_finite() && st.filter_value > 0.0;
+        self.filter_value = if self.filter_value_set {
+            st.filter_value
+        } else {
+            // Not edited by hand (also an older session): the dem's Br.
+            self.clamp_filter_value(self.params.br)
+        };
+        // The filtered input is made again from the initial one (the demodulation waits for
+        // it); an older session works on the initial input.
+        self.reset_filter();
+        if let Some(f) = st.filtered {
+            self.start_filter(f);
         }
         self.dirty = self.input != fsk::DemodInput::Iq;
         self.tex_key = None;
+    }
+
+    /// `v` clamped to the value range of the input filter's mode: LPF cut-off 1 Hz … 0.49·Fd,
+    /// RRC Br 5 Hz … 0.6·Fd (U-26; the dem's own Br limit).
+    fn clamp_filter_value(&self, v: f64) -> f64 {
+        let sr = self.source.info.sample_rate;
+        let (lo, hi) = if self.filter_rrc {
+            (
+                fsk::input_filter::RRC_MIN_BR,
+                fsk::input_filter::rrc_max_br(sr),
+            )
+        } else {
+            (
+                fsk::input_filter::LPF_MIN_HZ,
+                fsk::input_filter::lpf_max(sr),
+            )
+        };
+        if !(hi.is_finite() && hi >= lo) || !v.is_finite() {
+            return v;
+        }
+        v.clamp(lo, hi)
+    }
+
+    /// The input filter group's values ([`FskFilterMemory`]).
+    pub fn filter_memory(&self) -> FskFilterMemory {
+        FskFilterMemory {
+            rrc: self.filter_rrc,
+            value: self.filter_value_set.then_some(self.filter_value),
+            alpha: self.rrc_alpha,
+        }
+    }
+
+    /// Take remembered input filter values, the value clamped to this input's range;
+    /// non-finite values are ignored.
+    pub fn apply_filter_memory(&mut self, m: &FskFilterMemory) {
+        self.filter_rrc = m.rrc;
+        if m.alpha.is_finite() {
+            self.rrc_alpha = m.alpha.clamp(0.05, 1.0);
+        }
+        match m.value {
+            Some(v) if v.is_finite() && v > 0.0 => {
+                self.filter_value_set = true;
+                self.filter_value = self.clamp_filter_value(v);
+            }
+            _ => {
+                self.filter_value_set = false;
+                self.filter_value = self.clamp_filter_value(self.params.br);
+            }
+        }
+    }
+
+    /// First frame: start with the remembered input filter (U-32), unless a session gave it.
+    fn take_remembered_filter(&mut self, ctx: &egui::Context) {
+        if std::mem::replace(&mut self.filter_seen, true) {
+            return;
+        }
+        if let Some(m) = remembered_fsk_filter(ctx) {
+            self.apply_filter_memory(&m);
+        }
+    }
+
+    /// The filter of the input filter group's controls (U-26).
+    pub fn filter_controls(&self) -> InputFilter {
+        InputFilter::from_controls(self.filter_rrc, self.filter_value, self.rrc_alpha)
+    }
+
+    /// Set the input filter group's controls (`rrc` = the check box, `value` = cut-off / Br,
+    /// `alpha` = RRC roll-off).
+    #[cfg(test)]
+    pub fn set_filter_controls(&mut self, rrc: bool, value: f64, alpha: f64) {
+        self.filter_rrc = rrc;
+        self.filter_value = value;
+        self.filter_value_set = true;
+        self.rrc_alpha = alpha;
+    }
+
+    /// The filter the dem's input was made with (`None` = the initial input).
+    #[cfg(test)]
+    pub fn filtered(&self) -> Option<InputFilter> {
+        self.filtered
+    }
+
+    /// The input filter's refusal / failure message, if any.
+    #[cfg(test)]
+    pub fn filter_message(&self) -> Option<&str> {
+        self.filter_msg.as_deref()
+    }
+
+    /// The input filter job runs.
+    #[cfg(test)]
+    pub fn filter_running(&self) -> bool {
+        self.filt_job.is_some()
+    }
+
+    /// `▶F` (U-26): run the group's filter on the initial input (never cumulative: a second
+    /// `▶F` replaces the first filter) as a cancellable job; the dem then demodulates the
+    /// filtered signal. A filter out of range (e.g. a Br below the RRC limit) is refused with
+    /// a message and nothing changes.
+    pub fn run_filter(&mut self) {
+        self.start_filter(self.filter_controls());
+    }
+
+    fn start_filter(&mut self, f: InputFilter) {
+        self.filter_msg = None;
+        if self.input == fsk::DemodInput::Iq {
+            self.filter_msg = Some("the input filter needs the phase detector output".into());
+            return;
+        }
+        if let Err(e) = f.check(self.source.info.sample_rate) {
+            self.filter_msg = Some(e);
+            return;
+        }
+        let (s, sel) = (self.source.clone(), self.sel);
+        self.filt_job = Some((
+            f,
+            sa_jobs::spawn("FSK input filter", move |ctx| {
+                let prog = crate::loader::job_progress(ctx, 1.0);
+                match fsk::filter_input(&s, &sel, &f, &prog) {
+                    Ok(y) => Ok(Ok(y)),
+                    Err(sa_analysis::ops::OpError::Cancelled) => Err(sa_jobs::Cancelled),
+                    Err(e) => Ok(Err(e.to_string())),
+                }
+            }),
+        ));
+    }
+
+    /// `↺` (U-26): back to the initial (unfiltered) input; a running filter job is stopped
+    /// ("Input filter stopped"). The dem demodulates the initial input again.
+    pub fn reset_filter(&mut self) {
+        self.filter_msg = None;
+        if let Some((_, h)) = self.filt_job.take() {
+            h.cancel();
+            self.filter_msg = Some("Input filter stopped".into());
+        }
+        if self.filtered.take().is_some() {
+            self.signal = self.source.clone();
+            self.sig_off = 0;
+            self.dirty = self.input != fsk::DemodInput::Iq;
+            self.tex_key = None;
+        }
+    }
+
+    fn poll_filter(&mut self) {
+        let Some((f, h)) = &mut self.filt_job else {
+            return;
+        };
+        let f = *f;
+        let Some(o) = h.take_result() else {
+            return;
+        };
+        self.filt_job = None;
+        match o {
+            JobOutcome::Done(Ok(y)) => {
+                self.signal = y.signal;
+                self.sig_off = y.offset;
+                self.filtered = Some(f);
+                self.dirty = self.input != fsk::DemodInput::Iq;
+                self.tex_key = None;
+            }
+            JobOutcome::Done(Err(e)) => self.filter_msg = Some(e),
+            JobOutcome::Panicked(m) => self.filter_msg = Some(format!("internal error: {m}")),
+            JobOutcome::Cancelled => self.filter_msg = Some("Input filter stopped".into()),
+        }
     }
 
     /// The input check of the window (I/Q / plain real values / phase-detector output).
@@ -663,7 +1014,11 @@ impl FskWin {
             || (self.lv_job.is_none()
                 && self.lv_wanted.is_some()
                 && self.lv_wanted == self.tex_key);
-        self.job.is_none() && !self.dirty && image_ok
+        self.job.is_none()
+            && self.stale_job.is_none()
+            && self.filt_job.is_none()
+            && !self.dirty
+            && image_ok
     }
 
     /// Window title (follows the number of levels).
@@ -723,6 +1078,10 @@ impl FskWin {
     }
 
     fn poll(&mut self) {
+        self.poll_filter();
+        if self.stale_job.as_ref().is_some_and(|h| h.is_finished()) {
+            self.stale_job = None;
+        }
         if let Some(h) = &mut self.job
             && let Some(o) = h.take_result()
         {
@@ -767,18 +1126,51 @@ impl FskWin {
         self.cache = None;
     }
 
+    /// Start the demodulation of the current parameters. A running job (older parameters) is
+    /// cancelled and kept as [`FskWin::stale_job`] until it ends; while one drains nothing
+    /// starts and the window stays dirty, so the latest parameters run when it has ended (one
+    /// job in flight, however fast the Br changes).
     fn start(&mut self) {
+        if self.stale_job.as_ref().is_some_and(|h| h.is_finished()) {
+            self.stale_job = None;
+        }
+        if let Some(h) = self.job.take()
+            && !h.is_finished()
+        {
+            h.cancel();
+            // A second stale job cannot exist: no job starts while one drains.
+            if self.stale_job.is_none() {
+                self.stale_job = Some(h);
+            }
+        }
+        if self.stale_job.is_some() {
+            self.dirty = true;
+            return;
+        }
         self.dirty = false;
-        let (s, sel, p) = (self.signal.clone(), self.sel, self.params.clone());
+        let (s, sel, p, off) = (
+            self.signal.clone(),
+            self.sel,
+            self.params.clone(),
+            self.sig_off,
+        );
         if let Err(e) = p.check(s.info.sample_rate) {
             self.error = Some(e);
             self.clear_result();
             self.job = None;
             return;
         }
+        #[cfg(test)]
+        {
+            self.starts += 1;
+        }
         self.job = Some(sa_jobs::spawn("FSK demodulator", move |ctx| {
             let prog = crate::loader::job_progress(ctx, 1.0);
-            Ok(fsk::demodulate(&s, &sel, &p, &prog).map_err(|e| e.to_string()))
+            match fsk::demodulate_at(&s, off, &sel, &p, &prog) {
+                Ok(r) => Ok(Ok(r)),
+                Err(sa_analysis::ops::OpError::Cancelled) => Err(sa_jobs::Cancelled),
+                Err(e) => Ok(Err(e.to_string())),
+            }
         }));
     }
 
@@ -842,6 +1234,62 @@ impl FskWin {
         Some(c)
     }
 
+    /// Pivot of the Br re-anchoring ([`demod::rephase_for_br`]): the instant of the first
+    /// symbol on the level display (its left edge), else the start of the V fragment.
+    fn phase_pivot(&self) -> f64 {
+        self.result
+            .as_ref()
+            .and_then(|r| r.instants.get(self.pos).copied())
+            .unwrap_or_else(|| self.sel.time.map_or(0.0, |t| t.0 as f64))
+    }
+
+    /// The phase found by the automatic synchronization of `r`, for the Br now entered: the
+    /// result may be of an older Br (stepped while its job ran); its grid is then kept at the
+    /// left edge of the level display (identity when the Br is the same).
+    fn adopted_phase(&self, r: &FskDemodResult) -> f64 {
+        demod::rephase_for_br(
+            r.timing.phase.rem_euclid(1.0),
+            r.params.br,
+            self.params.br,
+            self.signal.info.sample_rate,
+            self.phase_pivot(),
+        )
+    }
+
+    /// Manual phase after the edits of this frame (`before`: the parameters at its start), so
+    /// the Br can be found by hand as in SA (D-1, D-2):
+    /// * auto phase switched off with the check box: the phase found by the automatic
+    ///   synchronization is adopted (as `A`, [`FskWin::adopted_phase`]), not the stale manual
+    ///   one — the symbol grid stays where it was and only the clock is now the entered Br;
+    /// * Br changed (spinner or field) with manual phase: the phase is re-anchored at the
+    ///   first symbol on the level display ([`FskWin::phase_pivot`],
+    ///   [`demod::rephase_for_br`]), so a Br step turns the level lines about the display's
+    ///   left edge instead of the record start.
+    fn follow_phase_edits(&mut self, before: &FskDemodParams) {
+        if before.auto_phase
+            && !self.params.auto_phase
+            && self.params.phase == before.phase
+            && let Some(r) = &self.result
+            && r.params.auto_phase
+        {
+            self.params.phase = self.adopted_phase(r);
+        }
+        if !self.params.auto_phase
+            && !before.auto_phase
+            && self.params.br != before.br
+            && self.params.br > 0.0
+            && before.br > 0.0
+        {
+            self.params.phase = demod::rephase_for_br(
+                self.params.phase,
+                before.br,
+                self.params.br,
+                self.signal.info.sample_rate,
+                self.phase_pivot(),
+            );
+        }
+    }
+
     /// Draw the window. The document's parameters are not followed after the window opened
     /// (SA copies Br only at module start, spec §3.3).
     /// `doc_sel`: the document's current V × H selection (for the phase-detector button).
@@ -852,9 +1300,15 @@ impl FskWin {
         doc_sel: &Selection,
     ) -> Vec<FskAction> {
         self.poll();
+        self.take_remembered_filter(ui.ctx());
         let mut actions = Vec::new();
         let before = self.params.clone();
         self.top_bar(ui, &mut actions);
+        self.follow_phase_edits(&before);
+        // The input filter's value follows the dem's Br until it is edited by hand (U-26).
+        if !self.filter_value_set {
+            self.filter_value = self.clamp_filter_value(self.params.br);
+        }
         if self.params != before {
             self.dirty = true;
         }
@@ -868,8 +1322,12 @@ impl FskWin {
         {
             self.params.level_lines = None;
         }
-        if self.dirty {
+        // The demodulation waits for a running input filter (it then works on its output).
+        if self.dirty && self.filt_job.is_none() {
             self.start();
+        }
+        if self.filt_job.is_some() || (self.dirty && self.stale_job.is_some()) {
+            ui.ctx().request_repaint();
         }
         let bottom_h = 28.0;
         let h = (ui.available_height() - bottom_h).max(160.0);
@@ -914,7 +1372,7 @@ impl FskWin {
         let mut rect = None;
         let iq = self.input == fsk::DemodInput::Iq;
         let check = sa_analysis::ops::Operation::new(sa_analysis::ops::OpKind::PhaseDetector)
-            .check(&self.signal, doc_sel);
+            .check(&self.source, doc_sel);
         egui::Frame::new()
             .fill(if iq {
                 Color32::from_rgb(90, 20, 10)
@@ -976,38 +1434,13 @@ impl FskWin {
                 .show(ui, |ui| add(ui));
         };
         ui.horizontal(|ui| {
-            // Input filter group (as in SA; not available yet).
+            // Input filter group (U-26, SA 6.2.1.4): `RRC` + value combo, α + slider; ▶F in the
+            // lower bar runs it.
             group(ui, &mut |ui| {
-                ui.add_enabled_ui(false, |ui| {
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            let mut on = false;
-                            ui.checkbox(&mut on, "RRC");
-                            // No input filter runs here, so no cut-off is shown (a number
-                            // would suggest one is applied).
-                            egui::ComboBox::from_id_salt(("fsk_rrc_cut", self.id))
-                                .selected_text("")
-                                .width(64.0)
-                                .show_ui(ui, |_| {});
-                        });
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut self.rrc_alpha)
-                                    .min_decimals(2)
-                                    .max_decimals(2),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut self.rrc_alpha, 0.05..=1.0)
-                                    .show_value(false),
-                            );
-                        });
-                    });
-                })
-                .response
-                .on_disabled_hover_text(
-                    "Input filter of the dem (LPF / RRC, SA 6.2.1.4): not available here — \
-                     filter in the WaveForm (▶LPF) before sending the fragment",
-                );
+                let ok = self.input != fsk::DemodInput::Iq;
+                ui.add_enabled_ui(ok, |ui| self.filter_group(ui))
+                    .response
+                    .on_disabled_hover_text("I/Q input: not available");
             });
             // BR field + spin columns.
             group(ui, &mut |ui| {
@@ -1017,8 +1450,13 @@ impl FskWin {
             group(ui, &mut |ui| {
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.params.auto_phase, "")
-                            .on_hover_text("Automatic phase synchronization (D-2, default on)");
+                        let r = ui.checkbox(&mut self.params.auto_phase, "").on_hover_text(
+                            "Automatic phase synchronization (D-2, default on), as SA's: the \
+                             best sampling instant at the Br in the box, which is taken as \
+                             correct (a wrong Br shows as level lines that slope and cross; \
+                             step the Br with the arrows to straighten them).",
+                        );
+                        crate::tour::anchor(ui, "fsk:auto", r.rect);
                         let can = self.result.as_ref().is_some_and(|r| r.params.auto_phase);
                         if ui
                             .add_enabled(can, egui::Button::new(RichText::new("A").strong()))
@@ -1029,7 +1467,7 @@ impl FskWin {
                             .clicked()
                             && let Some(r) = &self.result
                         {
-                            self.params.phase = r.timing.phase.rem_euclid(1.0);
+                            self.params.phase = self.adopted_phase(r);
                             self.params.auto_phase = false;
                         }
                         ui.add(
@@ -1039,7 +1477,6 @@ impl FskWin {
                         ui.label("<= Exactly");
                     });
                     ui.horizontal(|ui| {
-                        ui.add_space(46.0);
                         ui.add_enabled(
                             !self.params.auto_phase,
                             egui::Slider::new(&mut self.params.phase, 0.0..=1.0).show_value(false),
@@ -1056,7 +1493,7 @@ impl FskWin {
                     ui.horizontal(|ui| {
                         if ui
                             .add(
-                                egui::DragValue::new(&mut self.params.levels)
+                                crate::ui_kit::NumDrag::new(&mut self.params.levels)
                                     .range(2..=demod::MAX_LEVELS),
                             )
                             .on_hover_text("Number of levels 2…256 (D-10)")
@@ -1099,6 +1536,111 @@ impl FskWin {
                 ui.spinner();
             }
         });
+    }
+
+    /// The input filter group (U-26): `RRC` check box (off = LPF) + editable value combo (LPF
+    /// cut-off or RRC Br, with a preset list and the dem's Br), under it α field + slider
+    /// (RRC only). Nothing runs until `▶F`.
+    fn filter_group(&mut self, ui: &mut egui::Ui) {
+        let sr = self.source.info.sample_rate;
+        let br = self.params.br;
+        let remembered = self.filter_memory();
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                let rrc_box = ui.checkbox(&mut self.filter_rrc, "RRC").on_hover_text(
+                    "Input filter type: checked = RRC matched filter (the value is its Br, \
+                     α below), unchecked = LPF (the value is its cut-off). ▶F in the lower \
+                     bar runs it on the dem's input, ↺ returns to the initial input",
+                );
+                if rrc_box.changed() {
+                    // The value's range depends on the mode (LPF ≤ 0.49·Fd, RRC ≥ 5 Bd).
+                    self.filter_value = self.clamp_filter_value(self.filter_value);
+                }
+                let rrc = self.filter_rrc;
+                let mut value = self.filter_value;
+                let mut follow_br = false;
+                let (ch, r) = ui_kit::edit_combo(
+                    ui,
+                    ("fsk_filter", self.id),
+                    &mut value,
+                    |v| crate::plot_util::trim_num(v, 3),
+                    54.0,
+                    |ui, v| {
+                        // The (Br) entry where the mode's range has it (RRC to 0.6·Fd).
+                        let br_max = if rrc {
+                            fsk::input_filter::rrc_max_br(sr)
+                        } else {
+                            fsk::input_filter::lpf_max(sr)
+                        };
+                        if br <= br_max
+                            && ui
+                                .selectable_label(
+                                    false,
+                                    format!("{} (Br)", crate::plot_util::fmt_freq_upto(br, 5)),
+                                )
+                                .clicked()
+                        {
+                            *v = br;
+                            follow_br = true;
+                            ui.close();
+                        }
+                        for f in FILTER_LIST {
+                            if f < sr / 2.0
+                                && ui
+                                    .selectable_label(*v == f, crate::plot_util::trim_num(f, 0))
+                                    .clicked()
+                            {
+                                *v = f;
+                                ui.close();
+                            }
+                        }
+                    },
+                );
+                if rrc {
+                    r.on_hover_text(format!(
+                        "RRC mode: Br of the RRC matched filter, {} … 0.6·Fd Bd (type and press \
+                         Enter, or pick from the list; follows the dem's Br until edited, the \
+                         (Br) entry makes it follow again). ▶F runs the zero-phase root-raised \
+                         cosine, α {}, −3 dB at Br/2 (its band reaches (1 + α)·Br/2: for a Br \
+                         near 0.6·Fd with a large α the part above Fd/2 is cut)",
+                        fsk::input_filter::RRC_MIN_BR,
+                        crate::plot_util::trim_num(self.rrc_alpha, 2)
+                    ));
+                } else {
+                    r.on_hover_text(
+                        "LPF cut-off, 1 Hz … 0.49·Fd (type and press Enter, or pick from the list; \
+                         follows the dem's Br until edited, the (Br) entry makes it follow \
+                         again). ▶F runs the zero-phase Butterworth LPF",
+                    );
+                }
+                if follow_br {
+                    self.filter_value_set = false;
+                    self.filter_value = self.clamp_filter_value(br);
+                } else if ch && value.is_finite() {
+                    self.filter_value_set = true;
+                    self.filter_value = self.clamp_filter_value(value);
+                }
+            });
+            ui.add_enabled_ui(self.filter_rrc, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        crate::ui_kit::NumDrag::new(&mut self.rrc_alpha)
+                            .range(0.05..=1.0)
+                            .speed(0.01)
+                            .fixed_decimals(2),
+                    )
+                    .on_hover_text("RRC roll-off α (0.05 … 1)");
+                    ui.add(egui::Slider::new(&mut self.rrc_alpha, 0.05..=1.0).show_value(false))
+                        .on_hover_text("RRC roll-off α (0.05 … 1)");
+                });
+            })
+            .response
+            .on_disabled_hover_text("RRC roll-off α: check RRC first");
+        });
+        // A changed check box / value / α is the one new FSK dems start with (U-32).
+        if self.filter_memory() != remembered {
+            remember_fsk_filter(ui.ctx(), Some(self.filter_memory()));
+        }
     }
 
     /// Our extras without a place in SA's toolbars (bit mapping D-14, D-4, integrate, …).
@@ -1151,7 +1693,7 @@ impl FskWin {
             ui.label("Integrate");
             if ui
                 .add(
-                    egui::DragValue::new(&mut self.params.integrate)
+                    crate::ui_kit::NumDrag::new(&mut self.params.integrate)
                         .range(0.0..=0.9)
                         .speed(0.01)
                         .max_decimals(2),
@@ -1184,7 +1726,11 @@ impl FskWin {
             ui.horizontal(|ui| {
                 ui.label("c");
                 if ui
-                    .add(egui::DragValue::new(&mut c).speed(1.0).max_decimals(3))
+                    .add(
+                        crate::ui_kit::NumDrag::new(&mut c)
+                            .speed(1.0)
+                            .max_decimals(3),
+                    )
                     .on_hover_text("Centre of the double half-wave detector (raw domain)")
                     .changed()
                 {
@@ -1298,9 +1844,16 @@ impl FskWin {
     }
 
     fn display_area(&mut self, ui: &mut egui::Ui, outer: Rect) {
+        // The level display's colour control (GitHub #43) at the right; the other displays
+        // take the width.
+        let strip_w = if self.display == FskDisplay::Levels {
+            crate::color_strip::STRIP_W + crate::color_strip::STRIP_GAP
+        } else {
+            0.0
+        };
         let rect = Rect::from_min_max(
             outer.min,
-            Pos2::new(outer.right() - ui_kit::BAR, outer.bottom() - ui_kit::BAR),
+            Pos2::new(outer.right() - strip_w, outer.bottom() - ui_kit::BAR),
         );
         let num_w = if self.display == FskDisplay::Levels {
             NUM_W
@@ -1308,19 +1861,15 @@ impl FskWin {
             0.0
         };
         self.disp_w = (rect.width() - num_w).max(16.0) as usize;
-        // Right scroll bar: brightness / contrast.
-        ui_kit::scroll_bar_at(
-            ui,
-            ("fsk_bright", self.id),
-            Rect::from_min_max(
-                Pos2::new(rect.right(), rect.top()),
-                Pos2::new(outer.right(), rect.bottom()),
-            ),
-            false,
-            &mut self.bright,
-            0.1,
-            1.0,
-        );
+        if self.display == FskDisplay::Levels {
+            self.colour_strip(
+                ui,
+                Rect::from_min_max(
+                    Pos2::new(rect.right() + crate::color_strip::STRIP_GAP, rect.top()),
+                    Pos2::new(outer.right(), rect.bottom()),
+                ),
+            );
+        }
         // Bottom scroll bar: moving through the symbols.
         let n = self.result.as_ref().map_or(0, |r| r.instants.len());
         let per_page = match self.display {
@@ -1409,6 +1958,63 @@ impl FskWin {
         }
     }
 
+    /// The colour control of the level display (GitHub #43): the sonogram's colour strip on
+    /// the symbols per pixel in dB ([`count_db`]) — histogram of the picture, Bottom / Top
+    /// lines, Auto ([`auto_level_map`]), palette on a right click.
+    fn colour_strip(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        self.strip_rect = rect;
+        self.strip.tips = Some((LV_AUTO_TIP, LV_STRIP_TIP));
+        let max_db = self.lv_counts.as_ref().map_or(10.0, |c| c.max_db);
+        self.strip.fallback = Some(StripAxis {
+            lo: self.lv_map.bottom().min(0.0) - 3.0,
+            hi: self.lv_map.top().max(max_db) + 3.0,
+        });
+        let mut map = self.lv_map;
+        let r = self.strip.ui(
+            ui,
+            rect,
+            egui::Id::unique(("fsk_strip", self.id)),
+            &mut map,
+            &mut self.lv_palette,
+            None,
+            self.lv_auto,
+        );
+        if r.manual || map != self.lv_map {
+            self.lv_map = map;
+            self.lv_auto = false;
+        }
+        if r.auto {
+            self.lv_auto = true;
+            if let Some(c) = &self.lv_counts {
+                self.lv_map = auto_level_map(&c.counts);
+            }
+        }
+    }
+
+    /// Colour the counts of the level display with the levels and the palette into the
+    /// texture (when they or the counts changed).
+    fn recolour(&mut self, ctx: &egui::Context) {
+        let Some(c) = &self.lv_counts else {
+            return;
+        };
+        let want = (self.lv_map, self.lv_palette);
+        if self.tex_colour == Some(want) && self.tex.is_some() {
+            return;
+        }
+        let img = colour_counts(c, &self.lv_map, self.lv_palette);
+        match &mut self.tex {
+            Some(t) => t.set(img, egui::TextureOptions::NEAREST),
+            None => {
+                self.tex = Some(ctx.load_texture(
+                    format!("fsk_lv{}", self.id),
+                    img,
+                    egui::TextureOptions::NEAREST,
+                ))
+            }
+        }
+        self.tex_colour = Some(want);
+    }
+
     /// SA's level display: dot clouds per symbol, lines of solution, ▶ markers.
     fn levels_view(&mut self, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response) {
         let p = ui.painter_at(rect);
@@ -1464,7 +2070,6 @@ impl FskWin {
             spp.to_bits(),
             size,
             [vlo.to_bits(), vhi.to_bits()],
-            self.bright.to_bits(),
         );
         if let Some(r) = &res {
             // The image is built in a job; the old one stays (stretched) until the new one is
@@ -1474,23 +2079,20 @@ impl FskWin {
                 ui.input(|i| i.pointer.any_down()) && self.tex_key.is_some_and(|k| k.3 != size);
             self.lv_wanted = Some(key);
             if self.tex_key != Some(key) && self.lv_job.is_none() && !resizing {
-                let (s, pos, boost) = (
-                    self.signal.clone(),
-                    self.pos,
-                    (1.0 - self.bright / 0.9) as f32,
-                );
+                let pos = self.pos;
                 let rr = r.clone();
                 self.lv_job = Some((
                     key,
                     sa_jobs::spawn("FSK level display", move |ctx| {
                         ctx.check()?;
-                        Ok(level_image(&s, &rr, pos, spp, size, (vlo, vhi), boost))
+                        Ok(level_counts(&rr, pos, spp, size, (vlo, vhi)))
                     }),
                 ));
             }
             if self.lv_job.is_some() {
                 ui.ctx().request_repaint();
             }
+            self.recolour(ui.ctx());
             if let Some(t) = &self.tex {
                 p.image(
                     t.id(),
@@ -1548,15 +2150,14 @@ impl FskWin {
         }
         for v in [lines[0], lines[m - 1]] {
             let y = y_of(v);
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(rect.left(), y - 6.0),
-                    Pos2::new(rect.left() + 10.0, y),
-                    Pos2::new(rect.left(), y + 6.0),
-                ],
+            marker_tri::draw_marker_triangle(
+                &p,
+                Pos2::new(rect.left(), y),
+                TriDir::Right,
+                lv_tri(),
                 MARKER,
-                Stroke::NONE,
-            ));
+                Color32::BLACK,
+            );
         }
         // Cursor (U-14): resize-vertical on the lines / ▶ markers a drag moves, grab in the
         // marker strip / number column between the ▶ (a drag moves all levels), grabbing
@@ -1576,17 +2177,35 @@ impl FskWin {
         crate::plot_cursor::apply(ui.ctx(), hit, drag);
         if let Some(q) = resp.hover_pos() {
             let k = self.pos + (f64::from(q.x - rect.left()) * spp) as usize;
-            resp.clone().on_hover_text_at_pointer(format!(
-                "symbol {k}, {:.2}  (drag the ▶ markers / lines, between the ▶ at the left \
-                 edge: all levels; popup: other displays)",
-                v_of(q.y)
-            ));
+            // The value under the pointer is a read-out (shown with Help ▸ Show tooltips off
+            // too, U-36); the gesture help under it is a tooltip.
+            let help = "Drag the ▶ markers / lines, between the ▶ at the left edge: all levels; \
+                        popup: other displays";
+            crate::tooltips::readout_at_pointer(resp, {
+                let mut job = egui::text::LayoutJob::default();
+                let style = ui.style();
+                RichText::new(format!("symbol {k}, {:.2}", v_of(q.y))).append_to(
+                    &mut job,
+                    style,
+                    egui::FontSelection::Default,
+                    egui::Align::Center,
+                );
+                if crate::tooltips::show_tooltips(ui.ctx()) {
+                    RichText::new(format!("\n{help}")).weak().append_to(
+                        &mut job,
+                        style,
+                        egui::FontSelection::Default,
+                        egui::Align::Center,
+                    );
+                }
+                job
+            });
         }
     }
 
     /// What a press at `q` grabs in the level display (U-20). The handle zones are the
     /// marker strip at the left edge (the ▶) and the level-number column from `num_x`:
-    /// there the ▶ markers pick within [`PICK_MARKER`], the inner lines within
+    /// there the ▶ markers pick within [`lv_marker_tol`], the inner lines within
     /// [`PICK_LINE_STRIP`], and between the two ▶ away from a line a press grabs all
     /// levels. Across the dot clouds every line picks within [`PICK_LINE_PLOT`]. The FSK-2
     /// decision line picks within [`PICK_DECISION`] everywhere and wins a tie. The
@@ -1596,7 +2215,7 @@ impl FskWin {
     fn lv_pick(&self, q: Pos2, rect: Rect, num_x: f32, view: (f64, f64)) -> LvGrab {
         let (vlo, vhi) = view;
         let y_of = |v: f64| rect.bottom() - ((v - vlo) / (vhi - vlo)) as f32 * rect.height();
-        let handle = q.x < rect.left() + LV_STRIP || q.x >= num_x;
+        let handle = q.x < rect.left() + lv_tri().band() || q.x >= num_x;
         let lines = self.params.lines();
         let m = lines.len();
         let ys: Vec<f32> = lines.iter().map(|&l| y_of(l)).collect();
@@ -1608,8 +2227,9 @@ impl FskWin {
         }
         .min(0.25 * avg);
         let dec = decision_line(&self.params).map(|t| (y_of(t), PICK_DECISION));
+        let outer = lv_marker_tol(q.x - rect.left(), avg);
         let tol = |i: usize| match (i == 0 || i + 1 == m, handle) {
-            (true, true) => PICK_MARKER,
+            (true, true) => outer,
             (true, false) => PICK_LINE_PLOT,
             (false, _) => inner,
         };
@@ -1710,7 +2330,7 @@ impl FskWin {
         self.tr_reauto = true;
     }
 
-    /// A finished level-display job becomes the texture.
+    /// A finished level-display job: its counts are coloured into the texture.
     fn poll_level_image(&mut self, ctx: &egui::Context) {
         let Some((key, h)) = &mut self.lv_job else {
             return;
@@ -1720,17 +2340,15 @@ impl FskWin {
         };
         let key = *key;
         self.lv_job = None;
-        if let JobOutcome::Done(img) = o {
-            match &mut self.tex {
-                Some(t) => t.set(img, egui::TextureOptions::NEAREST),
-                None => {
-                    self.tex = Some(ctx.load_texture(
-                        format!("fsk_lv{}", self.id),
-                        img,
-                        egui::TextureOptions::NEAREST,
-                    ))
-                }
+        if let JobOutcome::Done(c) = o {
+            // Auto: the levels follow the picture (recomputed whenever it changes).
+            if self.lv_auto {
+                self.lv_map = auto_level_map(&c.counts);
             }
+            self.strip.hist = Some(c.hist.clone());
+            self.lv_counts = Some(Arc::new(c));
+            self.tex_colour = None;
+            self.recolour(ctx);
             self.tex_key = Some(key);
         }
     }
@@ -1749,34 +2367,46 @@ impl FskWin {
         }
     }
 
-    fn text_panel(&mut self, ui: &mut egui::Ui, size: Vec2, actions: &mut Vec<FskAction>) {
-        let header = {
-            let r = self.result.as_ref();
-            let lv = r.map_or(self.params.levels, |r| r.params.levels);
-            let br = r.map_or(self.params.br, |r| r.params.br);
-            let mut h = format!(
-                "SA - MFSK dem\nLevels: {lv}\nFd: {}\nBr: {}\nData as: {}\n",
-                crate::plot_util::trim_num(self.signal.info.sample_rate, 3),
-                crate::plot_util::fmt_freq_upto(br, 5),
-                match self.format {
-                    BitFormat::Symbols => "Default map",
-                    BitFormat::Hex => "Raw",
-                    BitFormat::Bits => "Bits",
-                    BitFormat::Bytes => "Bytes (HEX)",
-                }
-            );
-            if let Some(r) = r
-                && r.params.auto_phase
-                && !r.timing.locked
-            {
-                h.push_str(&format!(
-                    "Clock line weak ({:.1} dB): check Br\n",
-                    r.timing.line_db
-                ));
+    /// Header of the text output panel (SA's `SA - MFSK dem` lines, plus `Filter: …` while
+    /// the input filter is applied, U-26).
+    pub(crate) fn header(&self) -> String {
+        let r = self.result.as_ref();
+        let lv = r.map_or(self.params.levels, |r| r.params.levels);
+        let br = r.map_or(self.params.br, |r| r.params.br);
+        let mut h = format!(
+            "SA - MFSK dem\nLevels: {lv}\nFd: {}\nBr: {}\n",
+            crate::plot_util::trim_num(self.signal.info.sample_rate, 3),
+            crate::plot_util::fmt_freq_upto(br, 5),
+        );
+        // The input filter in use (U-26).
+        if let Some(f) = self.filtered {
+            h.push_str(&format!("Filter: {}\n", f.label()));
+        }
+        h.push_str(&format!(
+            "Data as: {}\n",
+            match self.format {
+                BitFormat::Symbols => "Default map",
+                BitFormat::Hex => "Raw",
+                BitFormat::Bits => "Bits",
+                BitFormat::Bytes => "Bytes (HEX)",
             }
-            h.push_str("Data:\n");
-            h
-        };
+        ));
+        // The window has no Br tracking (D-2, as SA): the automatic phase at the entered Br.
+        if let Some(r) = r
+            && r.params.timing_mode() == demod::TimingMode::Phase
+            && !r.timing.locked
+        {
+            h.push_str(&format!(
+                "Eye nearly closed (contrast {:.2}): check Br (or few transitions in the fragment)\n",
+                r.timing.eye_contrast.unwrap_or(0.0)
+            ));
+        }
+        h.push_str("Data:\n");
+        h
+    }
+
+    fn text_panel(&mut self, ui: &mut egui::Ui, size: Vec2, actions: &mut Vec<FskAction>) {
+        let header = self.header();
         let data = self.bits().map(|c| c.text.clone()).unwrap_or_default();
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         ui.painter_at(rect).rect_filled(rect, 0.0, Color32::BLACK);
@@ -1820,7 +2450,7 @@ impl FskWin {
             let (mut v, r) = if self.bpp_auto {
                 let mut v = spp;
                 let r = ui.add(
-                    egui::DragValue::new(&mut v)
+                    crate::ui_kit::NumDrag::new(&mut v)
                         .range(1e-3..=MAX_BPP as f64)
                         .max_decimals(2)
                         .min_decimals(if spp.fract() == 0.0 { 0 } else { 2 })
@@ -1830,7 +2460,7 @@ impl FskWin {
             } else {
                 let mut v = b as f64;
                 let r = ui.add(
-                    egui::DragValue::new(&mut v)
+                    crate::ui_kit::NumDrag::new(&mut v)
                         .range(1.0..=MAX_BPP as f64)
                         .max_decimals(0)
                         .speed(0.1),
@@ -1870,44 +2500,75 @@ impl FskWin {
                 self.set_vzoom(self.vzoom / 1.5);
             }
             ui.add_space(6.0);
-            let busy = self.job.is_some();
+            let busy_filter = self.filt_job.is_some();
+            let busy = self.job.is_some() || busy_filter;
             let stats = self.result.as_ref().map_or_else(
                 || "no result yet".to_string(),
                 |r| {
                     let t = &r.timing;
+                    let timing = match r.params.timing_mode() {
+                        demod::TimingMode::Manual => {
+                            format!("manual phase · Br {:.4}", r.params.br)
+                        }
+                        // The window never tracks the Br (D-2, as SA).
+                        demod::TimingMode::Phase | demod::TimingMode::Track => format!(
+                            "auto phase · eye contrast {:.2} · Br {:.4}",
+                            t.eye_contrast.unwrap_or(f64::NAN),
+                            r.params.br
+                        ),
+                    };
                     format!(
-                        "{} symbols · phase {:.3} · clock line {:.1} dB · Br {:.4} · ambiguous \
-                         {:.2} %",
+                        "{} symbols · phase {:.3} · {timing} · ambiguous {:.2} %",
                         r.symbols.len(),
                         if t.phase > 0.9995 { 0.0 } else { t.phase },
-                        t.line_db,
-                        t.br_tracked,
                         100.0 * r.ambiguous
                     )
                 },
             );
-            ui.add(
-                egui::ProgressBar::new(if busy { 0.5 } else { 0.0 })
+            let frac = self
+                .filt_job
+                .as_ref()
+                .map_or(if busy { 0.5 } else { 0.0 }, |(_, h)| h.progress());
+            let bar = ui.add(
+                egui::ProgressBar::new(frac)
                     .desired_width(80.0)
                     .desired_height(12.0)
                     .corner_radius(0.0)
-                    .animate(busy),
-            )
-            .on_hover_text(stats);
+                    .animate(busy && !busy_filter),
+            );
+            // The dem's figures are shown only here: details, not a tooltip (U-36).
+            crate::tooltips::details_text_on_hover(&bar, stats);
             ui.add_space(6.0);
-            ui_kit::tool(
-                ui,
-                false,
-                "▶F",
-                "Start the input filter (SA): not available here — filter in the WaveForm",
+            // Input filter (U-26): ▶F runs it on the dem's input, ↺ goes back to the initial
+            // input (and stops a running filter). SA has no stop button here.
+            let can_filter = self.input != fsk::DemodInput::Iq && !busy_filter;
+            let run_tip = format!(
+                "Start the input filter ({}) on the dem's input; the dem then works on the \
+                 filtered signal",
+                self.filter_controls().label()
             );
-            ui_kit::tool(
-                ui,
-                false,
-                "↺",
-                "Back to the initial signal (SA): the window always works on the signal it was \
-                 opened with",
-            );
+            if ui_kit::tool(ui, can_filter, "▶F", &run_tip)
+                .on_disabled_hover_text(if busy_filter {
+                    "The input filter runs"
+                } else {
+                    "The input filter needs the phase detector output"
+                })
+                .clicked()
+            {
+                self.run_filter();
+            }
+            let back = self.filtered.is_some() || busy_filter;
+            let back_tip = match self.filtered {
+                _ if busy_filter => "Stop the input filter and stay on the initial signal".into(),
+                Some(f) => format!("Back to the initial signal (unfiltered; now {})", f.label()),
+                None => "Back to the initial signal (unfiltered)".to_string(),
+            };
+            if ui_kit::tool(ui, back, "↺", &back_tip)
+                .on_disabled_hover_text("Back to the initial signal: no filter applied")
+                .clicked()
+            {
+                self.reset_filter();
+            }
             ui.add_space(6.0);
             let has = self.result.is_some();
             if ui_kit::tool(
@@ -1922,6 +2583,9 @@ impl FskWin {
                 actions.push(FskAction::BitViewer(c.bits.clone(), self.title()));
             }
             ui.add_space(8.0);
+            if let Some(m) = &self.filter_msg {
+                ui.label(RichText::new(m).color(FILTER_ERR));
+            }
             if let Some(s) = &self.status {
                 ui.label(RichText::new(s).weak());
             }
@@ -1968,10 +2632,12 @@ impl FskWin {
             // Never demodulated (no result to plot).
             sa_core::Samples::Complex(_) => &[],
         };
-        let b = (t1.max(0.0) as usize + 2).min(full.len());
-        let a = (t0.max(0.0) as usize).min(b);
-        let x = &full[a..b];
-        let base = t0.max(0.0).floor();
+        // `signal` starts at record sample `sig_off` (a filtered crop, U-26).
+        let off = self.sig_off;
+        let b = (t1.max(0.0) as usize + 2).clamp(off, off + full.len());
+        let a = (t0.max(0.0) as usize).clamp(off, b);
+        let x = &full[a - off..b - off];
+        let base = a as f64;
         let centre = r.params.rect_centre();
         let rect = r.params.rectify;
         let pts: PlotPoints<'_> = x
@@ -2311,89 +2977,159 @@ fn levels_nav(
     (pos.round().clamp(0.0, max) as usize, bpp)
 }
 
-/// SA's level display as an image of `size` pixels: from symbol `pos` on, `spp` symbols per
-/// pixel column (below 1 a symbol spans several columns and its samples spread over them),
-/// the samples within ±0.3 symbol of every decision instant are accumulated per pixel and
-/// coloured green → yellow → white; `boost` (−1…1) is the brightness. At most
-/// [`MAX_IMG_SYMBOLS`] symbols are read.
-fn level_image(
-    signal: &Signal,
+/// Tooltip of the level display's Auto button (GitHub #43).
+const LV_AUTO_TIP: &str = "Automatic levels from the level display: Top = the 99.5th percentile of \
+     the symbols per pixel (at least 3 dB), Bottom below 0 dB (one symbol) by 40 % of Top (at \
+     least 6 dB), so single symbols stay visible; recomputed whenever the picture changes. \
+     Double-click the strip does the same.";
+
+/// Tooltip of the level display's colour strip (GitHub #43).
+const LV_STRIP_TIP: &str = "Colour control of the level display: the number of symbols that fall \
+     in a pixel, in dB (10·log10 n: 0 dB = one symbol, 10 dB = ten); empty pixels are black. \
+     Bottom (blue) → first palette colour, Top (orange) → last. The histogram is that of the \
+     pixels shown. Drag a line to move it, between them to move both, elsewhere to scroll the \
+     axis; wheel: zoom the axis; double-click or Auto: automatic levels; right-click: palette.";
+
+/// Symbols per pixel of the level display (D-3) and their histogram for the colour strip
+/// (GitHub #43).
+#[derive(Debug, Clone)]
+pub(crate) struct LevelCounts {
+    /// Image size (columns, rows).
+    pub size: [usize; 2],
+    /// Symbols per pixel, row by row from the top.
+    pub counts: Vec<u32>,
+    /// Histogram of [`count_db`] of the lit pixels (0.5 dB bins).
+    pub hist: sa_analysis::levels::Histogram,
+    /// Largest [`count_db`] (0 when nothing is lit).
+    pub max_db: f32,
+}
+
+/// Level of a pixel holding `c` symbols, dB: `10·log10 c` (one symbol = 0 dB).
+pub(crate) fn count_db(c: u32) -> f32 {
+    10.0 * (c.max(1) as f32).log10()
+}
+
+/// SA's level display (D-3) as symbol counts per pixel of an image of `size` pixels: from
+/// symbol `pos` on, `spp` symbols per pixel column, the **point sample at every decision
+/// instant** (`r.values`: cubic interpolation at the fractional instant, rectified if the
+/// double half-wave detector is on; the values the level statistics and the sync histogram
+/// use) is counted in its pixel. Zoomed in (below 1 symbol per column) a symbol's value is
+/// drawn across its columns as a short dash. At most [`MAX_IMG_SYMBOLS`] symbols are read.
+/// [`colour_counts`] colours them with the colour strip's levels and palette.
+///
+/// As SA: the levels at the instant, so a phase-detector output at a few samples per symbol
+/// (e.g. OQPSK at 4) shows flat bands of thin stripes (its ISI patterns at the instant), and a
+/// Br error shows as levels opening and closing along time. (Accumulating the samples within
+/// ±0.3 symbol, rounded to the sample grid, smeared the bands with transition samples at low
+/// samples per symbol and drew a periodic eye pattern as the instants slid through the grid.)
+pub(crate) fn level_counts(
     r: &FskDemodResult,
     pos: usize,
     spp: f64,
     size: [usize; 2],
     (vlo, vhi): (f64, f64),
-    boost: f32,
-) -> ColorImage {
+) -> LevelCounts {
     let [w, h] = size;
     let mut counts = vec![0u32; w * h];
     let spp = spp.max(1e-6);
-    let sps = r.sr / r.params.br.max(1e-9);
-    let reach = (0.3 * sps).max(0.0);
-    // Columns per symbol: zoomed in, more samples per symbol so its cloud fills them.
+    // Columns per symbol (zoomed in: the symbol's dash).
     let cols = 1.0 / spp;
-    let points = (6.0f64).max(cols.min(2.0 * reach));
-    let step = (2.0 * reach / points).max(1.0);
-    let centre = r.params.rect_centre();
-    let rect = r.params.rectify;
-    let get = |i: usize| -> Option<f64> {
-        let v = match &signal.samples {
-            sa_core::Samples::Real(x) => f64::from(*x.get(i)?),
-            sa_core::Samples::Complex(_) => return None,
-        };
-        Some(if rect { (v - centre).abs() } else { v })
-    };
     let span = (vhi - vlo).max(1e-12);
-    let n = r.instants.len();
+    let n = r.values.len();
     let last = (pos + (w as f64 * spp).ceil() as usize + 1)
         .min(n)
         .min(pos + MAX_IMG_SYMBOLS);
-    for (k, &t) in r.instants.iter().enumerate().take(last).skip(pos) {
+    for (k, &v) in r.values.iter().enumerate().take(last).skip(pos) {
+        let v = f64::from(v);
+        if !v.is_finite() {
+            continue;
+        }
+        let y = ((vhi - v) / span * h as f64).floor();
+        if y < 0.0 || y as usize >= h {
+            continue;
+        }
         let x0 = (k - pos) as f64 / spp;
-        let mut o = -reach;
-        while o <= reach + 1e-9 {
-            // Position of the sample inside the symbol's columns.
-            let frac = if reach > 0.0 {
-                (o + reach) / (2.0 * reach + 1e-9)
-            } else {
-                0.5
-            };
-            let col = (x0 + frac * cols.max(0.0)).floor();
-            let i = (t + o).round();
-            if col >= 0.0
-                && (col as usize) < w
-                && i >= 0.0
-                && let Some(v) = get(i as usize)
-            {
-                let y = ((vhi - v) / span * h as f64).floor();
-                if y >= 0.0 && (y as usize) < h {
-                    counts[y as usize * w + col as usize] += 1;
-                }
-            }
-            o += step;
+        let c0 = x0.floor().max(0.0) as usize;
+        // At least one column; the symbol's columns when zoomed in.
+        let c1 = ((x0 + cols).ceil() as usize).max(c0 + 1).min(w);
+        let row = y as usize * w;
+        for c in c0..c1 {
+            counts[row + c] += 1;
         }
     }
-    let max = counts.iter().copied().max().unwrap_or(0).max(1) as f32;
-    let gain = 10f32.powf(boost * 1.5 - 1.0);
-    let pixels = counts
+    // Histogram of the lit pixels' levels, 0.5 dB bins from 0 dB.
+    let max = counts.iter().copied().max().unwrap_or(0);
+    let max_db = if max > 0 { count_db(max) } else { 0.0 };
+    let bin_db = 0.5f32;
+    let mut hc = vec![0u32; (max_db / bin_db) as usize + 1];
+    for &c in counts.iter().filter(|&&c| c > 0) {
+        let b = ((count_db(c) / bin_db) as usize).min(hc.len() - 1);
+        hc[b] += 1;
+    }
+    LevelCounts {
+        size,
+        counts,
+        hist: sa_analysis::levels::Histogram {
+            lo_db: 0.0,
+            bin_db,
+            counts: hc,
+        },
+        max_db,
+    }
+}
+
+/// Automatic levels of the level display (the strip's Auto, GitHub #43): Top = the 99.5th
+/// percentile of the lit pixels' [`count_db`] (at least 3 dB), Bottom = −40 % of Top (at least
+/// 6 dB below 0 dB), so a pixel with one symbol is still well visible.
+pub(crate) fn auto_level_map(counts: &[u32]) -> LevelMap {
+    let mut lit: Vec<u32> = counts.iter().copied().filter(|&c| c > 0).collect();
+    let top = if lit.is_empty() {
+        3.0
+    } else {
+        let k = ((lit.len() - 1) as f64 * 0.995).round() as usize;
+        let (_, v, _) = lit.select_nth_unstable(k);
+        count_db(*v).max(3.0)
+    };
+    let bottom = -(0.4 * top).max(6.0);
+    LevelMap {
+        top_db: top,
+        range_db: top - bottom,
+        alc: false,
+    }
+}
+
+/// The level display's image: empty pixels black, the others the palette's colour of their
+/// [`count_db`] between Bottom and Top of `map`.
+pub(crate) fn colour_counts(c: &LevelCounts, map: &LevelMap, palette: Palette) -> ColorImage {
+    let lut = palette.lut_ref();
+    let pixels = c
+        .counts
         .iter()
-        .map(|&c| {
-            if c == 0 {
+        .map(|&n| {
+            if n == 0 {
                 Color32::BLACK
             } else {
-                let t = ((1.0 + c as f32 * gain).ln() / (1.0 + max * gain).ln()).clamp(0.0, 1.0);
-                // green → yellow → white
-                if t < 0.7 {
-                    let u = t / 0.7;
-                    Color32::from_rgb((u * 255.0) as u8, (170.0 + u * 85.0) as u8, 0)
-                } else {
-                    let u = (t - 0.7) / 0.3;
-                    Color32::from_rgb(255, 255, (u * 255.0) as u8)
-                }
+                let rgb = lut[LevelMap::lut_index(map.normalize_level(count_db(n)))];
+                Color32::from_rgb(rgb[0], rgb[1], rgb[2])
             }
         })
         .collect();
-    ColorImage::new([w, h], pixels)
+    ColorImage::new(c.size, pixels)
+}
+
+/// The level display as the window draws it by default: [`level_counts`] coloured with the
+/// automatic levels and [`LV_PALETTE`] (tests, screenshots).
+#[cfg(test)]
+pub(crate) fn level_image(
+    r: &FskDemodResult,
+    pos: usize,
+    spp: f64,
+    size: [usize; 2],
+    view: (f64, f64),
+) -> ColorImage {
+    let c = level_counts(r, pos, spp, size, view);
+    let map = auto_level_map(&c.counts);
+    colour_counts(&c, &map, LV_PALETTE)
 }
 
 /// 2 % / 98 % quantiles of the V fragment (decimated to ≤ 200k values).
@@ -2644,17 +3380,20 @@ mod tests {
         let s = fsk_signal(3);
         let dp = FskDemodParams::new(100.0, 2, 1400.0, 1600.0);
         let r = fsk::demodulate(&s, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
-        let img = level_image(&s, &r, 0, 1.0, [100, 60], (1300.0, 1700.0), 0.0);
+        let img = level_image(&r, 0, 1.0, [100, 60], (1300.0, 1700.0));
         let lit = |rows: std::ops::Range<usize>| {
             rows.flat_map(|y| (0..100).map(move |x| (x, y)))
                 .filter(|&(x, y)| img.pixels[y * 100 + x] != Color32::BLACK)
                 .count()
         };
         let (top, mid, bottom) = (lit(0..25), lit(28..32), lit(35..60));
-        assert!(top > 50 && bottom > 50, "top {top}, bottom {bottom}");
+        // One point sample per symbol, one symbol per column: every column has its dot in
+        // one of the bands.
+        assert!(top > 30 && bottom > 30, "top {top}, bottom {bottom}");
+        assert_eq!(top + bottom, 100, "top {top}, bottom {bottom}");
         assert!(mid < top / 4, "the gap between the bands is dark: {mid}");
         // Few symbols (zoomed in, 0.1 symbol per pixel): the image is filled to the right.
-        let img = level_image(&s, &r, 0, 0.1, [100, 60], (1300.0, 1700.0), 0.0);
+        let img = level_image(&r, 0, 0.1, [100, 60], (1300.0, 1700.0));
         let right = (0..60)
             .filter(|&y| (90..100).any(|x| img.pixels[y * 100 + x] != Color32::BLACK))
             .count();
@@ -3561,3 +4300,28 @@ mod tests {
 
 #[cfg(test)]
 mod u20_tester_tests;
+
+#[cfg(test)]
+mod u26_tests;
+
+#[cfg(test)]
+mod d1t_tester_tests;
+#[cfg(test)]
+mod d1tx_tester_tests;
+#[cfg(test)]
+mod level_display_tester_tests;
+#[cfg(test)]
+mod level_display_tests;
+#[cfg(test)]
+mod u26t_tests;
+#[cfg(test)]
+mod u32t_tester_tests;
+#[cfg(test)]
+mod u34o_tester_tests;
+
+#[cfg(test)]
+mod d2_no_track_tester_tests;
+#[cfg(test)]
+mod d2_phase_only_tests;
+#[cfg(test)]
+mod d2t_tester_tests;

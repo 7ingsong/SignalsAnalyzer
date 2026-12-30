@@ -11,11 +11,23 @@
 //!   Range 5–200 dB; levels limited to −300 … +100 dB (a level already outside is not pulled
 //!   back). With ALC Top stays at 0 dB and only the range changes.
 //! * **Auto** button / double click: automatic levels (`sa_analysis::levels::auto_levels`).
-//! * **Right click**: palette (SA, Gray, Viridis, Inferno, Green) and the smooth (bicubic)
+//! * **Right click**: palette (SA, Gray, Viridis, Inferno, Green, SA red, SA violet) and the smooth (bicubic)
 //!   interpolation of stretched images (GitHub issue #1).
 //!
-//! The geometry and the drag rules are pure functions ([`StripAxis`], [`hit`], [`drag_to`]),
+//! The geometry and the drag rules are pure functions ([`StripAxis`], [`hit`], [`drag_to_in`]),
 //! tested without a UI.
+//!
+//! The FSK dem's level display (GitHub #43) uses the dB strip on the number of symbols per
+//! pixel in dB, with its own tooltips ([`ColorStrip::tips`]).
+//!
+//! The VMW raster (V-6) uses the same strip on its raw values instead of dB
+//! ([`StripScale::values`]): the strip then works in *display units* (`(value − origin) ×
+//! unit`, with an origin and a power of ten chosen from the raster, so the display values stay
+//! near 100…1000 for f32 and the range floor of [`LevelMap`] never bites) and labels them back
+//! in the signal's units; there is no smooth-drawing option, and the strip widens to its
+//! labels ([`ColorStrip::needed_width`]). It starts at [`values_reserve`], wide enough for
+//! the usual labels, so the labels of the first raster do not narrow the raster and start
+//! another raster pass.
 
 use eframe::egui::{self, Align2, Color32, FontId, Id, Rect, Sense, Stroke, pos2, vec2};
 use sa_analysis::levels::Histogram;
@@ -27,14 +39,110 @@ use crate::plot_cursor::{PlotDrag, PlotHit};
 pub const STRIP_W: f32 = 58.0;
 /// Gap between the plot and the strip (points).
 pub const STRIP_GAP: f32 = 4.0;
+/// Worst-case label the VMW strip reserves room for before its first raster
+/// ([`values_reserve`]): a sign and eleven digits — a flat carrier on the finest display unit
+/// (`-1500.00015`, `12000.0012` with a level's extra decimal; the unit's floor is a millionth
+/// of the values' magnitude) or a quiet record of 1e-4 (`0.00031234`). Labels longer than
+/// that (|values| ≥ 1e5 on a flat raster, an axis scrolled far away) still widen the strip.
+const VALUES_LABEL_TEMPLATE: &str = "-00000.00000";
 /// Height of the Auto button (points).
 const AUTO_H: f32 = 18.0;
 /// Pick distance of a line (points).
 const PICK: f32 = 5.0;
-/// Range limits (dB).
-pub const RANGE_DB: (f32, f32) = (5.0, 200.0);
+/// Range limits (dB). Down to 1 dB: the Auto range of a quiet recording on SA's scale is
+/// ≈ 4 dB (S-8, as SA's Image 4), and dragging a line must not clamp it.
+pub const RANGE_DB: (f32, f32) = (1.0, 200.0);
 /// Level limits (dB).
 pub const LEVEL_DB: (f32, f32) = (-300.0, 100.0);
+
+/// Tooltips `(Auto button, strip)` of the sonogram's strip on the PSD scale (S-10).
+pub const PSD_TIPS: (&str, &str) = (
+    "Automatic levels from the visible picture: Top = 99.5th percentile + 5 dB (at least \
+     median + 35 dB), the range 30–120 dB with the noise floor 6 dB above Bottom, in dB/Hz \
+     (Scale PSD); recomputed when the view or SizeFFT, Shear, WinF, Avg change. Double-click \
+     the strip does the same.",
+    "Colour control: Bottom (blue) → first palette colour, Top (orange) → last, linear in \
+     dB/Hz between (Scale PSD: power spectral density; with ALC dB below each column's \
+     peak). Drag a line to move it, between them to move both, elsewhere to scroll the axis; \
+     wheel: zoom the axis; double-click or Auto: automatic levels; right-click: palette.",
+);
+
+/// Default axis of the sonogram's strip on the PSD scale (S-10): Bottom − 5 … Top + 5 dB/Hz,
+/// on 10 dB steps.
+pub fn psd_axis(map: &LevelMap) -> StripAxis {
+    StripAxis {
+        lo: ((map.bottom() - 5.0) / 10.0).floor() * 10.0,
+        hi: ((map.top() + 5.0) / 10.0).ceil() * 10.0,
+    }
+}
+
+/// Units and limits of a strip's axis: the sonogram's dB ([`StripScale::DB`]) or the raw
+/// values of a VMW raster ([`StripScale::values`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StripScale {
+    /// Limits of Top − Bottom.
+    pub range: (f32, f32),
+    /// Limits of a level.
+    pub level: (f32, f32),
+    /// Limits of the axis span (zoom).
+    pub span: (f32, f32),
+    /// Raw values (VMW) instead of dB: labels, tooltips.
+    pub values: bool,
+    /// Display units per signal unit; 1 for dB.
+    pub unit: f32,
+    /// Signal value at display 0 (labels show `origin + value / unit`); 0 for dB.
+    pub origin: f64,
+}
+
+impl StripScale {
+    /// The sonogram's dB scale.
+    pub const DB: StripScale = StripScale {
+        range: RANGE_DB,
+        level: LEVEL_DB,
+        span: (2.0, 1000.0),
+        values: false,
+        unit: 1.0,
+        origin: 0.0,
+    };
+
+    /// Raw values shown in display units `(value − origin) × unit`; the raster's spread in
+    /// display units is 100…1000, so the range may be 0.1 (the floor of [`LevelMap`]) …
+    /// 1e7 display units.
+    pub fn values(unit: f32, origin: f64) -> StripScale {
+        StripScale {
+            range: (0.1, 1e7),
+            level: (-1e9, 1e9),
+            span: (1.0, 1e8),
+            values: true,
+            unit,
+            origin,
+        }
+    }
+
+    /// Text of a value `v` (display units) on ticks `step` apart; `extra` more decimals.
+    pub fn label(&self, v: f32, step: f32, extra: usize) -> String {
+        if !self.values {
+            return format!("{v:.prec$}", prec = extra);
+        }
+        let u = if self.unit.is_finite() && self.unit > 0.0 {
+            self.unit
+        } else {
+            1.0
+        };
+        let s = f64::from((step / u).max(1e-30));
+        let dec = (-s.log10()).ceil().max(0.0) as usize + extra;
+        let x = self.origin + f64::from(v) / f64::from(u);
+        // No "-0.00" for a tick at zero.
+        let x = if x.abs() < s * 1e-3 { 0.0 } else { x };
+        format!("{x:.prec$}", prec = dec.min(12))
+    }
+}
+
+impl Default for StripScale {
+    fn default() -> Self {
+        StripScale::DB
+    }
+}
 
 const TOP_COLOR: Color32 = Color32::from_rgb(255, 150, 40);
 const BOTTOM_COLOR: Color32 = Color32::from_rgb(80, 200, 255);
@@ -78,12 +186,18 @@ impl StripAxis {
         (self.hi - self.lo) / height.max(1.0)
     }
 
-    /// Zoom by `factor` (> 1 zooms in) around `db`; the span stays within 5 … 1000 dB.
+    /// Zoom by `factor` (> 1 zooms in) around `db`; the span stays within 2 … 1000 dB.
+    #[cfg(test)]
     pub fn zoom(&mut self, factor: f32, db: f32) {
+        self.zoom_in(factor, db, StripScale::DB.span);
+    }
+
+    /// [`StripAxis::zoom`] with the span limits `span`.
+    pub fn zoom_in(&mut self, factor: f32, db: f32, span: (f32, f32)) {
         if !(factor.is_finite() && factor > 0.0) {
             return;
         }
-        let span = ((self.hi - self.lo) / factor).clamp(5.0, 1000.0);
+        let span = ((self.hi - self.lo) / factor).clamp(span.0, span.1);
         let a = (db - self.lo) / (self.hi - self.lo).max(1e-3);
         self.lo = db - a * span;
         self.hi = self.lo + span;
@@ -120,21 +234,30 @@ pub fn hit(y: f32, y_top: f32, y_bottom: f32, alc: bool) -> Grab {
     }
 }
 
-/// Clamp `v` to the level limits, but never pull back a value whose start `v0` was already
-/// outside them.
-fn clamp_level(v: f32, v0: f32) -> f32 {
-    v.clamp(LEVEL_DB.0.min(v0), LEVEL_DB.1.max(v0))
+/// Clamp `v` to the level limits `lim`, but never pull back a value whose start `v0` was
+/// already outside them.
+fn clamp_level(v: f32, v0: f32, lim: (f32, f32)) -> f32 {
+    v.clamp(lim.0.min(v0), lim.1.max(v0))
 }
 
 /// The levels after dragging `grab` by `d_db` (dB, positive = up) from `start` (the map at the
 /// press). Top: Bottom stays; Bottom: Top stays; Both: the range stays. The range stays within
 /// [`RANGE_DB`] (a moved line stops there). `Axis` returns `start`.
+#[cfg(test)]
 pub fn drag_to(start: &LevelMap, grab: Grab, d_db: f32) -> LevelMap {
+    drag_to_in(&StripScale::DB, start, grab, d_db)
+}
+
+/// The levels after dragging `grab` by `d_db` (axis units, positive = up) from `start`, with
+/// the range and level limits of `scale` (the rules of `drag_to`, the dB case).
+pub fn drag_to_in(scale: &StripScale, start: &LevelMap, grab: Grab, d_db: f32) -> LevelMap {
     let mut m = *start;
     if !d_db.is_finite() {
         return m;
     }
-    let (r0, r1) = RANGE_DB;
+    let (r0, r1) = scale.range;
+    let lim = scale.level;
+    let clamp_level = |v: f32, v0: f32| clamp_level(v, v0, lim);
     let top0 = start.top();
     let bottom0 = top0 - start.range_db;
     match grab {
@@ -162,11 +285,43 @@ pub fn drag_to(start: &LevelMap, grab: Grab, d_db: f32) -> LevelMap {
 /// Something the strip asks the sonogram to do.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct StripResponse {
+    /// A line drag in progress this frame: what is dragged (Top, Bottom or Both) and the map
+    /// at the press (S-9: Bipolar mirrors the dragged line about the centre at the press).
+    pub drag: Option<(Grab, LevelMap)>,
     /// Auto button / double click: automatic levels now.
     pub auto: bool,
     /// The user moved a line: manual levels.
     pub manual: bool,
+    /// The user clicked a palette in the menu (also the one already shown, V-14).
+    pub palette: bool,
 }
+
+/// Width (points) the VMW strip (values mode) takes before its first raster: room for
+/// [`VALUES_LABEL_TEMPLATE`] in the level labels' font, with the margins of
+/// [`ColorStrip::needed_width`]. The display unit and origin, hence the labels, are only known
+/// from the raster; a strip that widened then would narrow the raster and start another
+/// raster pass (V-5 / V-6: one pass when VMW opens).
+pub fn values_reserve(ui: &egui::Ui) -> f32 {
+    let w = ui
+        .painter()
+        .layout_no_wrap(
+            VALUES_LABEL_TEMPLATE.to_owned(),
+            FontId::proportional(LEVEL_FONT),
+            Color32::WHITE,
+        )
+        .size()
+        .x;
+    label_strip_w(w)
+}
+
+/// Strip width for labels `label_w` points wide: the palette column (11 points), the label
+/// and a 5-point margin, at least [`STRIP_W`].
+fn label_strip_w(label_w: f32) -> f32 {
+    (label_w + 16.0).clamp(STRIP_W, 160.0).ceil()
+}
+
+/// Font size of the level labels (the widest labels of the strip).
+const LEVEL_FONT: f32 = 10.0;
 
 /// State of one strip.
 #[derive(Debug, Clone, Default)]
@@ -177,9 +332,34 @@ pub struct ColorStrip {
     drag: Option<(Grab, LevelMap, StripAxis)>,
     /// Histogram of the visible levels.
     pub hist: Option<Histogram>,
+    /// Units and limits of the axis (dB by default).
+    pub scale: StripScale,
+    /// Axis used while the user has not scrolled / zoomed it, instead of
+    /// [`StripAxis::default_for`] (VMW: the raster's values).
+    pub fallback: Option<StripAxis>,
+    /// Widest tick / level label of the last frame (points).
+    label_w: f32,
+    /// Tooltips `(Auto button, strip)` of a strip on another quantity than the sonogram's dB
+    /// or the VMW raster's values (the FSK dem's level display, GitHub #43); `None`: the
+    /// sonogram's / VMW's.
+    pub tips: Option<(&'static str, &'static str)>,
 }
 
+/// Most ticks drawn on the strip's axis.
+const MAX_TICKS: i64 = 200;
+
 impl ColorStrip {
+    /// Width the strip needs for the labels of the last frame (at least [`STRIP_W`]): the
+    /// palette column (11 points), the label and a 5-point margin. Values mode only; the dB
+    /// strip keeps [`STRIP_W`].
+    pub fn needed_width(&self) -> f32 {
+        if self.scale.values {
+            label_strip_w(self.label_w)
+        } else {
+            STRIP_W
+        }
+    }
+
     /// Draw the strip in `rect` and handle its input. `auto_on`: the automatic levels are on
     /// (the Auto button is highlighted).
     #[allow(clippy::too_many_arguments)]
@@ -190,9 +370,10 @@ impl ColorStrip {
         id: Id,
         map: &mut LevelMap,
         palette: &mut Palette,
-        interp: &mut bool,
+        interp: Option<&mut bool>,
         auto_on: bool,
     ) -> StripResponse {
+        let scale = self.scale;
         let mut out = StripResponse::default();
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, Color32::from_gray(22));
@@ -205,14 +386,18 @@ impl ColorStrip {
             auto_rect.shrink(1.0).size(),
             egui::Button::new(egui::RichText::new("Auto").size(11.0)).selected(auto_on),
         );
-        if b.on_hover_text(
+        let auto_tip = if scale.values {
+            "Automatic levels from the raster: Bottom = 1st percentile, Top = 99th percentile \
+             of the values shown; recomputed whenever the raster changes (TS, strobe, \
+             scrolling). Double-click the strip does the same."
+        } else {
             "Automatic levels from the visible picture: Top = 99.5th percentile + 5 dB (at \
              least median + 35 dB), the range 30–120 dB with the noise floor 6 dB above \
              Bottom; recomputed when the view or SizeFFT, Shear, WinF change. Double-click \
-             the strip does the same.",
-        )
-        .clicked()
-        {
+             the strip does the same."
+        };
+        let auto_tip = self.tips.map_or(auto_tip, |t| t.0);
+        if b.on_hover_text(auto_tip).clicked() {
             out.auto = true;
         }
         let body = Rect::from_min_max(pos2(rect.left(), rect.top() + AUTO_H + 6.0), rect.max)
@@ -220,13 +405,16 @@ impl ColorStrip {
         let (top_y, bot_y) = (body.top(), body.bottom());
         let axis = match self.drag {
             Some((_, _, a)) => a,
-            None => self.axis.unwrap_or_else(|| StripAxis::default_for(map)),
+            None => self
+                .axis
+                .or(self.fallback)
+                .unwrap_or_else(|| StripAxis::default_for(map)),
         };
         let y_of = |db: f32| axis.y(db, top_y, bot_y);
 
         let resp = ui.interact(body, id.with("strip"), Sense::click_and_drag());
         // Palette column: the mapping along the axis.
-        let lut = palette.lut();
+        let lut = palette.lut_ref();
         let bar = Rect::from_min_max(
             pos2(body.left() + 2.0, top_y),
             pos2(body.left() + 9.0, bot_y),
@@ -282,21 +470,27 @@ impl ColorStrip {
         // dB ticks.
         let font = FontId::proportional(9.5);
         let step = nice_step(axis.db_per_px(body.height()) * 28.0);
-        let mut t = (axis.lo / step).ceil() * step;
-        while t <= axis.hi {
+        // Integer tick index: `t += step` can stall in f32 for large values.
+        let i0 = f64::from(axis.lo / step).ceil();
+        let mut label_w: f32 = 0.0;
+        for i in 0..MAX_TICKS {
+            let t = ((i0 + i as f64) * f64::from(step)) as f32;
+            if !t.is_finite() || t > axis.hi {
+                break;
+            }
             let y = y_of(t);
             painter.line_segment(
                 [pos2(body.right() - 4.0, y), pos2(body.right(), y)],
                 Stroke::new(1.0, Color32::from_gray(150)),
             );
-            painter.text(
+            let r = painter.text(
                 pos2(body.right() - 5.0, y),
                 Align2::RIGHT_CENTER,
-                format!("{t:.0}"),
+                scale.label(t, step, 0),
                 font.clone(),
                 Color32::from_gray(170),
             );
-            t += step;
+            label_w = label_w.max(r.width());
         }
         // The lines with their values.
         for (yv, v, c, below) in [
@@ -316,18 +510,20 @@ impl ColorStrip {
                 [pos2(body.left(), yv), pos2(body.right(), yv)],
                 Stroke::new(1.5, c),
             );
-            painter.text(
+            let r = painter.text(
                 pos2(bar.right() + 2.0, if below { yv + 1.0 } else { yv - 1.0 }),
                 if below {
                     Align2::LEFT_TOP
                 } else {
                     Align2::LEFT_BOTTOM
                 },
-                format!("{v:.1}"),
-                FontId::proportional(10.0),
+                scale.label(v, step, 1),
+                FontId::proportional(LEVEL_FONT),
                 c,
             );
+            label_w = label_w.max(r.width());
         }
+        self.label_w = label_w;
 
         // Input.
         // Cursor (U-14): resize on a line or the axis, grab between the lines (moves both),
@@ -363,7 +559,8 @@ impl ColorStrip {
                         hi: a0.hi - d_db,
                     });
                 } else {
-                    let m = drag_to(&m0, grab, d_db);
+                    out.drag = Some((grab, m0));
+                    let m = drag_to_in(&scale, &m0, grab, d_db);
                     if m != *map {
                         *map = m;
                         out.manual = true;
@@ -385,33 +582,44 @@ impl ColorStrip {
                 && let Some(p) = resp.hover_pos()
             {
                 let mut a = self.axis.unwrap_or(axis);
-                a.zoom(f, a.db(p.y, top_y, bot_y));
+                a.zoom_in(f, a.db(p.y, top_y, bot_y), scale.span);
                 self.axis = Some(a);
             }
         }
         if resp.double_clicked() {
             out.auto = true;
         }
-        let resp = resp.on_hover_text(
+        let resp = resp.on_hover_text(if let Some((_, tip)) = self.tips {
+            tip
+        } else if scale.values {
+            "Colour control: Bottom (blue) → first palette colour, Top (orange) → last, linear \
+             in the raster values between (the signal's units; Hz after the phase detector). \
+             The histogram is that of the raster shown. Drag a line to move it, between them \
+             to move both, elsewhere to scroll the axis; wheel: zoom the axis; double-click \
+             or Auto: automatic levels; right-click: palette."
+        } else {
             "Colour control: Bottom (blue) → first palette colour, Top (orange) → last, linear \
              in dB between (SA's level 20·log10(|X|/N + 1): 0 dB = silence). Drag a line to \
              move it, between them to move both, elsewhere to scroll the axis; wheel: zoom \
-             the axis; double-click or Auto: automatic levels; right-click: palette.",
-        );
+             the axis; double-click or Auto: automatic levels; right-click: palette."
+        });
         resp.context_menu(|ui| {
             for p in Palette::ALL {
                 if ui.radio(*palette == p, p.name()).clicked() {
                     *palette = p;
+                    out.palette = true;
                     ui.close();
                 }
             }
             ui.separator();
-            ui.checkbox(interp, "Smooth (bicubic) when stretched")
-                .on_hover_text(
-                    "Draw stretched images (few FFT bins or columns per many pixels) with \
-                     bicubic interpolation instead of blocks. Display only; compressed images \
-                     always keep the maximum so narrow lines stay visible.",
-                );
+            if let Some(interp) = interp {
+                ui.checkbox(interp, "Smooth (bicubic) when stretched")
+                    .on_hover_text(
+                        "Draw stretched images (few FFT bins or columns per many pixels) with \
+                         bicubic interpolation instead of blocks. Display only; compressed \
+                         images always keep the maximum so narrow lines stay visible.",
+                    );
+            }
             if ui.button("Reset axis").clicked() {
                 self.axis = None;
                 ui.close();
@@ -423,7 +631,7 @@ impl ColorStrip {
 
 /// A 1-2-5 step not smaller than `x`.
 fn nice_step(x: f32) -> f32 {
-    let x = x.max(1e-3);
+    let x = x.max(1e-30);
     let p = 10f32.powf(x.log10().floor());
     for m in [1.0, 2.0, 5.0, 10.0] {
         if m * p >= x {
@@ -491,9 +699,9 @@ mod tests {
         // Top up 10: Bottom stays.
         let r = drag_to(&m, Grab::Top, 10.0);
         assert_eq!((r.top_db, r.bottom()), (90.0, 20.0));
-        // Top down to the minimum range (5 dB): stops at Bottom + 5.
+        // Top down to the minimum range (1 dB): stops at Bottom + 1.
         let r = drag_to(&m, Grab::Top, -100.0);
-        assert_eq!((r.top_db, r.range_db), (25.0, 5.0));
+        assert_eq!((r.top_db, r.range_db), (21.0, 1.0));
         // Bottom down 30: Top stays.
         let r = drag_to(&m, Grab::Bottom, -30.0);
         assert_eq!((r.top_db, r.range_db), (80.0, 90.0));

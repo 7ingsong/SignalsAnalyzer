@@ -156,8 +156,15 @@ pub struct WavFormat {
     /// `true` if the `data` chunk declared size 0 but sample bytes follow (a recording that
     /// was never finalized); the data is then taken to run to the end of the file.
     pub data_size_unknown: bool,
-    /// IDs of all chunks in file order (e.g. `["fmt ", "auxi", "data"]`).
+    /// IDs of all chunks in file order (e.g. `["fmt ", "auxi", "data"]`); chunks whose ID is
+    /// not a valid FourCC (garbage after the data, a broken writer) are counted in
+    /// [`WavFormat::unknown_chunks`] instead.
     pub chunks: Vec<String>,
+    /// Number of "chunks" with an invalid ID (non-printable bytes), usually junk bytes after
+    /// the `data` chunk walked as chunk headers.
+    pub unknown_chunks: usize,
+    /// Bytes in those chunks and in a tail too short for a chunk header.
+    pub unknown_bytes: u64,
     /// Signals Analyzer metadata (`saOP` chunk, UTF-8 JSON), if present and at most
     /// [`MAX_SA_META`] bytes (larger chunks are ignored).
     pub sa_meta: Option<String>,
@@ -185,6 +192,24 @@ impl WavFormat {
     /// (the frame count wins; SDR Console files do this).
     pub fn sample_count_mismatch(&self) -> bool {
         self.ds64.is_some_and(|d| d.sample_count != self.frames)
+    }
+
+    /// The chunk list for Info: the valid IDs, then `"+ N unknown/trailing chunks (X bytes)"`
+    /// when the file has some (never hundreds of `????` names).
+    pub fn chunks_summary(&self) -> String {
+        let mut s = self.chunks.join(", ");
+        if self.unknown_bytes > 0 {
+            if !s.is_empty() {
+                s.push_str("; ");
+            }
+            s.push_str(&format!(
+                "{} unknown/trailing chunk{} ({} bytes, ignored)",
+                self.unknown_chunks.max(1),
+                if self.unknown_chunks == 1 { "" } else { "s" },
+                self.unknown_bytes
+            ));
+        }
+        s
     }
 
     /// Duration in seconds.
@@ -236,6 +261,11 @@ fn chunk_id(b: &[u8]) -> String {
         .collect()
 }
 
+/// A FourCC chunk ID: four printable ASCII characters (spaces allowed, e.g. `"fmt "`).
+fn valid_chunk_id(b: &[u8]) -> bool {
+    b.iter().all(|&c| c.is_ascii_graphic() || c == b' ')
+}
+
 /// `true` if `b` starts with a plausible chunk header: a printable 4-character id and a size
 /// that fits in the remaining bytes.
 fn looks_like_chunk(b: &[u8]) -> bool {
@@ -268,6 +298,7 @@ pub fn parse_wav(bytes: &[u8]) -> Result<WavFormat> {
     let mut sa_meta: Option<String> = None;
     let mut data: Option<(usize, usize, bool)> = None;
     let mut chunks = Vec::new();
+    let (mut unknown_chunks, mut unknown_bytes) = (0usize, 0u64);
     let mut data_size_unknown = false;
     let mut ds64: Option<Ds64> = None;
     // `ds64` table: (chunk id, 64-bit size) of non-`data` chunks whose size field is 0xFFFFFFFF.
@@ -295,7 +326,12 @@ pub fn parse_wav(bytes: &[u8]) -> Result<WavFormat> {
         };
         let declared = resolved.unwrap_or(u64::from(raw_size));
         let len = declared.min(available) as usize;
-        chunks.push(chunk_id(id));
+        if valid_chunk_id(id) {
+            chunks.push(chunk_id(id));
+        } else {
+            unknown_chunks += 1;
+            unknown_bytes += 8 + len as u64;
+        }
         match id {
             b"fmt " if fmt.is_none() => fmt = Some(&bytes[body..body + len]),
             b"ds64" if rf64 && ds64.is_none() && len >= 28 => {
@@ -349,6 +385,10 @@ pub fn parse_wav(bytes: &[u8]) -> Result<WavFormat> {
         pos = body.saturating_add((declared + (declared & 1)) as usize);
     }
 
+    if pos < bytes.len() && pos + 8 > bytes.len() {
+        // A tail too short for a chunk header.
+        unknown_bytes += (bytes.len() - pos) as u64;
+    }
     let fmt = fmt.ok_or_else(|| Error::InvalidWav("missing 'fmt ' chunk".into()))?;
     let (data_offset, data_len, truncated) =
         data.ok_or_else(|| Error::InvalidWav("missing 'data' chunk".into()))?;
@@ -443,6 +483,8 @@ pub fn parse_wav(bytes: &[u8]) -> Result<WavFormat> {
         rf64,
         ds64,
         auxi,
+        unknown_chunks,
+        unknown_bytes,
     })
 }
 
@@ -892,6 +934,30 @@ pub(crate) mod tests {
         bytes.extend_from_slice(&body);
         let w = WavFile::from_bytes(bytes).unwrap();
         assert_eq!(mono(&w), vec![-0.5]);
+    }
+
+    /// Junk bytes after the data chunk are not listed as hundreds of `????` chunk names:
+    /// they are counted, with their size, in one summary.
+    #[test]
+    fn junk_after_data_is_summarized() {
+        let mut bytes = build_wav(&fmt_chunk(1, 1, 8000, 16), &[], &[0, 0, 0, 0x40]);
+        // 3 junk "chunks" with non-printable IDs and small sizes, then a 5-byte tail.
+        for k in 0..3u8 {
+            bytes.extend_from_slice(&[0x81, k, 0xF4, 0x1C]);
+            bytes.extend_from_slice(&4u32.to_le_bytes());
+            bytes.extend_from_slice(&[k; 4]);
+        }
+        bytes.extend_from_slice(&[1, 2, 3, 4, 5]);
+        let w = WavFile::from_bytes(bytes).unwrap();
+        let f = w.format();
+        assert_eq!(f.chunks, vec!["fmt ", "data"]);
+        assert_eq!(f.unknown_chunks, 3);
+        assert_eq!(f.unknown_bytes, 3 * 12 + 5);
+        assert_eq!(
+            f.chunks_summary(),
+            "fmt , data; 3 unknown/trailing chunks (41 bytes, ignored)"
+        );
+        assert_eq!(mono(&w).len(), 2);
     }
 
     #[test]

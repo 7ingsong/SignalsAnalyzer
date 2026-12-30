@@ -50,7 +50,7 @@ fn start_save_refuses_integer_formats_for_hz_documents() {
     let id = doc(&mut a, true);
     for f in SaveFormat::ALL.into_iter().filter(|f| f.is_integer()) {
         a.errors.clear();
-        a.start_save(id, f);
+        a.start_save(id, f, None);
         assert_eq!(
             a.errors,
             vec![sa_io::HZ_SCALE_INTEGER_MSG.to_string()],
@@ -71,7 +71,11 @@ fn save_modal_moves_integer_choice_to_float_for_hz_documents() {
     for f in [SaveFormat::WavPcm16, SaveFormat::RawI16] {
         let mut a = app();
         let id = doc(&mut a, true);
-        a.save_dialog = Some(SaveDialog { doc: id, format: f });
+        a.save_dialog = Some(SaveDialog {
+            doc: id,
+            format: f,
+            real: None,
+        });
         frame(&mut a);
         let d = a.save_dialog.as_ref().expect("dialog still open");
         assert_eq!(d.format, SaveFormat::WavF32, "{f:?}");
@@ -85,7 +89,11 @@ fn save_modal_moves_integer_choice_to_float_for_hz_documents() {
     ] {
         let mut a = app();
         let id = doc(&mut a, hz);
-        a.save_dialog = Some(SaveDialog { doc: id, format: f });
+        a.save_dialog = Some(SaveDialog {
+            doc: id,
+            format: f,
+            real: None,
+        });
         frame(&mut a);
         assert_eq!(a.save_dialog.as_ref().unwrap().format, f, "hz={hz} {f:?}");
     }

@@ -28,14 +28,54 @@ use crate::spectrum_view::{SpectrumAction, SpectrumWin};
 use crate::wave_view::{CcfOverlay, WaveMode, WaveView};
 
 #[cfg(test)]
+mod d33_tests;
+#[cfg(test)]
+mod d33t_tests;
+#[cfg(test)]
+mod e6_tester_tests;
+#[cfg(test)]
 mod f11_annotation_tests;
+// The F-12 tests share the U-7 app harness, which is Unix-only.
+#[cfg(all(test, unix))]
+mod f12_tester_tests;
+#[cfg(all(test, unix))]
+mod f12_tests;
 #[cfg(test)]
 mod g10_tests;
 #[cfg(test)]
 mod hz_save_tests;
 #[cfg(test)]
 mod info_default_tests;
+#[cfg(test)]
+mod isd_e_tester_tests;
+#[cfg(test)]
+mod k5_tests;
+#[cfg(test)]
+mod k5t_tests;
+#[cfg(test)]
+mod lock_tester_tests;
+/// Tester's O-44: the OFDM window's real jobs in the busy indicator.
+#[cfg(test)]
+mod o44t_tester_tests;
+#[cfg(test)]
+mod pp25_tester_tests;
+#[cfg(test)]
+mod pp40_tester_tests;
+#[cfg(test)]
+mod pp40_tests;
+#[cfg(test)]
+mod pp46t_tester_tests;
+#[cfg(test)]
+mod pp49_tests;
+#[cfg(test)]
+mod s10t_tester_tests;
 mod session;
+#[cfg(test)]
+mod status_bar_tests;
+#[cfg(test)]
+mod t25_tests;
+#[cfg(test)]
+mod t25t_tests;
 mod tours;
 #[cfg(test)]
 mod u10_tester_tests;
@@ -83,12 +123,93 @@ mod u22_tests;
 mod u23_tester_tests;
 #[cfg(test)]
 mod u23_tests;
+#[cfg(test)]
+mod u25_tester_tests;
+#[cfg(test)]
+mod u25_tests;
+#[cfg(test)]
+mod u27_tester_tests;
+#[cfg(test)]
+mod u27_tests;
+#[cfg(test)]
+mod u28_u30_tester_tests;
+#[cfg(test)]
+mod u30_tests;
+#[cfg(test)]
+mod u31_tests;
+#[cfg(test)]
+mod u31_u32t_tester_tests;
+#[cfg(test)]
+mod u32_tests;
+#[cfg(test)]
+mod u34_option_tests;
+#[cfg(test)]
+mod u34o_tester_tests;
+#[cfg(test)]
+mod u34t_tester_tests;
+#[cfg(test)]
+mod u35_tests;
+#[cfg(test)]
+mod u35t_tester_tests;
+#[cfg(test)]
+mod u36_tests;
+#[cfg(test)]
+mod u38_tests;
+#[cfg(test)]
+mod u38t_tester_tests;
+#[cfg(all(test, unix))]
+mod u39_tests;
+/// Tester's U-39 tests: numeric controls in real windows (drag option, wheel, keys).
+#[cfg(test)]
+mod u39t_tester_tests;
+/// U-40: the explorer's list order is taken from and written back to the settings.
+#[cfg(test)]
+mod u40_tests;
+/// Tester's U-40 tests: sorting the Open file list in the app (clicks, settings, start-up).
+#[cfg(test)]
+mod u40t_tester_tests;
+
+// Tests: the settings the next app on this thread starts with (as if read from settings.json,
+// which tests never read nor write).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_START_SETTINGS: std::cell::RefCell<Option<crate::settings::Settings>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The settings of a run that does not read settings.json (screenshots, tests): the defaults,
+/// or in tests the ones set in [`TEST_START_SETTINGS`].
+fn start_settings_without_file() -> crate::settings::Settings {
+    #[cfg(test)]
+    if let Some(s) = TEST_START_SETTINGS.with(|t| t.borrow_mut().take()) {
+        return s;
+    }
+    crate::settings::Settings::default()
+}
 #[cfg(all(test, unix))]
 mod u7_tests;
 #[cfg(test)]
 mod u8_tester_tests;
 #[cfg(test)]
 mod u8_tests;
+#[cfg(test)]
+mod v14_palette_tester_tests;
+#[cfg(test)]
+mod v14_stage2_tester_tests;
+#[cfg(test)]
+mod v14_tester_tests;
+#[cfg(test)]
+mod v14_tests;
+#[cfg(test)]
+mod v15_tester_tests;
+#[cfg(test)]
+mod v16_tests;
+#[cfg(test)]
+mod v16t_tests;
+#[cfg(test)]
+mod v17_v18_tester_tests;
+#[cfg(test)]
+mod w10_tester_tests;
 
 /// A window to open on the target document in screenshot mode (`--open`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +240,8 @@ pub enum StartupOpen {
     Bits,
     /// OFDM window of the V × H selection (`--demod tab=… auto=…`).
     Ofdm,
+    /// Multitone grid window of the V × H selection (T-25).
+    Multitone,
 }
 
 /// A measurement to run on the target document in screenshot mode (`--measure`).
@@ -128,6 +251,8 @@ pub enum StartupMeasure {
     Freq,
     /// ADP.
     Adp,
+    /// Tools ▸ Classify (K-5).
+    Classify,
 }
 
 /// Command-line options of the app.
@@ -177,6 +302,9 @@ pub struct StartupOptions {
     pub show_shortcuts: bool,
     /// Open this menu (or Tools submenu) of the menu bar (`--show menu-file`, `menu-tools-sonogram` …).
     pub show_menu: Option<Menu>,
+    /// Screenshot mode: keep Options ▸ Default palette open (`--show menu-options-palette`,
+    /// U-35).
+    pub show_palette_menu: bool,
     /// Screenshot mode: also export the topmost window's content to this PNG / PDF
     /// (`--export-window`), through the same path as File ▸ Export image….
     pub export_window: Option<PathBuf>,
@@ -184,6 +312,9 @@ pub struct StartupOptions {
     pub session: Option<PathBuf>,
     /// Show the History panel (`--show history`).
     pub show_history: bool,
+    /// Screenshot mode: show the busy indicator (U-38) with sample jobs and a finish notice
+    /// on a fixed clock (`--show busy`).
+    pub show_busy: bool,
     /// Show the Signal info window (`--show info`); with `--show metadata` also its
     /// Metadata section expanded.
     pub show_info: bool,
@@ -208,6 +339,15 @@ pub struct StartupOptions {
     pub bright_icons: bool,
     /// Hide SigMF annotations for this run (`--no-annotations`, not remembered).
     pub no_annotations: bool,
+    /// Options ▸ Cursor marks for this run instead of the remembered choice
+    /// (`--cursor-marks normal|large`, U-34; not remembered).
+    pub cursor_marks: Option<crate::marker_tri::MarkSize>,
+    /// Options ▸ Default palette ▸ Sonogram for this run instead of the remembered choice
+    /// (`--palette`, U-35; not remembered).
+    pub sonogram_palette: Option<sa_render::Palette>,
+    /// Options ▸ Default palette ▸ VMW for this run (`--vmw-palette`, U-35; `Some(None)`:
+    /// Auto (SA); not remembered).
+    pub vmw_palette: Option<Option<sa_render::Palette>>,
 }
 
 /// Rate mismatches of one playback request before giving up (the request is prepared again
@@ -235,6 +375,8 @@ struct PendingJob {
 enum WinJob {
     Demod,
     PpSpectrum,
+    PpPreview,
+    PpQuality,
     Isd,
     Harmonics,
     HarmLine,
@@ -265,10 +407,55 @@ struct ChannelPrompt {
     opts: loader::LoadOptions,
 }
 
+/// Hz with at most 2 decimals, trailing zeros trimmed (Save As "Real" settings).
+fn fmt_rate(v: f64) -> String {
+    let s = format!("{v:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 /// State of the Save As dialog (E-1, C-1).
 struct SaveDialog {
     doc: DocId,
     format: SaveFormat,
+    /// I/Q documents only: the "Real" output (E-6) and its settings; `None` for a real
+    /// document.
+    real: Option<RealSaveState>,
+}
+
+/// The Save As "Real" output of an I/Q document (E-6).
+struct RealSaveState {
+    /// "Real" chosen (else "I/Q (stereo / interleaved)", the default).
+    on: bool,
+    /// Carrier of the real source along the chain of operations, if known.
+    centre: Option<f64>,
+    /// The settings, made (with the occupied band measured) when Real is first chosen.
+    settings: Option<RealSettings>,
+}
+
+/// Settings of the Save As "Real" output (E-6).
+struct RealSettings {
+    /// Shift (Hz) and output rate; `scale` is built from `keep` / `peak_db` at Save.
+    params: sa_analysis::real_save::RealSaveParams,
+    /// Keep the level (else normalize the peak to `peak_db`).
+    keep: bool,
+    /// Target of the peak normalization, dBFS.
+    peak_db: f64,
+    /// The defaults (with the measured occupied band) the dialog started from.
+    defaults: sa_analysis::real_save::RealDefaults,
+}
+
+impl RealSettings {
+    fn params(&self) -> sa_analysis::real_save::RealSaveParams {
+        use sa_analysis::real_save::RealScale;
+        sa_analysis::real_save::RealSaveParams {
+            scale: if self.keep {
+                RealScale::Keep
+            } else {
+                RealScale::Peak(self.peak_db)
+            },
+            ..self.params
+        }
+    }
 }
 
 /// The Signals Analyzer application.
@@ -338,6 +525,8 @@ pub struct SaApp {
     startup_bits: bool,
     /// AOF windows (A-1…A-4).
     aofs: Vec<crate::aof_view::AofWin>,
+    /// Multitone grid windows (T-25).
+    multitones: Vec<crate::multitone_view::MultitoneWin>,
     /// FSK-2 / MFSK demodulator windows (D-1…D-14).
     fsks: Vec<crate::fsk_view::FskWin>,
     /// Bit viewers (D-30).
@@ -377,12 +566,17 @@ pub struct SaApp {
     /// Screenshot mode: popup menu / R-S preset list of the target window.
     startup_popup: bool,
     startup_presets: bool,
+    /// Screenshot mode `--open acf`: the ACF result's WaveForm (lag) opens over its sonogram
+    /// (U-30), so the shot shows the ACF window as before.
+    startup_acf_wave: bool,
     /// File › Generate signal… (GEN-1, GEN-2).
     generator: crate::gen_dialog::GenDialog,
     /// Help › Keyboard Shortcuts (X-2).
     show_shortcuts: bool,
     /// Screenshot mode: the menu to open, and the ids of the menu buttons.
     startup_menu: Option<Menu>,
+    /// Screenshot mode: keep Options ▸ Default palette open (U-35).
+    startup_palette_menu: bool,
     menu_ids: HashMap<&'static str, Id>,
     /// File › Export image… / title-bar popup (E-4).
     image_export: crate::export::ImageExport,
@@ -394,6 +588,8 @@ pub struct SaApp {
     session_prompt: Option<session::SourcePrompt>,
     /// Open Session… asks before it replaces the current windows: the chosen file.
     confirm_open: Option<PathBuf>,
+    /// An Open Recent entry whose file is gone (U-31): the question to remove it.
+    recent_missing: Option<PathBuf>,
     /// Bit viewers of a restored session waiting for their FSK window's bits.
     pending_bits: Vec<(
         u64,
@@ -416,6 +612,18 @@ pub struct SaApp {
     tint_sig: Option<u64>,
     /// Options are remembered between runs (not in screenshot mode and tests).
     persist_settings: bool,
+    /// Busy indicator (U-38): the followed jobs and the finish notices.
+    busy: crate::busy::BusyTracker,
+    /// Clock of the busy indicator (fixed in tests and `--show busy`).
+    busy_clock: crate::busy::Clock,
+    /// Finish alerts raised (chime + attention request, at most one per frame; with Options
+    /// ▸ Sound when a long job finishes on) — counted also where nothing is played (tests,
+    /// screenshot mode).
+    busy_alerts: u32,
+    /// Jobs stopped by the user (the panel's or the status bar's Stop, the lower toolbar's
+    /// stop): only these leave a "Cancelled" notice (U-38); jobs the program cancels itself
+    /// (superseded requests, closed windows) end silently.
+    busy_user_stops: std::collections::HashSet<u64>,
     /// The remembered options as last loaded / chosen in the Options menu (command-line
     /// overrides such as `--new-windows` are not written back).
     settings: crate::settings::Settings,
@@ -459,6 +667,12 @@ struct CorrectBrDialog {
 
 /// Label prefix of the Signal Generator jobs.
 const GENERATING: &str = "Generating";
+
+/// Tooltip of Tools ▸ Classify (K-5).
+const CLASSIFY_TIP: &str = "Most probable signal class with its confidence, the ranked \
+     alternatives with their evidence and the measured parameters (bandwidth, Br, carrier or \
+     tones, n-Ary, OFDM, PRF) of the V × H selection; without markers the band of the \
+     strongest signal and its most active stretch (≤ 30 s) are chosen. Runs in the background";
 
 /// Largest relative change of Correction of BR ("Max delta change: +/- 30%").
 const CORRECT_BR_MAX_DELTA: f64 = 0.3;
@@ -557,6 +771,7 @@ impl SaApp {
             startup_demod: opts.demod,
             startup_bits: false,
             aofs: Vec::new(),
+            multitones: Vec::new(),
             fsks: Vec::new(),
             bitwins: Vec::new(),
             ofdms: Vec::new(),
@@ -577,6 +792,7 @@ impl SaApp {
             top_win: None,
             startup_popup: opts.show_popup,
             startup_presets: opts.show_presets,
+            startup_acf_wave: false,
             generator: {
                 // `--generate` also preselects the dialog (screenshots of its settings).
                 let mut g = opts
@@ -589,12 +805,14 @@ impl SaApp {
             },
             show_shortcuts: opts.show_shortcuts,
             startup_menu: opts.show_menu,
+            startup_palette_menu: opts.show_palette_menu,
             menu_ids: HashMap::new(),
             image_export: Default::default(),
             startup_export: opts.export_window,
             history: Default::default(),
             session_prompt: None,
             confirm_open: None,
+            recent_missing: None,
             pending_bits: Vec::new(),
             session_path: None,
             help: Default::default(),
@@ -604,6 +822,10 @@ impl SaApp {
             file_colors_on: true,
             tint_sig: None,
             persist_settings: false,
+            busy: Default::default(),
+            busy_clock: crate::busy::Clock::Real(std::time::Instant::now()),
+            busy_alerts: 0,
+            busy_user_stops: Default::default(),
             settings: Default::default(),
             startup_layout: opts.layout,
             layout_wait: 0,
@@ -613,7 +835,7 @@ impl SaApp {
         let settings = if app.persist_settings {
             crate::settings::Settings::load()
         } else {
-            crate::settings::Settings::default()
+            start_settings_without_file()
         };
         app.mdi.open_maximized = settings.new_windows_maximized && !opts.new_windows_cascaded;
         app.file_colors_on = settings.file_colors;
@@ -633,9 +855,24 @@ impl SaApp {
             &app.ctx,
             settings.show_annotations && !opts.no_annotations,
         );
+        // Options ▸ Cursor marks (U-34); `--cursor-marks` wins for this run.
+        crate::marker_tri::set_mark_size(opts.cursor_marks.unwrap_or(settings.cursor_marks));
+        // Options ▸ Default palette (U-35); `--palette` / `--vmw-palette` win for this run.
+        crate::palette_defaults::set_sonogram(
+            opts.sonogram_palette.unwrap_or(settings.sonogram_palette),
+        );
+        crate::palette_defaults::set_vmw(opts.vmw_palette.unwrap_or(settings.vmw_palette));
         // Options ▸ Info by default; `--show info-overlay` turns it on for this run only.
         app.info_default = settings.info_default || opts.info_overlay;
+        // Help ▸ Show tooltips (U-36; off by default, GitHub #37).
+        crate::tooltips::set_show_tooltips(&app.ctx, settings.show_tooltips);
+        // Options ▸ Drag to change values (U-39; on by default, GitHub #47).
+        crate::ui_kit::set_drag_values(&app.ctx, settings.drag_values);
+        // The order of the Open file list (U-40, GitHub #48).
+        app.explorer.sort = settings.explorer_sort;
         app.settings = settings;
+        // The last used filter rows of the WF window and the FSK dem (U-32).
+        app.apply_remembered_filters();
         if let Some(s) = &opts.show_help {
             app.help.open_at(s);
         }
@@ -644,6 +881,12 @@ impl SaApp {
             if let Some(tour) = &mut app.tour {
                 tour.run_to = (step > 0).then_some(step);
             }
+        }
+        // Screenshot of the busy indicator (U-38): sample jobs on a fixed clock.
+        if opts.show_busy {
+            app.busy_clock = crate::busy::Clock::Fixed(100.0);
+            app.busy.demo(100.0);
+            app.settings.busy.indicator = true;
         }
         // ⌘+ / ⌘- / ⌘0 are the sonogram zoom commands (SA functions 1–3), not egui's UI zoom.
         app.ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -720,7 +963,8 @@ impl SaApp {
 
     /// Start opening a file: parse the WAV header in the background first; data files (raw
     /// extension, or forced by command-line RAW options) go to the Open file explorer with
-    /// Use options (F-3, F-9).
+    /// Use options (F-3, F-9); a file that is not a sound file goes there with "Please set /
+    /// use options." (F-12) unless command-line data options are given.
     fn open_wav(&mut self, path: PathBuf) {
         self.open_wav_with(path, loader::LoadOptions::default());
     }
@@ -791,6 +1035,12 @@ impl SaApp {
             reuse_id,
             annotations,
         } = l;
+        // A file the user opened (not a session restore, Redo or Reopen): Open Recent (U-31).
+        if reuse_id.is_none()
+            && let Some(s) = &source
+        {
+            self.note_recent(&s.path);
+        }
         let samples = signal.samples.clone();
         let info = signal.info.clone();
         // U-1: the DC offset removed by this document's operation (or its open), for Info.
@@ -907,7 +1157,10 @@ impl SaApp {
                 &pv.sono.display_settings(),
                 crate::view_state::op_keeps_levels(&op_name),
             );
-            sono.inherit_from(&pv.sono, crate::view_state::op_keeps_frequencies(&op_name));
+            // An ACF's axis is a lag, not the source's time: no view taken over (U-4, U-30).
+            if op_name != OpKind::Acf.name() {
+                sono.inherit_from(&pv.sono, crate::view_state::op_keeps_frequencies(&op_name));
+            }
         }
         if parent.is_none()
             && let Some(shot) = &self.screenshot
@@ -969,6 +1222,13 @@ impl SaApp {
         self.active = Some(id);
         self.focus = Some(id);
 
+        if parent.is_some()
+            && op_name == OpKind::Acf.name()
+            && std::mem::take(&mut self.startup_acf_wave)
+        {
+            self.handle_action(id, ViewAction::OpenWave);
+        }
+
         // Screenshot mode: the target is the `--op` result, else the first document.
         let is_target = parent.is_some() || self.startup_op.is_none();
         if parent.is_none()
@@ -982,7 +1242,10 @@ impl SaApp {
                     StartupOpen::Spectrum => self.handle_action(id, ViewAction::Spectrum),
                     StartupOpen::Wave => self.handle_action(id, ViewAction::OpenWave),
                     StartupOpen::Acf => {
-                        self.handle_action(id, ViewAction::Op(Operation::new(OpKind::Acf)))
+                        let n = self.jobs.len();
+                        self.handle_action(id, ViewAction::Op(Operation::new(OpKind::Acf)));
+                        // Only while its job runs (a refused ACF leaves nothing to open).
+                        self.startup_acf_wave = self.jobs.len() > n;
                     }
                     StartupOpen::Ccf => self.handle_action(id, ViewAction::Ccf),
                     StartupOpen::PhasePlane => {
@@ -1086,6 +1349,7 @@ impl SaApp {
                             }
                         }
                     }
+                    StartupOpen::Multitone => self.handle_action(id, ViewAction::Multitone),
                     StartupOpen::Vmw => {
                         self.handle_action(id, ViewAction::Vmw);
                         let kv = self.startup_demod.clone();
@@ -1106,6 +1370,7 @@ impl SaApp {
                 match m {
                     StartupMeasure::Freq => self.handle_action(id, ViewAction::MeasureFreq),
                     StartupMeasure::Adp => self.handle_action(id, ViewAction::Adp),
+                    StartupMeasure::Classify => self.start_classify(id),
                 }
             }
         }
@@ -1119,6 +1384,136 @@ impl SaApp {
             if let Some(v) = self.views.get_mut(&id) {
                 v.sono.force_popup |= std::mem::take(&mut self.startup_popup);
                 v.sono.force_presets |= std::mem::take(&mut self.startup_presets);
+            }
+        }
+    }
+
+    /// Busy indicator (U-38): job `id` ended. A job that ran ≥ `busy::NOTIFY_AFTER` seconds
+    /// writes its notice text on the status bar and, with Options ▸ Busy indicator on, keeps
+    /// the notice in the panel. Returns whether it asks for the alert (a done or failed job,
+    /// with Options ▸ Sound when a long job finishes on).
+    fn busy_finish(&mut self, id: u64, fin: crate::busy::Finish) -> bool {
+        let now = self.busy_clock.now();
+        let Some(n) = self.busy.finish(id, fin, now) else {
+            return false;
+        };
+        let (nid, alerts) = (n.id, n.finish.alerts());
+        self.status_msg = Some(n.text());
+        if !self.settings.busy.indicator {
+            self.busy.dismiss(nid);
+        }
+        alerts && self.settings.busy.sound
+    }
+
+    /// Busy indicator (U-38): the finish alert — the chime, and the OS attention request when
+    /// the window is not focused (taskbar flash / Dock bounce until the window is
+    /// activated). Both follow Options ▸ Sound when a long job finishes; never in tests or
+    /// screenshot mode.
+    fn busy_alert(&mut self) {
+        self.busy_alerts += 1;
+        if self.screenshot.is_some() || cfg!(test) {
+            return;
+        }
+        crate::audio::play_chime();
+        if self.ctx.input(|i| i.viewport().focused) == Some(false) {
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Critical,
+                ));
+        }
+    }
+
+    /// Busy indicator (U-38): follow this frame's jobs and show the panel (Options ▸ Busy
+    /// indicator); apply Stop / Dismiss / collapse.
+    fn busy_frame(&mut self, ctx: &egui::Context) {
+        let now = self.busy_clock.now();
+        // The OFDM windows' own jobs (O-44): their ends first (the tracker still knows them;
+        // as for the main jobs, a cancellation leaves a notice only after the panel's Stop),
+        // then the running ones with the main jobs.
+        // Collected here, not only by their UI (a collapsed window draws nothing) or by the
+        // settle check after this (it stops at the first unsettled window).
+        for w in &mut self.ofdms {
+            w.poll_jobs();
+        }
+        let ended: Vec<(u64, crate::busy::Finish)> = self
+            .ofdms
+            .iter_mut()
+            .flat_map(|w| std::mem::take(&mut w.ended))
+            .collect();
+        let mut alert = false;
+        for (id, fin) in ended {
+            let user_stop = self.busy_user_stops.remove(&id);
+            // Cancelled by the program (superseded, a new analysis): no notice.
+            if fin == crate::busy::Finish::Cancelled && !user_stop {
+                continue;
+            }
+            alert |= self.busy_finish(id, fin);
+        }
+        if alert {
+            self.busy_alert();
+        }
+        let ofdm_jobs: Vec<(u64, String, f32)> =
+            self.ofdms.iter().flat_map(|w| w.busy_jobs()).collect();
+        self.busy.update(
+            now,
+            self.jobs
+                .iter()
+                .filter(|j| !j.audio)
+                .map(|j| (j.handle.id(), j.label.as_str(), j.handle.progress()))
+                .chain(ofdm_jobs.iter().map(|(i, l, p)| (*i, l.as_str(), *p))),
+        );
+        if !self.settings.busy.indicator {
+            return;
+        }
+        // Above an open modal dialog the panel takes no clicks (both are foreground layers).
+        let blocked = ctx.memory(|m| m.top_modal_layer()).is_some();
+        let actions = crate::busy::overlay(
+            ctx,
+            self.doc_area,
+            &self.busy,
+            now,
+            self.settings.busy.collapsed,
+            !blocked,
+        );
+        for a in actions {
+            match a {
+                crate::busy::BusyAction::Stop(id) => {
+                    if let Some(j) = self.jobs.iter().find(|j| j.handle.id() == id) {
+                        j.handle.cancel();
+                        self.busy_user_stops.insert(id);
+                    } else if self.ofdms.iter().any(|w| w.cancel_job(id)) {
+                        self.busy_user_stops.insert(id);
+                    }
+                }
+                crate::busy::BusyAction::Dismiss(id) => self.busy.dismiss(id),
+                crate::busy::BusyAction::Collapse(c) => {
+                    self.settings.busy.collapsed = c;
+                    if self.persist_settings {
+                        self.settings.save();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Options ▸ Busy indicator / Sound when a long job finishes (U-38).
+    fn busy_options(&mut self, ui: &mut egui::Ui) {
+        let mut b = self.settings.busy;
+        ui.checkbox(&mut b.indicator, "Busy indicator")
+            .on_hover_text(
+                "A large floating panel while a long operation runs (progress, elapsed time, ETA, \
+             Stop) and a notice when one that took 10 s or more finishes (remembered)",
+            );
+        ui.checkbox(&mut b.sound, "Sound when a long job finishes")
+            .on_hover_text(
+                "A short chime when an operation that took 10 s or more finishes or fails, and \
+                 a taskbar flash / Dock bounce when the program is not the active window \
+                 (remembered)",
+            );
+        if b != self.settings.busy {
+            self.settings.busy = b;
+            if self.persist_settings {
+                self.settings.save();
             }
         }
     }
@@ -1170,8 +1565,11 @@ impl SaApp {
         let info = self.info_default;
         // The LPF cut-off follows the session's Br when the module opens: the window takes
         // it in its first `set_doc_params` (spec §3.3).
+        // The WaveForm of an ACF document (or of a Copy / LPF … of one) is the ACF window
+        // (lag mode, U-30); a phase-detector output gets its Hz scale from the document's params.
+        let mode = wave_mode_of(node);
         let w = view.wave.get_or_insert_with(|| {
-            let mut w = WaveView::new(id.0, &node.signal, WaveMode::Signal);
+            let mut w = WaveView::new(id.0, &node.signal, mode);
             w.info = info;
             w
         });
@@ -1411,10 +1809,7 @@ impl SaApp {
             ViewAction::SetBr(v) => self.shared.set_br(v),
             ViewAction::SetSc(v) => self.shared.set_sc(v),
             ViewAction::SaveAsData => {
-                self.save_dialog = Some(SaveDialog {
-                    doc: id,
-                    format: SaveFormat::RawF32,
-                })
+                self.save_dialog = self.save_dialog_for(id, SaveFormat::RawF32)
             }
             ViewAction::Ccf => self.start_ccf(id),
             ViewAction::PhasePlane => self.open_phaseplane(id),
@@ -1434,6 +1829,19 @@ impl SaApp {
                         node.selection,
                         br,
                     ));
+                }
+            }
+            ViewAction::Multitone => {
+                if let Some(node) = self.graph.get(id) {
+                    self.next_win += 1;
+                    self.multitones
+                        .push(crate::multitone_view::MultitoneWin::new(
+                            self.next_win,
+                            id,
+                            short_title(&node.title),
+                            node.signal.clone(),
+                            node.selection,
+                        ));
                 }
             }
             ViewAction::FskDemod { levels, markers } => {
@@ -1470,6 +1878,27 @@ impl SaApp {
                     w.open_vmw(&node.signal, &node.selection);
                 }
             }
+            ViewAction::VmwPeriod(ts) => {
+                // V-9: the ACF's refined lag becomes TS of the source signal's VMW: the first
+                // ancestor without a lag axis (past a Copy / LPF / Resample of the ACF, U-30).
+                let mut src = self.graph.live_parent(id);
+                while let Some(p) = src
+                    && self.graph.get(p).is_some_and(|n| n.params.lag)
+                {
+                    src = self.graph.live_parent(p);
+                }
+                if let Some(src) = src {
+                    self.open_wave(src);
+                    if let (Some(node), Some(w)) = (
+                        self.graph.get(src),
+                        self.views.get_mut(&src).and_then(|v| v.wave.as_mut()),
+                    ) {
+                        w.open_vmw_with(&node.signal, &node.selection, Some(ts));
+                    }
+                } else {
+                    self.status_msg = Some("VMW: the signal of this ACF is closed".into());
+                }
+            }
             ViewAction::Ofdm => self.open_ofdm(id, None),
             ViewAction::SetGrid(n, shift) => {
                 if let Some(node) = self.graph.get_mut(id) {
@@ -1492,10 +1921,7 @@ impl SaApp {
                 }
             }
             ViewAction::SaveAs => {
-                self.save_dialog = Some(SaveDialog {
-                    doc: id,
-                    format: SaveFormat::default(),
-                })
+                self.save_dialog = self.save_dialog_for(id, SaveFormat::default())
             }
             ViewAction::Play => {
                 self.play_retries = 0;
@@ -1505,6 +1931,7 @@ impl SaApp {
             ViewAction::StopJobs => {
                 for j in self.jobs.iter().filter(|j| !j.audio) {
                     j.handle.cancel();
+                    self.busy_user_stops.insert(j.handle.id());
                 }
             }
         }
@@ -1564,7 +1991,37 @@ impl SaApp {
         });
     }
 
-    fn start_save(&mut self, doc: DocId, format: SaveFormat) {
+    /// The Save As dialog for document `id`; an I/Q document gets the "Real" output (E-6)
+    /// with the source carrier along the chain of operations (the occupied band is measured
+    /// when Real is first chosen).
+    fn save_dialog_for(&self, id: DocId, format: SaveFormat) -> Option<SaveDialog> {
+        let node = self.graph.get(id)?;
+        let real = node.signal.samples.as_complex().map(|_| {
+            let mut chain = Vec::new();
+            let mut p = Some(id);
+            while let Some(n) = p.and_then(|id| self.graph.get(id)) {
+                chain.push(&n.op);
+                p = n.parent;
+            }
+            RealSaveState {
+                on: false,
+                centre: sa_analysis::real_save::source_centre_of_chain(chain),
+                settings: None,
+            }
+        });
+        Some(SaveDialog {
+            doc: id,
+            format,
+            real,
+        })
+    }
+
+    fn start_save(
+        &mut self,
+        doc: DocId,
+        format: SaveFormat,
+        real: Option<sa_analysis::real_save::RealSaveParams>,
+    ) {
         let Some(node) = self.graph.get(doc) else {
             return;
         };
@@ -1605,8 +2062,9 @@ impl SaApp {
         meta.level_band = self.level_band_of(node.id);
         let meta = Some(meta.to_json());
         let label = format!("Saving {}", Self::file_name(&path));
-        let handle = sa_jobs::spawn(label.clone(), move |ctx| {
-            loader::save(path, samples, sr, format, meta, ctx)
+        let handle = sa_jobs::spawn(label.clone(), move |ctx| match real {
+            Some(r) => loader::save_real(path, samples, sr, format, meta, r, ctx),
+            None => loader::save(path, samples, sr, format, meta, ctx),
         });
         self.jobs.push(PendingJob {
             label,
@@ -1656,24 +2114,67 @@ impl SaApp {
     }
 
     fn poll_jobs(&mut self) {
+        let mut busy_alert = false;
+        self.poll_jobs_inner(&mut busy_alert);
+        // One chime / attention request even if several long jobs ended together.
+        if busy_alert {
+            self.busy_alert();
+        }
+    }
+
+    fn poll_jobs_inner(&mut self, busy_alert: &mut bool) {
         let mut finished = Vec::new();
         self.jobs.retain_mut(|j| {
             // Keep the job until its result has actually been taken: `is_finished` may become
             // true between a `take_result` returning `None` and a second check.
             if let Some(outcome) = j.handle.take_result() {
-                finished.push((j.label.clone(), j.spectrum, j.win, j.follow.take(), outcome));
+                let cancelled = j.handle.is_cancel_requested();
+                finished.push((
+                    j.handle.id(),
+                    j.label.clone(),
+                    j.spectrum,
+                    j.win,
+                    j.follow.take(),
+                    outcome,
+                    cancelled,
+                ));
                 false
             } else {
                 true
             }
         });
-        for (label, spectrum, win, follow, outcome) in finished {
+        for (job_id, label, spectrum, win, follow, outcome, cancelled) in finished {
+            // Busy indicator (U-38): a long job leaves a notice (and the chime).
+            let user_stop = self.busy_user_stops.remove(&job_id);
+            let fin = match &outcome {
+                JobOutcome::Cancelled if user_stop => Some(crate::busy::Finish::Cancelled),
+                _ if cancelled && user_stop => Some(crate::busy::Finish::Cancelled),
+                // Cancelled by the program itself (superseded, window closed): no notice.
+                JobOutcome::Cancelled => None,
+                _ if cancelled => None,
+                JobOutcome::Done(Ok(_)) => Some(crate::busy::Finish::Done),
+                JobOutcome::Done(Err(m)) => Some(crate::busy::Finish::Failed(m.clone())),
+                JobOutcome::Panicked(m) => {
+                    Some(crate::busy::Finish::Failed(format!("internal error: {m}")))
+                }
+            };
+            if let Some(fin) = fin {
+                *busy_alert |= self.busy_finish(job_id, fin);
+            }
             // The FSK dem's phase detector ended without a document: its button is free again.
             if let Some(Follow::Fsk { replace, .. }) = &follow
                 && !matches!(outcome, JobOutcome::Done(Ok(JobResult::Loaded(_))))
                 && let Some(w) = self.fsks.iter_mut().find(|w| w.id == *replace)
             {
                 w.pd_pending = false;
+            }
+            // Screenshot `--open acf`: an ACF that failed or was cancelled opens no WaveForm
+            // later on another document.
+            if self.startup_acf_wave
+                && label.starts_with(OpKind::Acf.label())
+                && !matches!(outcome, JobOutcome::Done(Ok(JobResult::Loaded(_))))
+            {
+                self.startup_acf_wave = false;
             }
             if let Some((w, kind)) = win
                 && !matches!(outcome, JobOutcome::Done(Ok(_)))
@@ -1735,6 +2236,24 @@ impl SaApp {
                         w.set_result(*result);
                     }
                 }
+                JobOutcome::Done(Ok(JobResult::PpPreview { win, doc, view })) => {
+                    if let Some(w) = self
+                        .phaseplanes
+                        .iter_mut()
+                        .find(|w| w.id == win && w.doc == doc)
+                    {
+                        w.set_preview(*view);
+                    }
+                }
+                JobOutcome::Done(Ok(JobResult::PpQuality { win, doc, curve })) => {
+                    if let Some(w) = self
+                        .phaseplanes
+                        .iter_mut()
+                        .find(|w| w.id == win && w.doc == doc)
+                    {
+                        w.set_quality(*curve);
+                    }
+                }
                 JobOutcome::Done(Ok(JobResult::PpSpectrum { win, spec })) => {
                     if let Some(w) = self.phaseplanes.iter_mut().find(|w| w.id == win) {
                         w.sp_computing = false;
@@ -1742,23 +2261,11 @@ impl SaApp {
                     }
                 }
                 JobOutcome::Done(Ok(JobResult::Isd { win, session, view })) => {
-                    let mut more = false;
-                    if let Some(w) = self.phaseplanes.iter_mut().find(|w| w.id == win) {
-                        w.isd.busy = false;
-                        w.isd.error = None;
-                        w.isd.session = Some(*session);
-                        w.isd.view = *view;
-                        w.isd.generation += 1;
-                        w.tex_dirty();
-                        // Screenshot mode: further single steps, then Start.
-                        if w.isd_more_steps > 0 {
-                            w.isd_more_steps -= 1;
-                            more = true;
-                        } else if w.start_after_isd {
-                            w.start_after_isd = false;
-                            w.press_start();
-                        }
-                    }
+                    let more = self
+                        .phaseplanes
+                        .iter_mut()
+                        .find(|w| w.id == win)
+                        .is_some_and(|w| w.isd_done(*session, *view, cancelled));
                     if more {
                         self.start_isd(win, crate::loader::IsdTask::Step);
                     }
@@ -1818,13 +2325,8 @@ impl SaApp {
                                 auto.confidence.map_or("low", |c| c.label())
                             )
                         }
-                        _ => match auto.msk_like {
-                            Some(p) => format!(
-                                "X^N auto: MSK/GMSK-like line pair, carrier {:.3} Hz, Br {:.3}",
-                                p.carrier, p.br
-                            ),
-                            None => "X^N auto: no clear line for N = 2…16".to_string(),
-                        },
+                        // MSK / FSK-like, or why there is no n-Ary.
+                        _ => format!("X^N auto: {}", auto.verdict()),
                     };
                     // H-4: the reasons (tones removed, rejected lines; why nothing qualified).
                     let reasons = auto.reasons();
@@ -1878,6 +2380,10 @@ impl SaApp {
                     }
                     self.add_result(doc, ResultKind::Adp(r));
                 }
+                JobOutcome::Done(Ok(JobResult::Classify { doc, r })) => {
+                    self.status_msg = Some(format!("Classify: {} ({:.2})", r.label, r.confidence));
+                    self.add_result(doc, ResultKind::Classify(r));
+                }
                 JobOutcome::Done(Ok(JobResult::Ccf {
                     doc,
                     frag,
@@ -1888,11 +2394,11 @@ impl SaApp {
                         self.open_wave(doc);
                         if let Some(w) = self.views.get_mut(&doc).and_then(|v| v.wave.as_mut()) {
                             w.show_all();
-                            w.ccf = Some(CcfOverlay {
+                            w.set_ccf(Some(CcfOverlay {
                                 values,
                                 pyr: std::sync::Arc::new(pyr),
                                 frag,
-                            });
+                            }));
                         }
                     }
                 }
@@ -1922,6 +2428,7 @@ impl SaApp {
                     mut format,
                     hints,
                     wav,
+                    confirmed,
                 })) => {
                     let cli = self.cli_files.contains(&path);
                     if cli {
@@ -1936,8 +2443,14 @@ impl SaApp {
                     // Command-line RAW options / screenshot mode open at once; otherwise the
                     // explorer shows the file with Use options, so the guessed format can be
                     // checked on the preview first.
-                    let direct = self.screenshot.is_some() || (cli && self.cli_has_data_options());
-                    if direct {
+                    // F-12: a file that is not a sound file opens directly only with the
+                    // user's command-line options; else the explorer asks for Use options.
+                    let user_options = cli && self.cli_has_data_options();
+                    let direct = user_options || (confirmed && self.screenshot.is_some());
+                    if !direct && !confirmed {
+                        self.explorer.show_file(&path, Some(format));
+                        self.explorer.ask_options();
+                    } else if direct {
                         if !wav
                             && hints.sample_rate.is_none()
                             && !(cli && self.cli_raw_sr.is_some())
@@ -2072,7 +2585,11 @@ impl SaApp {
     fn window_job_failed(&mut self, w: u64, kind: WinJob, msg: Option<String>) {
         // A superseded run (Break, then a parameter edit started a new one) ending late must
         // not touch the window: its state (Start / Break, error, result) follows the live run.
-        if matches!(kind, WinJob::Demod | WinJob::Harmonics) && live_win_job(&self.jobs, w, kind) {
+        if matches!(
+            kind,
+            WinJob::Demod | WinJob::Harmonics | WinJob::PpPreview | WinJob::PpQuality
+        ) && live_win_job(&self.jobs, w, kind)
+        {
             return;
         }
         if let Some(p) = self.phaseplanes.iter_mut().find(|p| p.id == w) {
@@ -2085,10 +2602,9 @@ impl SaApp {
                     }
                 }
                 WinJob::PpSpectrum => p.sp_computing = false,
-                WinJob::Isd => {
-                    p.isd.busy = false;
-                    p.isd.error = msg.clone();
-                }
+                WinJob::PpPreview => p.preview_failed(msg.clone()),
+                WinJob::PpQuality => p.quality_failed(msg.clone()),
+                WinJob::Isd => p.isd_failed(msg.clone()),
                 _ => {}
             }
         }
@@ -2113,7 +2629,14 @@ impl SaApp {
 
     fn push_win_job(&mut self, label: String, handle: JobHandle<JobValue>, win: u64, kind: WinJob) {
         // A newer request of the same kind supersedes the running one.
-        if matches!(kind, WinJob::Demod | WinJob::Harmonics | WinJob::PpSpectrum) {
+        if matches!(
+            kind,
+            WinJob::Demod
+                | WinJob::Harmonics
+                | WinJob::PpSpectrum
+                | WinJob::PpPreview
+                | WinJob::PpQuality
+        ) {
             for j in self.jobs.iter().filter(|j| j.win == Some((win, kind))) {
                 j.handle.cancel();
             }
@@ -2216,7 +2739,37 @@ impl SaApp {
                     }
                 }
                 "rrc" => w.params.rrc = num.filter(|a| *a > 0.0),
+                // GitHub #27: the carrier range, Hz (0 = auto).
+                "carrier_range" => {
+                    if let Some(r) = num.filter(|r| r.is_finite() && *r >= 0.0) {
+                        w.params.carrier_range = r;
+                    }
+                }
                 "clock" => w.params.clock_recovery = v != "0" && v != "off",
+                // The adaptive equalizer (P-46).
+                "eq" => {
+                    w.params.eq.enabled = !matches!(
+                        v.to_ascii_lowercase().as_str(),
+                        "0" | "off" | "false" | "no"
+                    )
+                }
+                "eq_taps" => {
+                    if let Some(n) = num.filter(|n| n.is_finite() && *n >= 0.0) {
+                        w.params.eq.taps = sa_analysis::phaseplane::EqParams::odd_taps(n as u32);
+                    }
+                }
+                "eq_mu" => {
+                    if let Some(m) = num.filter(|m| m.is_finite() && *m > 0.0) {
+                        w.params.eq.mu = m.min(sa_analysis::phaseplane::equalizer::EQ_MU_MAX);
+                    }
+                }
+                // P-57: the equalizer's training (none, s4285).
+                "eq_training" => {
+                    w.params.eq.training = match v.to_ascii_lowercase().as_str() {
+                        "s4285" | "stanag4285" => sa_analysis::phaseplane::EqTraining::S4285,
+                        _ => sa_analysis::phaseplane::EqTraining::None,
+                    }
+                }
                 "offset" => {
                     w.params.offset = match v.as_str() {
                         "on" => sa_analysis::phaseplane::OffsetMode::On,
@@ -2269,12 +2822,8 @@ impl SaApp {
             }
         }
         if isd_task.is_some() || isd_steps.is_some() {
-            let mut p = w.isd.params;
-            p.carrier = w.params.carrier;
-            p.br = w.params.br;
-            p.kind = w.params.kind;
-            p.n_ary = w.params.n_ary;
-            p.rrc = w.params.rrc;
+            // As the panel builds a new session (improved on, the upper graph's window, P-55).
+            let (p, _) = w.isd_session_params();
             let id = w.id;
             self.start_isd(
                 id,
@@ -2295,7 +2844,9 @@ impl SaApp {
         // A fresh snapshot slot per job: a cancelled job cannot write into the next one's.
         w.live = crate::phaseplane_view::LiveTrack::default();
         let live = w.live.clone();
-        let (req, sel, params, doc) = (w.request, w.sel, w.params, w.doc);
+        // Run segment (P-43): the demodulation runs on that part only.
+        let (req, sel, params, doc) = (w.request, w.demod_sel(), w.params, w.doc);
+        w.demod_seg = w.segment;
         // Corr-ON: demodulate the corrected signal (the session is cheap to clone: shared
         // samples and the training span).
         w.demod_isd = w.corr_on();
@@ -2367,6 +2918,55 @@ impl SaApp {
                 });
                 self.push_win_job(label, h, win, WinJob::PpSpectrum);
             }
+            PpAction::Preview(params) => {
+                let Some(w) = self.phaseplanes.iter().find(|w| w.id == win) else {
+                    return;
+                };
+                let doc = w.doc;
+                let Some(node) = self.graph.get(doc) else {
+                    return;
+                };
+                let (signal, sel) = (node.signal.clone(), w.sel);
+                let label = format!("PhasePlane graph ({})", short_title(&node.title));
+                let h = sa_jobs::spawn(label.clone(), move |ctx| {
+                    loader::run_pp_preview(win, doc, signal, sel, params, ctx)
+                });
+                self.push_win_job(label, h, win, WinJob::PpPreview);
+            }
+            PpAction::Quality(params) => {
+                let Some(w) = self.phaseplanes.iter().find(|w| w.id == win) else {
+                    return;
+                };
+                let doc = w.doc;
+                let Some(node) = self.graph.get(doc) else {
+                    return;
+                };
+                let (signal, sel) = (node.signal.clone(), w.sel);
+                // Corr-ON (P-55): the curve of the corrected signal, as the plane shows it.
+                let session = w.corr_on().and(w.isd.session.clone()).map(Box::new);
+                let label = format!(
+                    "PhasePlane quality ({}{})",
+                    short_title(&node.title),
+                    if session.is_some() { ", corrected" } else { "" }
+                );
+                let h = sa_jobs::spawn(label.clone(), move |ctx| {
+                    loader::run_pp_quality(win, doc, signal, sel, params, session, ctx)
+                });
+                self.push_win_job(label, h, win, WinJob::PpQuality);
+            }
+            PpAction::SetMarkers(s, e) => {
+                // P-42 / P-44: the document's V markers (an Undo step: `track_edits`).
+                let Some(doc) = self.phaseplanes.iter().find(|w| w.id == win).map(|w| w.doc) else {
+                    return;
+                };
+                if let Some(node) = self.graph.get_mut(doc) {
+                    let len = node.signal.info.len;
+                    let (s, e) = (s.min(len), e.min(len));
+                    if e > s {
+                        node.selection.time = Some((s, e));
+                    }
+                }
+            }
             PpAction::Isd(t) => self.start_isd(win, t),
             PpAction::CancelDemod => {
                 for j in self
@@ -2400,9 +3000,10 @@ impl SaApp {
                     node.signal.info.source_path.clone(),
                     node.params,
                 );
+                let iq = node.signal.info.kind == SignalKind::Complex;
                 let label = format!("ISD corrector → new window ({})", short_title(&title));
                 let h = sa_jobs::spawn(label.clone(), move |ctx| {
-                    loader::run_isd_output(doc, title, path, params, session, ctx)
+                    loader::run_isd_output(doc, title, path, params, iq, session, ctx)
                 });
                 self.push_job(label, h);
             }
@@ -2445,6 +3046,7 @@ impl SaApp {
                 self.bitwins.push(b);
             }
             PpAction::SaveBits => {
+                let src = self.source_files();
                 let Some(w) = self.phaseplanes.iter_mut().find(|w| w.id == win) else {
                     return;
                 };
@@ -2460,12 +3062,6 @@ impl SaApp {
                     .set_file_name(format!("bits.{ext}"))
                     .save_file()
                 {
-                    let src: Vec<PathBuf> = self
-                        .graph
-                        .iter()
-                        .filter_map(|n| n.signal.info.source_path.as_deref())
-                        .flat_map(sa_io::sigmf::companion_paths)
-                        .collect();
                     if src.iter().any(|s| sa_io::same_file(&path, s)) {
                         self.errors
                             .push("Refusing to overwrite a source file".into());
@@ -2562,6 +3158,8 @@ impl SaApp {
                         .auto_shrink([true, true])
                         .show(ui, |ui| {
                             w.session_br = shared_br;
+                            w.sample_rate = node.signal.info.sample_rate;
+                            w.doc_v = node.selection.time_clamped(node.signal.info.len);
                             for a in w.ui(ui, &node.params, &docs) {
                                 pp_actions.push((w.id, a));
                             }
@@ -2851,6 +3449,30 @@ impl SaApp {
                 }
             }
         }
+        for (k, w) in self.multitones.iter_mut().enumerate() {
+            w.poll_export(ctx);
+            let mut open = w.open;
+            let resp = self.mdi.show(
+                ctx,
+                Id::unique(("multitone", w.id)),
+                RichText::new(&w.title),
+                &mut open,
+                rect(k, 0.9, 0.9),
+                [640.0, 420.0],
+                area,
+                false,
+                |ui| w.ui(ui),
+            );
+            status_target(
+                resp.map(|r| r.response.layer_id),
+                pointer,
+                StatusTarget::Doc(w.doc),
+                (&mut self.hovered, &mut self.top_win),
+            );
+            w.open = open;
+        }
+        self.multitones
+            .retain(|w| w.open && self.graph.get(w.doc).is_some());
         let mut fsk_actions = Vec::new();
         for (k, w) in self.fsks.iter_mut().enumerate() {
             let mut open = w.open;
@@ -2899,6 +3521,7 @@ impl SaApp {
                 }
             }
         }
+        let mut text_saves = Vec::new();
         for (k, w) in self.bitwins.iter_mut().enumerate() {
             let mut open = w.open;
             let resp = self.mdi.show(
@@ -2922,8 +3545,12 @@ impl SaApp {
                 );
             }
             w.open = open;
+            text_saves.extend(w.take_save_request());
         }
         self.bitwins.retain(|w| w.open);
+        for t in text_saves {
+            self.save_text(t);
+        }
         // Screenshot mode: the bit viewer of the newest demodulator once it has bits.
         if self.startup_bits
             && let Some(w) = self.fsks.last_mut()
@@ -2938,7 +3565,7 @@ impl SaApp {
             for (k, v) in self
                 .startup_demod
                 .iter()
-                .filter(|(k, _)| ["width", "pattern", "errors", "cell"].contains(&k.as_str()))
+                .filter(|(k, _)| crate::bits_view::BitWin::KV_KEYS.contains(&k.as_str()))
             {
                 b.apply_kv(k, v);
             }
@@ -2958,19 +3585,40 @@ impl SaApp {
         self.write_export(&path, &data);
     }
 
+    /// Save the decoded text of a bit viewer (D-33) to a file chosen by the user; never over
+    /// a source file.
+    fn save_text(&mut self, text: String) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Save decoded text")
+            .set_file_name("decoded.txt")
+            .save_file()
+        else {
+            return;
+        };
+        self.write_export(&path, text.as_bytes());
+    }
+
     /// `path` is one of the source files of the open documents (G-2: never written).
     fn is_source(&self, path: &Path) -> bool {
         self.source_hit(&[path.to_path_buf()]).is_some()
     }
 
-    /// The source file of an open document (both files of a SigMF pair count) that one of
-    /// `targets` would overwrite (G-2).
+    /// The source file of an open document (both files of a SigMF pair count) or the bit
+    /// file of a bit viewer (D-33) that one of `targets` would overwrite (G-2).
     fn source_hit(&self, targets: &[PathBuf]) -> Option<PathBuf> {
+        self.source_files()
+            .into_iter()
+            .find(|s| targets.iter().any(|t| sa_io::same_file(t, s)))
+    }
+
+    /// Files never written (G-2): the documents' sources and the bit viewers' bit files.
+    fn source_files(&self) -> Vec<PathBuf> {
         self.graph
             .iter()
             .filter_map(|n| n.signal.info.source_path.as_deref())
             .flat_map(sa_io::sigmf::companion_paths)
-            .find(|s| targets.iter().any(|t| sa_io::same_file(t, s)))
+            .chain(self.bitwins.iter().filter_map(|w| w.source.clone()))
+            .collect()
     }
 
     /// Write an exported file (bit stream, CSV); never over a source file (G-2).
@@ -3157,6 +3805,12 @@ impl SaApp {
                     self.start_tour(t);
                 }
             }
+            // T-25: any signal window (sonogram, WaveForm, VMW); no H markers needed.
+            Command::MultitoneGrid => {
+                if let Some(id) = self.active {
+                    self.handle_action(id, ViewAction::Multitone);
+                }
+            }
             // View and Functions: the active sonogram window.
             _ => {
                 let Some(id) = self.active else {
@@ -3228,7 +3882,64 @@ impl SaApp {
                     n.params.set_carrier(Some(v), src);
                 }
             }
+            // K-5: Classify's measured Br / carrier / n-Ary / shift into the document (G-5), one
+            // Undo step; Br and carrier are also the session's last measurement.
+            ResultAction::ApplyParams(doc, p) => {
+                let Some(n) = self.graph.get_mut(doc) else {
+                    return;
+                };
+                let before = n.params;
+                let after = p.applied(&before);
+                if after == before {
+                    self.status_msg =
+                        Some("Classify: the document already has these values".into());
+                    return;
+                }
+                n.params = after;
+                let label = format!("Classify parameters of {}", short_title(&n.title));
+                self.history.push(crate::history::UndoEntry::Params {
+                    doc,
+                    change: Box::new(crate::history::ParamsChange::between(&before, &after)),
+                    label,
+                });
+                if let Some((b, _)) = p.br {
+                    self.shared.set_br(b);
+                }
+                if let Some(c) = p.carrier {
+                    self.shared.set_sc(c);
+                }
+                self.status_msg = Some(format!("Classify: {} set", p.describe()));
+            }
+            // The segment / band Classify analysed as the document's markers (an Undo step:
+            // `track_edits`).
+            ResultAction::SetMarkers(doc, (s, e), band) => {
+                if let Some(n) = self.graph.get_mut(doc) {
+                    let len = n.signal.info.len;
+                    let (s, e) = (s.min(len), e.min(len));
+                    if e > s {
+                        n.selection.time = Some((s, e));
+                    }
+                    if band.0.is_finite() && band.1.is_finite() && band.1 > band.0 {
+                        n.selection.freq = Some(band);
+                    }
+                }
+            }
         }
+    }
+
+    /// K-5 Tools ▸ Classify: the auto-classifier on the V × H selection of `id` (without
+    /// markers, the automatic band / segment) as a cancellable background job; the report opens
+    /// in a result window.
+    pub(crate) fn start_classify(&mut self, id: DocId) {
+        let Some(node) = self.graph.get(id) else {
+            return;
+        };
+        let (signal, sel) = (node.signal.clone(), node.selection);
+        let label = format!("Classify ({})", short_title(&node.title));
+        let handle = sa_jobs::spawn(label.clone(), move |ctx| {
+            loader::run_classify(id, signal, sel, ctx)
+        });
+        self.push_job(label, handle);
     }
 
     fn close_all(&mut self) {
@@ -3255,6 +3966,7 @@ impl SaApp {
         self.phaseplanes.clear();
         self.harmonics.clear();
         self.aofs.clear();
+        self.multitones.clear();
         self.fsks.clear();
         self.bitwins.clear();
         self.ofdms.clear();
@@ -3304,7 +4016,13 @@ impl SaApp {
         {
             egui::Popup::open_id(ui.ctx(), id.with("popup"));
         }
+        if self.startup_palette_menu
+            && let Some(id) = self.menu_ids.get("Options")
+        {
+            egui::Popup::open_id(ui.ctx(), id.with("popup"));
+        }
         let mut ids = Vec::new();
+        let mut recent_pick = None;
         egui::MenuBar::new().ui(ui, |ui| {
             let r = ui.menu_button("File", |ui| {
                 for c in commands::in_menu(Menu::File) {
@@ -3313,6 +4031,16 @@ impl SaApp {
                     }
                     if commands::menu_item(ui, c.cmd, &env) {
                         clicked = Some(c.cmd);
+                    }
+                    if c.cmd == Command::OpenFile {
+                        // File ▸ Open Recent (U-31).
+                        let recent = &self.settings.recent;
+                        if let Some(Some(a)) = ui
+                            .menu_button("Open Recent", |ui| recent.menu_items(ui))
+                            .inner
+                        {
+                            recent_pick = Some(a);
+                        }
                     }
                     if c.cmd != Command::GenerateSignal {
                         continue;
@@ -3352,7 +4080,7 @@ impl SaApp {
                 self.mdi.activate(ui.ctx(), id);
             }
             ids.push(("Windows", r.response.id));
-            ui.menu_button("Options", |ui| {
+            let r = ui.menu_button("Options", |ui| {
                 self.window_options(ui);
                 ui.menu_button("Info by default", |ui| {
                     for (on, label) in [(true, "On"), (false, "Off")] {
@@ -3369,6 +4097,9 @@ impl SaApp {
                         }
                     }
                 });
+                ui.separator();
+                self.busy_options(ui);
+                ui.separator();
                 ui.menu_button("Size of start SA", |ui| {
                     for (w, h) in [
                         (800.0, 600.0),
@@ -3395,6 +4126,7 @@ impl SaApp {
                     );
                 });
             });
+            ids.push(("Options", r.response.id));
             let force = self
                 .startup_menu
                 .filter(|m| matches!(m, Menu::Sonogram | Menu::LowerToolbar));
@@ -3428,12 +4160,17 @@ impl SaApp {
                         }
                     });
                 }
+                ui.separator();
+                self.show_tooltips_item(ui);
             });
             ids.push(("Help", r.response.id));
         });
         self.menu_ids.extend(ids);
         if let Some(c) = clicked {
             self.run_command(&ui.ctx().clone(), c);
+        }
+        if let Some(a) = recent_pick {
+            self.recent_action(a);
         }
     }
 
@@ -3590,10 +4327,231 @@ impl SaApp {
             self.choose_show_annotations(ui.ctx(), notes);
             changed = true;
         }
+        let mut drag = crate::ui_kit::drag_values(ui.ctx());
+        if ui
+            .checkbox(&mut drag, "Drag to change values")
+            .on_hover_text(
+                "A horizontal drag on a numeric field changes its value. Off: values change only \
+                 by typing, the wheel over a digit, or Up / Down while editing (Left / Right \
+                 pick the digit); a click still opens the field for typing",
+            )
+            .changed()
+        {
+            self.choose_drag_values(ui.ctx(), drag);
+            changed = true;
+        }
+        ui.menu_button("Cursor marks", |ui| {
+            let now = crate::marker_tri::mark_size();
+            for (choice, label) in crate::marker_tri::MarkSize::ALL {
+                let tip = match choice {
+                    crate::marker_tri::MarkSize::Normal => {
+                        "Small plain triangles on the markers and cursors (as in SA)"
+                    }
+                    crate::marker_tri::MarkSize::Large => {
+                        "Triangles twice as large with an outline in the complementary colour, \
+                         easier to see and to grab"
+                    }
+                };
+                if ui.radio(now == choice, label).on_hover_text(tip).clicked() {
+                    self.choose_cursor_marks(choice);
+                    changed = true;
+                    ui.close();
+                }
+            }
+        });
+        if self.startup_palette_menu {
+            // Screenshot mode: keep the submenu open.
+            let next = ui.next_auto_id();
+            egui::containers::menu::MenuState::from_ui(ui, |st, _| {
+                st.open_item = Some(egui::containers::menu::SubMenu::id_from_widget_id(next));
+            });
+        }
+        ui.menu_button("Default palette", |ui| {
+            if self.default_palette_menu(ui) {
+                changed = true;
+                ui.close();
+            }
+        });
         if changed && self.persist_settings {
             self.settings.save();
         }
         ui.separator();
+    }
+
+    /// Options ▸ Default palette (U-35): the palette of new sonogram windows and of new VMW
+    /// rasters (Auto (SA): the V-14 rule). True when a choice was made.
+    fn default_palette_menu(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut picked = false;
+        ui.label(egui::RichText::new("Sonogram").strong())
+            .on_hover_text(
+                "Palette of newly opened sonogram windows. A window made from another one \
+                 keeps its source's palette (U-19); sessions keep their saved palettes",
+            );
+        let now = crate::palette_defaults::sonogram();
+        for p in sa_render::Palette::ALL {
+            if ui
+                .radio(now == p, p.name())
+                .on_hover_text(palette_tip(p))
+                .clicked()
+            {
+                self.choose_sonogram_palette(p);
+                picked = true;
+            }
+        }
+        ui.separator();
+        ui.label(egui::RichText::new("VMW").strong()).on_hover_text(
+            "Palette of newly opened VMW rasters; sessions keep their saved palettes",
+        );
+        let now = crate::palette_defaults::vmw();
+        for p in std::iter::once(None).chain(sa_render::Palette::ALL.map(Some)) {
+            let tip = match p {
+                None => {
+                    "As in SA: SA red for an amplitude or any other source, SA violet for a \
+                     phase-detector output (Hz)"
+                }
+                Some(p) => palette_tip(p),
+            };
+            if ui
+                .radio(now == p, crate::palette_defaults::vmw_label(p))
+                .on_hover_text(tip)
+                .clicked()
+            {
+                self.choose_vmw_palette(p);
+                picked = true;
+            }
+        }
+        picked
+    }
+
+    /// Options ▸ Default palette ▸ Sonogram (U-35): new sonogram windows open with `p`
+    /// (open windows keep theirs); remembered.
+    pub(crate) fn choose_sonogram_palette(&mut self, p: sa_render::Palette) {
+        crate::palette_defaults::set_sonogram(p);
+        self.settings.sonogram_palette = p;
+    }
+
+    /// Options ▸ Default palette ▸ VMW (U-35): new VMW rasters open with `p` (`None`: Auto
+    /// (SA), V-14); open ones keep theirs; remembered.
+    pub(crate) fn choose_vmw_palette(&mut self, p: Option<sa_render::Palette>) {
+        crate::palette_defaults::set_vmw(p);
+        self.settings.vmw_palette = p;
+    }
+
+    /// Options ▸ Cursor marks (U-34): every window draws and grabs its marker triangles in
+    /// `size` from the next frame; remembered.
+    pub(crate) fn choose_cursor_marks(&mut self, size: crate::marker_tri::MarkSize) {
+        crate::marker_tri::set_mark_size(size);
+        self.settings.cursor_marks = size;
+    }
+
+    /// A file or session was opened: it goes to the top of File ▸ Open Recent (U-31).
+    pub(crate) fn note_recent(&mut self, path: &Path) {
+        if self.settings.recent.add(path) && self.persist_settings {
+            self.settings.save();
+        }
+    }
+
+    /// An entry or `Clear list` of an Open Recent list (File menu, the explorer's Recent ▾).
+    pub(crate) fn recent_action(&mut self, a: crate::recent::RecentAction) {
+        match a {
+            crate::recent::RecentAction::Clear => {
+                self.settings.recent.clear();
+                if self.persist_settings {
+                    self.settings.save();
+                }
+            }
+            crate::recent::RecentAction::Open(p) => self.open_recent(p),
+        }
+    }
+
+    /// Open an Open Recent entry the way it was opened before: a session as File ▸ Open
+    /// Session (asking first when windows are open), a file as a drop does (its header, a
+    /// raw extension or sidecar; a file that needs Use options goes to the explorer). A missing
+    /// file asks whether to remove it from the list.
+    pub(crate) fn open_recent(&mut self, path: PathBuf) {
+        if !path.is_file() {
+            self.recent_missing = Some(path);
+            return;
+        }
+        self.explorer.open = false;
+        if crate::recent::is_session(&path) {
+            if self.graph.is_empty() && self.history.closed.is_empty() {
+                self.open_session(path);
+            } else {
+                self.confirm_open = Some(path);
+            }
+        } else {
+            self.open_wav(path);
+        }
+    }
+
+    /// "File not found" for an Open Recent entry: Remove from list / Keep.
+    fn recent_missing_modal(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.recent_missing.clone() else {
+            return;
+        };
+        let (mut remove, mut keep) = (false, false);
+        egui::Modal::new(Id::unique("recent_missing")).show(ctx, |ui| {
+            ui.set_max_width(520.0);
+            ui.heading("File not found");
+            ui.label(format!(
+                "{} does not exist any more (moved, renamed or on a drive that is not \
+                 connected). Remove it from the Open Recent list?",
+                path.display()
+            ));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                remove = ui.button("Remove from list").clicked();
+                keep = ui
+                    .button("Keep")
+                    .on_hover_text("Keep the entry (the file may come back)")
+                    .clicked();
+            });
+        });
+        if remove || keep {
+            self.resolve_recent_missing(remove);
+        }
+    }
+
+    /// The answer to "File not found": remove the entry from Open Recent, or keep it.
+    pub(crate) fn resolve_recent_missing(&mut self, remove: bool) {
+        let Some(path) = self.recent_missing.take() else {
+            return;
+        };
+        if remove && self.settings.recent.remove(&path) && self.persist_settings {
+            self.settings.save();
+        }
+    }
+
+    /// Give the windows the filter rows remembered in the settings (U-32, GitHub #29).
+    pub(crate) fn apply_remembered_filters(&self) {
+        crate::wave_view::remember_wf_filter(&self.ctx, self.settings.wf_filter);
+        crate::fsk_view::remember_fsk_filter(&self.ctx, self.settings.fsk_filter);
+        crate::wave_view::remember_wf_sum(&self.ctx, self.settings.wf_sum);
+    }
+
+    /// The last used filter rows changed in a window (U-32): remember them in the settings
+    /// (written once the pointer is released, not on every frame of a slider drag).
+    pub(crate) fn sync_remembered_filters(&mut self, ctx: &egui::Context) {
+        let wf = crate::wave_view::remembered_wf_filter(ctx);
+        let fsk = crate::fsk_view::remembered_fsk_filter(ctx);
+        let sum = crate::wave_view::remembered_wf_sum(ctx);
+        if (wf, fsk, sum)
+            == (
+                self.settings.wf_filter,
+                self.settings.fsk_filter,
+                self.settings.wf_sum,
+            )
+            || ctx.input(|i| i.pointer.any_down())
+        {
+            return;
+        }
+        self.settings.wf_filter = wf;
+        self.settings.fsk_filter = fsk;
+        self.settings.wf_sum = sum;
+        if self.persist_settings {
+            self.settings.save();
+        }
     }
 
     /// Options ▸ Info by default: switch the Info overlay of every sonogram window (new
@@ -3608,6 +4566,31 @@ impl SaApp {
             h.info_default = on;
         }
         self.settings.info_default = on;
+        if self.persist_settings {
+            self.settings.save();
+        }
+    }
+
+    /// Help ▸ Show tooltips (U-36, GitHub #37): the checkable item that switches every hover
+    /// tooltip of the program on or off at once; remembered in settings.json.
+    fn show_tooltips_item(&mut self, ui: &mut egui::Ui) {
+        let mut on = crate::tooltips::show_tooltips(ui.ctx());
+        if ui
+            .checkbox(&mut on, "Show tooltips")
+            .on_hover_text(
+                "Hover tooltips on the menus, toolbars and windows. The read-outs of the \
+                 plots (cursor time / frequency, markers) are always shown",
+            )
+            .changed()
+        {
+            self.choose_show_tooltips(ui.ctx(), on);
+        }
+    }
+
+    /// Help ▸ Show tooltips (U-36): apply now and remember it.
+    pub(crate) fn choose_show_tooltips(&mut self, ctx: &egui::Context, on: bool) {
+        crate::tooltips::set_show_tooltips(ctx, on);
+        self.settings.show_tooltips = on;
         if self.persist_settings {
             self.settings.save();
         }
@@ -3645,6 +4628,13 @@ impl SaApp {
     pub(crate) fn choose_show_annotations(&mut self, ctx: &egui::Context, on: bool) {
         crate::annotations_view::set_show_annotations(ctx, on);
         self.settings.show_annotations = on;
+    }
+
+    /// Options ▸ Drag to change values (U-39, GitHub #47): every numeric control follows it at
+    /// once; remembered.
+    pub(crate) fn choose_drag_values(&mut self, ctx: &egui::Context, on: bool) {
+        crate::ui_kit::set_drag_values(ctx, on);
+        self.settings.drag_values = on;
     }
 
     /// Tools: the functions of this program that SA does not have (on the active window).
@@ -3720,6 +4710,15 @@ impl SaApp {
                 self.push_job(label, h);
                 ui.close();
             }
+            if ui
+                .add_enabled(has, egui::Button::new("Classify"))
+                .on_hover_text(CLASSIFY_TIP)
+                .clicked()
+                && let Some(id) = active
+            {
+                self.start_classify(id);
+                ui.close();
+            }
             ui.separator();
             if let Some(v) = active.and_then(|id| self.views.get_mut(&id)) {
                 let (edge, tip) = v.sono.edge();
@@ -3729,7 +4728,7 @@ impl SaApp {
                     let mut e = edge;
                     if ui
                         .add(
-                            egui::DragValue::new(&mut e)
+                            crate::ui_kit::NumDrag::new(&mut e)
                                 .range(sr * 1e-6..=sr / 4.0)
                                 .speed(0.1)
                                 .max_decimals(3)
@@ -3772,11 +4771,9 @@ impl SaApp {
                 match std::fs::read(&p) {
                     Ok(d) => {
                         let w = self.win_id();
-                        self.bitwins.push(crate::bits_view::BitWin::from_file(
-                            w,
-                            &Self::file_name(&p),
-                            d,
-                        ));
+                        let mut b = crate::bits_view::BitWin::from_file(w, &Self::file_name(&p), d);
+                        b.source = Some(p.clone());
+                        self.bitwins.push(b);
                     }
                     Err(e) => self.errors.push(format!("{}: {e}", p.display())),
                 }
@@ -3790,101 +4787,124 @@ impl SaApp {
     /// of the original file of the window under the pointer (else the active one); then
     /// messages and the running processes.
     fn status_bar(&mut self, ui: &mut egui::Ui) {
+        // The jobs and playback take their place at the right first; the file's figures and
+        // path get the rest and are cut short (…) instead of running under them (GitHub #26:
+        // an ISD corrector and a PhasePlane job at once overlapped the path).
         ui.horizontal(|ui| {
-            let target = self
-                .hovered
-                .or(self.top_win)
-                .or(self.active.map(StatusTarget::Doc));
-            // A Harmonics (q) window: its own rate, 32-bit float, the original's path.
-            let q = match target {
-                Some(StatusTarget::Harmonics(w)) => self
-                    .harmonics
-                    .iter()
-                    .find(|h| h.id == w)
-                    .and_then(|h| h.q.clone()),
-                _ => None,
-            };
-            let doc = match target {
-                Some(StatusTarget::Doc(id)) => Some(id),
-                _ => None,
-            };
-            if let Some(q) = q {
-                let info = &q.signal.info;
-                ui.label(format!(
-                    "SamplingRate = {}",
-                    crate::info_overlay::num(info.sample_rate, 6)
-                ));
-                ui.separator();
-                ui.label("BitPerSample = 32 (float)");
-                ui.separator();
-                ui.label(
-                    info.source_path
-                        .as_ref()
-                        .map(|p| format!("{}(q)", p.display()))
-                        .unwrap_or_else(|| info.source.clone()),
-                );
-            } else if let Some(node) = doc.and_then(|id| self.graph.get(id)) {
-                let info = &node.signal.info;
-                ui.label(format!(
-                    "SamplingRate = {}",
-                    crate::info_overlay::num(info.sample_rate, 6)
-                ));
-                ui.separator();
-                ui.label(format!("BitPerSample = {}", bits_per_sample(info)));
-                ui.separator();
-                let path = info
-                    .source_path
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| info.source.clone());
-                let r = ui.label(path);
-                let details = self.views.get(&node.id).map(|v| v.details.clone());
-                let dc = sa_analysis::ops::removed_dc(&node.op);
-                r.on_hover_ui(|ui| {
-                    info_grid(
-                        ui,
-                        node.id,
-                        info,
-                        details.as_deref().unwrap_or(&[]),
-                        dc,
-                        false,
-                    )
-                });
-            } else {
-                ui.label("SamplingRate =");
-                ui.separator();
-                ui.label("BitPerSample =");
-            }
-            if let Some(m) = &self.status_msg {
-                ui.separator();
-                ui.label(RichText::new(m).weak());
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut stop = false;
-                if let Some((_, p)) = &self.player {
-                    stop = ui.small_button("Stop").clicked();
-                    ui.add(
-                        egui::ProgressBar::new(p.progress())
-                            .desired_width(120.0)
-                            .text("Playing"),
-                    );
-                }
-                if stop {
-                    self.stop_playback();
-                }
-                for j in &self.jobs {
-                    if ui.small_button("Stop").clicked() {
-                        j.handle.cancel();
-                    }
-                    ui.add(
-                        egui::ProgressBar::new(j.handle.progress())
-                            .desired_width(160.0)
-                            .show_percentage(),
-                    );
-                    ui.label(&j.label);
-                }
+                self.status_jobs(ui);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    self.status_file(ui);
+                });
             });
         });
+    }
+
+    /// Left part of the status bar: rate, bits and path of the window under the pointer.
+    fn status_file(&mut self, ui: &mut egui::Ui) {
+        let target = self
+            .hovered
+            .or(self.top_win)
+            .or(self.active.map(StatusTarget::Doc));
+        // A Harmonics (q) window: its own rate, 32-bit float, the original's path.
+        let q = match target {
+            Some(StatusTarget::Harmonics(w)) => self
+                .harmonics
+                .iter()
+                .find(|h| h.id == w)
+                .and_then(|h| h.q.clone()),
+            _ => None,
+        };
+        let doc = match target {
+            Some(StatusTarget::Doc(id)) => Some(id),
+            _ => None,
+        };
+        if let Some(q) = q {
+            let info = &q.signal.info;
+            ui.label(format!(
+                "SamplingRate = {}",
+                crate::info_overlay::num(info.sample_rate, 6)
+            ));
+            ui.separator();
+            ui.label("BitPerSample = 32 (float)");
+            ui.separator();
+            ui.label(
+                info.source_path
+                    .as_ref()
+                    .map(|p| format!("{}(q)", p.display()))
+                    .unwrap_or_else(|| info.source.clone()),
+            );
+        } else if let Some(node) = doc.and_then(|id| self.graph.get(id)) {
+            let info = &node.signal.info;
+            ui.label(format!(
+                "SamplingRate = {}",
+                crate::info_overlay::num(info.sample_rate, 6)
+            ));
+            ui.separator();
+            ui.label(format!("BitPerSample = {}", bits_per_sample(info)));
+            ui.separator();
+            let path = info
+                .source_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| info.source.clone());
+            let r = ui.add(egui::Label::new(path).truncate());
+            let details = self.views.get(&node.id).map(|v| v.details.clone());
+            let dc = sa_analysis::ops::removed_dc(&node.op);
+            // The file's details are shown only here: not a tooltip (U-36).
+            crate::tooltips::details_on_hover(&r, |ui| {
+                info_grid(
+                    ui,
+                    node.id,
+                    info,
+                    details.as_deref().unwrap_or(&[]),
+                    dc,
+                    false,
+                )
+            });
+        } else {
+            ui.label("SamplingRate =");
+            ui.separator();
+            ui.label("BitPerSample =");
+        }
+        if let Some(m) = &self.status_msg {
+            ui.separator();
+            ui.add(egui::Label::new(RichText::new(m).weak()).truncate());
+        }
+    }
+
+    /// Right part of the status bar: playback and every running job (Stop, progress and its
+    /// name, at most [`STATUS_JOB_W`] wide).
+    fn status_jobs(&mut self, ui: &mut egui::Ui) {
+        let mut stop = false;
+        if let Some((_, p)) = &self.player {
+            stop = ui.small_button("Stop").clicked();
+            ui.add(
+                egui::ProgressBar::new(p.progress())
+                    .desired_width(120.0)
+                    .text("Playing"),
+            );
+        }
+        if stop {
+            self.stop_playback();
+        }
+        for j in &self.jobs {
+            if ui.small_button("Stop").clicked() {
+                j.handle.cancel();
+                self.busy_user_stops.insert(j.handle.id());
+            }
+            ui.add(
+                egui::ProgressBar::new(j.handle.progress())
+                    .desired_width(110.0)
+                    .show_percentage(),
+            );
+            ui.scope(|ui| {
+                ui.set_max_width(STATUS_JOB_W);
+                ui.add(egui::Label::new(&j.label).truncate())
+                    .on_hover_text(&j.label);
+            });
+            ui.separator();
+        }
     }
 
     /// The root document (the opened file) of `id`'s chain: up through the parents, live or
@@ -4033,6 +5053,15 @@ impl SaApp {
                     .map(|x| (x.id, x.doc.0))
                     .collect::<Vec<_>>(),
             );
+            w(
+                &mut h,
+                8,
+                &self
+                    .multitones
+                    .iter()
+                    .map(|x| (x.id, x.doc.0))
+                    .collect::<Vec<_>>(),
+            );
             h.finish()
         };
         if self.tint_sig == Some(sig) {
@@ -4082,6 +5111,11 @@ impl SaApp {
                     .map(|x| (Id::unique(("aof", x.id)), own(x.doc))),
             )
             .chain(
+                self.multitones
+                    .iter()
+                    .map(|x| (Id::unique(("multitone", x.id)), own(x.doc))),
+            )
+            .chain(
                 self.fsks
                     .iter()
                     .map(|x| (Id::unique(("fsk", x.id)), own(x.doc))),
@@ -4114,6 +5148,9 @@ impl SaApp {
         }
         for w in &self.aofs {
             tints.push((win("aof", w.id), self.doc_color(w.doc)));
+        }
+        for w in &self.multitones {
+            tints.push((win("multitone", w.id), self.doc_color(w.doc)));
         }
         for w in &self.fsks {
             tints.push((win("fsk", w.id), self.doc_color(w.doc)));
@@ -4148,6 +5185,12 @@ impl SaApp {
         let area = self.doc_area;
         let render_ok = self.render_state.is_some();
         let playing = self.play_req.map(|(d, _)| d);
+        // The position of a PhasePlane run on its document's sonogram (P-41).
+        let pp_cursors: Vec<(DocId, f64)> = self
+            .phaseplanes
+            .iter()
+            .filter_map(|w| w.position_secs().map(|t| (w.doc, t)))
+            .collect();
         let shared = self.shared;
         let mut hovered = None;
         // Only the window whose layer is under the pointer counts (overlapping windows).
@@ -4169,6 +5212,7 @@ impl SaApp {
             // windows ▸ Maximized this is the rectangle Restore returns to.
             let rect = crate::mdi::cascade_rect(view.order, area);
             view.sono.playing = playing == Some(id);
+            view.sono.pp_cursor = pp_cursors.iter().find(|(d, _)| *d == id).map(|(_, t)| *t);
             // The sonogram and its WF window share the markers: a pan in one keeps the
             // other's fixed marker in place (U-13).
             view.sono.other_fixed = view
@@ -4360,6 +5404,7 @@ impl SaApp {
         self.phaseplanes.retain(|w| w.doc != id);
         self.harmonics.retain(|h| h.doc != id);
         self.aofs.retain(|w| w.doc != id);
+        self.multitones.retain(|w| w.doc != id);
         self.fsks.retain(|w| w.doc != id);
         self.ofdms.retain(|w| w.doc != id);
         self.results.retain(|r| r.doc != id);
@@ -4735,26 +5780,59 @@ impl SaApp {
                 );
             }
             let info = &node.signal.info;
-            if info.kind == SignalKind::Complex {
-                ui.label(
-                    RichText::new("I/Q: stereo WAV (L = I, R = Q) or interleaved I/Q RAW").weak(),
+            let mut out_rate = info.sample_rate;
+            let mut can_save = true;
+            if let Some(r) = &mut d.real {
+                ui.separator();
+                ui.label(RichText::new("Output").strong());
+                ui.radio_value(&mut r.on, false, "I/Q (stereo / interleaved)")
+                    .on_hover_text("Stereo WAV (L = I, R = Q), interleaved I/Q RAW or cf32 SigMF");
+                ui.radio_value(&mut r.on, true, "Real").on_hover_text(
+                    "A standard real (mono) file for external demodulators: the I/Q moved up \
+                     by Shift, resampled to the sample rate and scaled",
                 );
+                if r.on {
+                    // The defaults (occupied band: a Welch spectrum of at most 2^18 samples,
+                    // a few ms) once, when Real is first chosen.
+                    let centre = r.centre;
+                    let set = r.settings.get_or_insert_with(|| {
+                        let x = node.signal.samples.as_complex().unwrap_or(&[]);
+                        let defaults =
+                            sa_analysis::real_save::defaults(x, info.sample_rate, centre);
+                        RealSettings {
+                            params: defaults.params,
+                            keep: false,
+                            peak_db: sa_analysis::real_save::DEFAULT_PEAK_DBFS,
+                            defaults,
+                        }
+                    });
+                    out_rate = set.params.sample_rate;
+                    can_save = Self::real_save_settings(ui, set, info.sample_rate, d.format);
+                } else {
+                    ui.label(
+                        RichText::new("I/Q: stereo WAV (L = I, R = Q) or interleaved I/Q RAW")
+                            .weak(),
+                    );
+                }
             }
-            if info.sample_rate.fract() != 0.0
+            if out_rate.fract() != 0.0
                 && matches!(d.format, SaveFormat::WavF32 | SaveFormat::WavPcm16)
             {
                 ui.label(
                     RichText::new(format!(
                         "The WAV header stores an integer rate: {} Hz (exact: {} Hz)",
-                        info.sample_rate.round(),
-                        info.sample_rate
+                        out_rate.round(),
+                        out_rate
                     ))
                     .color(Color32::from_rgb(230, 180, 60)),
                 );
             }
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button("Save…").clicked() {
+                if ui
+                    .add_enabled(can_save, egui::Button::new("Save…"))
+                    .clicked()
+                {
                     done = Some(true);
                 }
                 if ui.button("Cancel").clicked() {
@@ -4765,7 +5843,133 @@ impl SaApp {
         if let Some(ok) = done {
             let d = self.save_dialog.take().expect("dialog is open");
             if ok {
-                self.start_save(d.doc, d.format);
+                let real = d
+                    .real
+                    .filter(|r| r.on)
+                    .and_then(|r| r.settings)
+                    .map(|r| r.params());
+                self.start_save(d.doc, d.format, real);
+            }
+        }
+    }
+
+    /// The settings of the Save As "Real" output (E-6): Shift, sample rate (common rates or a
+    /// typed value), scale, the occupied band and where it lands, alias warnings. `doc_sr`:
+    /// the document's rate. Returns `false` when the settings are not valid.
+    fn real_save_settings(
+        ui: &mut egui::Ui,
+        r: &mut RealSettings,
+        doc_sr: f64,
+        format: SaveFormat,
+    ) -> bool {
+        use sa_analysis::real_save::{self, COMMON_RATES, ShiftOrigin};
+        let warn = Color32::from_rgb(230, 180, 60);
+        egui::Grid::new("save_real_grid")
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("Shift, Hz");
+                ui.add(
+                    crate::ui_kit::NumDrag::new(&mut r.params.shift_hz)
+                        .speed(1.0)
+                        .range(-1e9..=1e9)
+                        .max_decimals(3),
+                )
+                .on_hover_text("A component at f Hz in the I/Q is at f + Shift in the real file");
+                ui.end_row();
+                ui.label("Sample rate, Hz");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        crate::ui_kit::NumDrag::new(&mut r.params.sample_rate)
+                            .speed(10.0)
+                            .range(1.0..=1e9)
+                            .max_decimals(3),
+                    );
+                    egui::ComboBox::from_id_salt("save_real_sr")
+                        .selected_text("Common")
+                        .show_ui(ui, |ui| {
+                            let doc = format!("{} (document)", fmt_rate(doc_sr));
+                            if ui
+                                .selectable_label(r.params.sample_rate == doc_sr, doc)
+                                .clicked()
+                            {
+                                r.params.sample_rate = doc_sr;
+                            }
+                            for f in COMMON_RATES {
+                                if ui
+                                    .selectable_label(r.params.sample_rate == f, fmt_rate(f))
+                                    .clicked()
+                                {
+                                    r.params.sample_rate = f;
+                                }
+                            }
+                        });
+                });
+                ui.end_row();
+                ui.label("Scale");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut r.keep, false, "Peak");
+                    ui.add_enabled(
+                        !r.keep,
+                        crate::ui_kit::NumDrag::new(&mut r.peak_db)
+                            .range(-60.0..=0.0)
+                            .speed(0.1)
+                            .max_decimals(1)
+                            .suffix(" dBFS"),
+                    );
+                    ui.radio_value(&mut r.keep, true, "Keep level");
+                });
+                ui.end_row();
+            });
+        if ui
+            .small_button("Defaults")
+            .on_hover_text("Shift and sample rate as proposed for this signal")
+            .clicked()
+        {
+            r.params.shift_hz = r.defaults.params.shift_hz;
+            r.params.sample_rate = r.defaults.params.sample_rate;
+        }
+        let d = r.defaults.params;
+        ui.label(
+            RichText::new(match r.defaults.origin {
+                ShiftOrigin::SourceCarrier => format!(
+                    "Default shift: the carrier of the source signal, {} Hz",
+                    fmt_rate(d.shift_hz)
+                ),
+                ShiftOrigin::QuarterRate => format!(
+                    "Default shift: the band centred at {} Hz (a quarter of {} Hz)",
+                    fmt_rate(d.sample_rate / 4.0),
+                    fmt_rate(d.sample_rate)
+                ),
+            })
+            .weak(),
+        );
+        let p = r.params();
+        if let Some((lo, hi)) = r.defaults.band {
+            ui.label(
+                RichText::new(format!(
+                    "Occupied band (99 %): {}…{} Hz → {}…{} Hz in the real file",
+                    fmt_rate(lo),
+                    fmt_rate(hi),
+                    fmt_rate(lo + p.shift_hz),
+                    fmt_rate(hi + p.shift_hz)
+                ))
+                .weak(),
+            );
+        }
+        for w in real_save::warnings(r.defaults.band, &p) {
+            ui.label(RichText::new(w).color(warn));
+        }
+        if r.keep && format.is_integer() {
+            ui.label(
+                RichText::new("16-bit: a level above full scale is lowered so that nothing clips")
+                    .weak(),
+            );
+        }
+        match real_save::check(&p) {
+            Ok(()) => true,
+            Err(e) => {
+                ui.label(RichText::new(e).color(warn));
+                false
             }
         }
     }
@@ -5034,9 +6238,23 @@ impl SaApp {
     }
 }
 
+/// Widest name of a running job in the status bar (longer names are cut short, the whole
+/// name is the tooltip).
+const STATUS_JOB_W: f32 = 220.0;
+
 /// Results of the ISD corrector (also reopened from a file with Signals Analyzer metadata)
 /// are re-timed and matched-filtered: clock recovery and RRC off, the constellation known,
 /// demodulated at once.
+/// The mode of a document's WaveForm (U-30): lag for the ACF's output and documents derived
+/// from it (`SignalParams::lag`; the op name covers ACF documents of older saved files).
+fn wave_mode_of(node: &sa_core::DocNode) -> WaveMode {
+    if node.params.lag || node.op.name == OpKind::Acf.name() {
+        WaveMode::Lag
+    } else {
+        WaveMode::Signal
+    }
+}
+
 fn apply_demod_hints(pp: &mut PhasePlaneWin, op: &sa_core::OpRecord) {
     let hints = sa_analysis::ops::demod_hints(op);
     pp.hints = hints.clone();
@@ -5314,6 +6532,17 @@ impl eframe::App for SaApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint();
         }
+        // Busy indicator (U-38): while the window is minimized or covered eframe skips `ui`,
+        // where jobs are polled. Keep checking here, and when a job has finished run one
+        // full frame so that its result is taken and a long job's chime / attention request
+        // is not delayed until the window is shown again.
+        if !self.jobs.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+            if self.jobs.iter().any(|j| j.handle.is_finished()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+                ctx.request_repaint();
+            }
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -5445,8 +6674,21 @@ impl eframe::App for SaApp {
                     recording,
                     channel,
                 } => self.start_load_with(path, LoadSource::Sigmf { recording, channel }, opts),
+                crate::explorer::ExplorerAction::Recent(a) => self.recent_action(a),
             }
         }
+        // A click on a column header of the explorer (U-40): remember the order.
+        if self.explorer.sort != self.settings.explorer_sort {
+            self.settings.explorer_sort = self.explorer.sort;
+            if self.persist_settings {
+                self.settings.save();
+            }
+        }
+        // The explorer's Recent ▾ shows the same list (copied only when it changed).
+        if self.explorer.recent != self.settings.recent {
+            self.explorer.recent = self.settings.recent.clone();
+        }
+        self.recent_missing_modal(&ctx);
         self.save_modal(&ctx);
         self.correct_br_modal(&ctx);
         let busy = self.jobs.iter().any(|j| j.label.starts_with(GENERATING));
@@ -5458,6 +6700,7 @@ impl eframe::App for SaApp {
         self.confirm_open_modal(&ctx);
         self.session_prompt_modal(&ctx);
         self.message_modals(&ctx);
+        self.sync_remembered_filters(&ctx);
         // Exports (E-4): CSV asked for by the windows, images of a window.
         self.csv_exports(&ctx);
         if let Some(id) = self.mdi.take_export() {
@@ -5475,6 +6718,8 @@ impl eframe::App for SaApp {
                 Err(e) => self.errors.push(format!("Export image: {e}")),
             }
         }
+        // The busy indicator over the windows (U-38).
+        self.busy_frame(&ctx);
         // Help ▸ Tours: the callout over everything, on this frame's windows (X-1).
         self.tour_frame(&ctx);
 
@@ -5489,6 +6734,7 @@ impl eframe::App for SaApp {
                 .iter()
                 .any(|h| !h.is_settled() || h.is_computing())
             || self.aofs.iter_mut().any(|w| !w.is_settled())
+            || self.multitones.iter_mut().any(|w| !w.is_settled())
             || self.fsks.iter_mut().any(|w| !w.is_settled())
             || self.ofdms.iter_mut().any(|w| !w.is_settled());
         let waves_busy = self
@@ -5512,6 +6758,7 @@ impl eframe::App for SaApp {
                 && self.phaseplanes.iter().all(|w| w.is_settled())
                 && self.harmonics.iter().all(|h| h.is_settled())
                 && self.aofs.iter_mut().all(|w| w.is_settled())
+                && self.multitones.iter_mut().all(|w| w.is_settled())
                 && self.fsks.iter_mut().all(|w| w.is_settled())
                 && self.bitwins.iter_mut().all(|w| w.is_settled())
                 && self.ofdms.iter_mut().all(|w| w.is_settled())
@@ -5538,6 +6785,27 @@ impl eframe::App for SaApp {
                 shot.set_window_export(p.clone(), w.content, ctx.pixels_per_point());
             }
             shot.update(&ctx, loading, settled, !self.errors.is_empty() || asking);
+        }
+    }
+}
+
+/// Tooltip of a palette in Options ▸ Default palette (U-35).
+fn palette_tip(p: sa_render::Palette) -> &'static str {
+    use sa_render::Palette;
+    match p {
+        Palette::Sa => "SA's sonogram colours: dark blue → blue → cyan → yellow → red",
+        Palette::Grayscale => "Black → white",
+        Palette::Viridis => "Perceptually uniform: dark violet → green → yellow",
+        Palette::Inferno => "Perceptually uniform: black → red → pale yellow",
+        Palette::Green => "Black → green (phosphor screen)",
+        Palette::SaVmwRed => "SA's VMW colours of an amplitude: black → red → light orange",
+        Palette::SaVmwPhase => {
+            "SA's VMW colours of a phase-detector output: blue → violet → yellow"
+        }
+        Palette::Bipolar => {
+            "Blue for negative, dark at zero, red for positive (phase increment / decrement in \
+             the VMW of a phase-detector output, FSK with a zero crossing). The VMW centres its \
+             levels on zero when the values cross it; elsewhere Bottom is blue, Top red"
         }
     }
 }
@@ -5706,6 +6974,82 @@ mod tests {
             1500.0,
         );
         assert_eq!((pp.params.carrier, pp.params.br), (1800.0, 1199.9));
+    }
+
+    /// Review of ad1a669: PhasePlane opened on a QAM-16 ISD corrector output opens as QAM-16
+    /// (the op's hint), and on a Copy of it (no hint; `n_ary` is copied into every derived
+    /// document) not as PSK-16: the output keeps the parent's n-Ary, never the QAM order.
+    #[test]
+    fn copy_of_a_qam_isd_output_is_not_psk16() {
+        use sa_analysis::isd::{IsdParams, IsdSession};
+        use sa_analysis::phaseplane::ConstellationKind;
+        let g = sa_gen::ShapedParams {
+            constellation: sa_gen::Constellation::Qam16,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: 8000.0,
+            carrier: 1800.0,
+            baud: 1200.0,
+            len: 16_000,
+            amp: 0.3,
+            complex: false,
+            seed: 11,
+        };
+        let sig = sa_core::Signal::new(
+            sa_gen::add_awgn(&sa_gen::shaped(&g), 30.0, 12),
+            8000.0,
+            "qam16",
+        );
+        let mut parent = sa_core::SignalParams::default();
+        parent.set_baud_rate(Some(1200.0), sa_core::ParamSource::Adp);
+        parent.set_carrier(Some(1800.0), sa_core::ParamSource::Adp);
+        let ip = IsdParams {
+            carrier: 1800.0,
+            br: 1200.0,
+            kind: ConstellationKind::Qam16,
+            n_ary: 16,
+            rrc: Some(0.35),
+            ..IsdParams::default()
+        };
+        let mut ses =
+            IsdSession::new(&sig, &Selection::default(), &ip, &sa_dsp::no_progress).unwrap();
+        ses.step();
+        let ses = Box::new(ses);
+        let h = sa_jobs::spawn("isd out", move |ctx| {
+            loader::run_isd_output(DocId(1), "qam16".into(), None, parent, false, ses, ctx)
+        });
+        let Some(sa_jobs::JobOutcome::Done(Ok(loader::JobResult::Loaded(l)))) = h.join() else {
+            panic!("no ISD output document");
+        };
+        assert_eq!(l.params.n_ary, None, "the parent's n-Ary, not 16");
+        let shared = Shared::default();
+        let open = |p: &sa_core::SignalParams, op: &sa_core::OpRecord| {
+            let mut pp = PhasePlaneWin::new(
+                1,
+                DocId(2),
+                "d".into(),
+                Selection::default(),
+                p,
+                &shared,
+                1500.0,
+            );
+            apply_demod_hints(&mut pp, op);
+            (pp.params.kind, pp.params.n_ary)
+        };
+        assert_eq!(open(&l.params, &l.op).0, ConstellationKind::Qam16);
+        let copy = sa_analysis::Operation::new(sa_analysis::OpKind::Copy)
+            .apply(
+                &l.signal,
+                &Selection::default().with_time(0, l.signal.samples.len() / 2),
+                &l.params,
+                &sa_dsp::no_progress,
+            )
+            .unwrap();
+        assert_eq!(copy.params.n_ary, None);
+        let (kind, n) = open(&copy.params, &copy.record);
+        assert!(
+            !(kind == ConstellationKind::Psk && n == 16),
+            "a Copy of a QAM-16 ISD output opens as PSK-16"
+        );
     }
 
     /// PhasePlane › LoadFile after an ISD output: the ordinary document gets clock recovery

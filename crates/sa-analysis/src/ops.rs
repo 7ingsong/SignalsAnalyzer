@@ -387,6 +387,34 @@ impl OpKind {
             complex,
         }
     }
+
+    /// `true` if the operation reads the V markers itself (a fragment, or a time range of
+    /// the record); the others process the whole record whatever the V markers. `sa op --t`
+    /// cuts the fragment first for those.
+    pub fn uses_time(self) -> bool {
+        matches!(
+            self,
+            OpKind::RemoveRect
+                | OpKind::Copy
+                | OpKind::Envelope
+                | OpKind::MfskClock
+                | OpKind::DoubleHalfWave
+                | OpKind::Acf
+                | OpKind::Ccf
+                | OpKind::IsdCorrect
+                | OpKind::PhaseDetector
+        )
+    }
+}
+
+/// ISD: where the training span starts (`start=SEC` or `start_sample=N`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IsdStart {
+    /// Seconds from the start of the record.
+    Seconds(f64),
+    /// Record sample.
+    Sample(u64),
 }
 
 /// Parameters of an operation; each operation reads the fields it uses (`None` → default).
@@ -469,6 +497,19 @@ pub struct OpParams {
     /// ISD: improved (decision-directed) algorithm (default on).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub improved: Option<bool>,
+    /// ISD: first record sample of the training span (P-55; `start=SEC` in seconds, or
+    /// `start_sample=N`), as the app's corrector trained on its upper graph's window; absent:
+    /// the start of the fragment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isd_start: Option<IsdStart>,
+    /// ISD: training symbols (default 20 000; the app's window gives 2048…20 000).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub training: Option<u32>,
+    /// ISD: tracking step of the corrected output (P-55, `track=MU`). [`Operation::parse`] sets
+    /// [`crate::isd::TRACK_MU`] when it is not given; absent in a stored operation (made before
+    /// the tracking): 0, the trained taps unchanged, so such documents replay identically.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track: Option<f64>,
     /// ISD: n-Ary of PSK (default: the document's n-Ary, else 4).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub n_ary: Option<u32>,
@@ -543,6 +584,36 @@ impl OpParams {
             "am" => self.am = Some(flag()?),
             "xn" => self.xn = Some(flag()?),
             "improved" => self.improved = Some(flag()?),
+            "start" | "start_s" => {
+                let v = num()?;
+                if !(v.is_finite() && v >= 0.0) {
+                    return Err(format!("'{key}' must be seconds ≥ 0"));
+                }
+                self.isd_start = Some(IsdStart::Seconds(v));
+            }
+            "start_sample" => {
+                let v = num()?;
+                if !(v >= 0.0 && v.fract() == 0.0 && v < 1e15) {
+                    return Err(format!("'{key}' must be a whole sample number ≥ 0"));
+                }
+                self.isd_start = Some(IsdStart::Sample(v as u64));
+            }
+            "training" => {
+                let v = num()?;
+                if !((64.0..=1_000_000.0).contains(&v) && v.fract() == 0.0) {
+                    return Err(format!(
+                        "'{key}' must be a whole number of symbols (64 … 10⁶)"
+                    ));
+                }
+                self.training = Some(v as u32);
+            }
+            "track" => {
+                let v = num()?;
+                if !(0.0..=0.5).contains(&v) {
+                    return Err(format!("'{key}' must be from 0 to 0.5"));
+                }
+                self.track = Some(v);
+            }
             "degree" | "taps" | "blocks" | "steps" | "n_ary" | "nary" => {
                 let v = num()?;
                 if !((1.0..=10_000.0).contains(&v) && v.fract() == 0.0) {
@@ -684,6 +755,12 @@ impl Operation {
         let mut op = Operation::new(kind);
         for (k, v) in args {
             op.params.set(k, v)?;
+        }
+        // P-55: a corrector run now (CLI, app) tracks with the default step, as `sa demod
+        // --isd` and SaveAs; the step is stored with the operation, so only an operation
+        // stored before the tracking (no `track`) replays with the trained taps unchanged.
+        if kind == OpKind::IsdCorrect && op.params.track.is_none() {
+            op.params.track = Some(crate::isd::TRACK_MU);
         }
         Ok(op)
     }
@@ -903,13 +980,24 @@ impl Operation {
                 }
             },
             OpKind::Rrc => {
+                let complex = sig.info.kind == SignalKind::Complex;
+                let max = rrc_max_br(sr, complex);
                 if let Some(br) = self.params.br
-                    && !(br.is_finite() && br > 0.0 && br <= sr / 2.0)
+                    && !(br.is_finite() && br > 0.0 && br <= max)
                 {
-                    return Err(format!(
-                        "enter a Br between 0 and {} Bd (at least 2 samples per symbol)",
-                        num(sr / 2.0, 3)
-                    ));
+                    return Err(if complex {
+                        format!(
+                            "enter a Br between 0 and {} Bd ({}·Fd, the limit for I/Q)",
+                            num(max, 3),
+                            crate::phaseplane::MAX_BR_IQ
+                        )
+                    } else {
+                        format!(
+                            "enter a Br between 0 and {} Bd (at least 2 samples per symbol \
+                             on a real record)",
+                            num(max, 3)
+                        )
+                    });
                 }
                 if let Some(br) = self.params.br {
                     rrc_rate_ok(sr, br)?;
@@ -1005,6 +1093,7 @@ impl Operation {
         let mut out_sr = sr;
         let mut isd_carrier: Option<f64> = None;
         let mut isd_br: Option<Param> = None;
+        let mut isd_n_ary: Option<u32> = None;
         // Every frequency moves by this (Shift, Shift band down, Shift & resample, I/Q → Real):
         // the RF centre (F-11) moves the other way.
         let mut freq_move = 0.0;
@@ -1324,7 +1413,11 @@ impl Operation {
             OpKind::Rrc => {
                 let br =
                     p.br.or(parent.baud_rate.map(|b| b.value))
-                        .filter(|b| b.is_finite() && *b > 0.0 && *b <= sr / 2.0)
+                        .filter(|b| {
+                            b.is_finite()
+                                && *b > 0.0
+                                && *b <= rrc_max_br(sr, matches!(x, sa_core::Samples::Complex(_)))
+                        })
                         .ok_or_else(|| OpError::Invalid("set Br first (br=…)".into()))?;
                 rrc_rate_ok(sr, br).map_err(OpError::Invalid)?;
                 let alpha = p.rrc.unwrap_or(0.5).clamp(0.05, 1.0);
@@ -1354,6 +1447,13 @@ impl Operation {
                     taps: p.taps.map_or(d.taps, |t| t as usize),
                     blocks: p.blocks.map_or(d.blocks, |t| t as usize),
                     improved: p.improved.unwrap_or(d.improved),
+                    // Absent (operations stored before the tracking): none, as they were made.
+                    track: p.track.unwrap_or(0.0),
+                    start: p.isd_start.map(|s| match s {
+                        IsdStart::Seconds(t) => (t * sig.info.sample_rate).round() as usize,
+                        IsdStart::Sample(n) => n as usize,
+                    }),
+                    training: p.training.map_or(d.training, |t| t as usize),
                     kind: p.constellation.unwrap_or_default(),
                     n_ary: p.n_ary.or(parent.n_ary).unwrap_or(d.n_ary),
                     rrc: match p.rrc {
@@ -1375,6 +1475,14 @@ impl Operation {
                 out_sr = sr2;
                 let last = ses.history().last().copied();
                 rec.insert("time".into(), json!([ses.range().0, ses.range().1]));
+                // The kind of the corrector's input: the carrier is a real-signal carrier
+                // only for a real input (E-6 "Save as real" uses it as the default shift).
+                rec.insert(
+                    crate::real_save::ISD_INPUT_KEY.into(),
+                    json!(crate::real_save::isd_input_name(
+                        sig.info.kind == SignalKind::Complex
+                    )),
+                );
                 rec.insert(
                     "isd".into(),
                     serde_json::to_value(ses.params()).unwrap_or(Value::Null),
@@ -1396,19 +1504,16 @@ impl Operation {
                 // The output is at baseband: the carrier becomes the residual offset.
                 carrier = Box::new(|_| None);
                 isd_carrier = Some(df);
+                // The n-Ary the corrector worked with (PSK / π/4-DQPSK; QAM keeps the
+                // parent's).
+                isd_n_ary = ses.params().output_n_ary();
                 // Br (the re-timing clock) and the residual carrier are intrinsic to the
                 // output: the session's Br / Sc never replace them.
-                isd_br = Some(Param::new(br, sa_core::ParamSource::Derived));
-                (
-                    y,
-                    format!(
-                        "ISD corrector {} ({} taps), MER {:.1} → {:.1} dB",
-                        ip.mode_label(),
-                        ip.taps | 1,
-                        ses.mer_before(),
-                        last.map_or(f64::NAN, |l| l.mer_db)
-                    ),
-                )
+                isd_br = Some(Param::new(
+                    sr2 / crate::isd::OUTPUT_SPS,
+                    sa_core::ParamSource::Derived,
+                ));
+                (y, ses.output_label(ip.taps | 1))
             }
             OpKind::PhaseDetector => {
                 let band = self.band(sig, sel).map_err(OpError::Invalid)?;
@@ -1521,7 +1626,7 @@ impl Operation {
                     .carrier
                     .and_then(|c| carrier(c.value).map(|v| Param::new(v, c.source))),
             },
-            n_ary: parent.n_ary,
+            n_ary: isd_n_ary.or(parent.n_ary),
             rf_centre: parent.rf_centre.and_then(|c| match self.kind {
                 // The frequency axis is kept…
                 OpKind::Filter
@@ -1580,6 +1685,9 @@ impl Operation {
                             );
                             (g - 1.0).abs() < DC_KEPT_TOL
                         })))),
+            // A lag axis (U-30): the ACF's output, kept by every operation of it (they keep
+            // the time axis, which is the lag).
+            lag: self.kind == OpKind::Acf || parent.lag,
             // OFDM structure (M6): kept where the signal is still the same OFDM signal; LU / LG
             // are tagged with their sample rate, so after Resample they are not used as they
             // are. The frequency offset changes with frequency-moving operations.
@@ -1615,9 +1723,38 @@ impl Operation {
     }
 }
 
+/// Highest Br of the RRC filter op (P-14): Fd/2 on a real record (at least 2 samples per
+/// symbol), [`crate::phaseplane::MAX_BR_IQ`]·Fd on an I/Q record (its band −Fd/2…Fd/2 holds
+/// the filter's pass band ±(1 + α)·Br/2 up to Br = Fd/(1 + α); the taps are the RRC sampled
+/// at the record's rate, exact while that band fits).
+pub(crate) fn rrc_max_br(sr: f64, complex: bool) -> f64 {
+    if complex {
+        crate::phaseplane::MAX_BR_IQ * sr
+    } else {
+        sr / 2.0
+    }
+}
+
+/// Warning for the RRC filter (op and WF row, P-14) when its pass band ±(1 + α)·Br/2 is
+/// wider than the record's band (only possible on I/Q, Br above Fd/(1 + α)): the taps
+/// sampled at the record's rate fold, so the filter is no longer the RRC. `None` when it fits.
+pub fn rrc_fold_warning(sr: f64, br: f64, alpha: f64) -> Option<String> {
+    let band = (1.0 + alpha) * br;
+    (sr.is_finite() && sr > 0.0 && band.is_finite() && band > sr * (1.0 + 1e-9)).then(|| {
+        format!(
+            "the RRC band (1+α)·Br = {} Hz is wider than the sample rate ({} Hz): the filter \
+             folds (lower α to at most {} or Br to at most {} Bd)",
+            num(band, 1),
+            num(sr, 3),
+            num((sr / br - 1.0).max(0.0), 3),
+            num(sr / (1.0 + alpha), 1)
+        )
+    })
+}
+
 /// The WF RRC filter needs at least 16 symbols within its longest length
 /// ([`sa_dsp::fir::rrc_fits`]): a Br too low for the sample rate is refused.
-fn rrc_rate_ok(sr: f64, br: f64) -> Result<(), String> {
+pub(crate) fn rrc_rate_ok(sr: f64, br: f64) -> Result<(), String> {
     if sa_dsp::fir::rrc_fits(sr / br) {
         Ok(())
     } else {
@@ -1734,6 +1871,43 @@ mod tests {
         )
     }
 
+    /// `uses_time`: the operations that do not read the V markers produce the same result
+    /// with and without them (the CLI cuts the fragment first for those); the ones that do
+    /// give the fragment.
+    #[test]
+    fn uses_time_matches_apply() {
+        let s = sig();
+        let band = Selection::default().with_freq(1500.0, 2100.0);
+        let timed = band.with_time(4000, 8000);
+        let len = |k: OpKind, sel: &Selection| {
+            let mut op = Operation::new(k);
+            op.params.hz = Some(100.0);
+            op.params.sr = Some(4000.0);
+            op.apply(&s, sel, &SignalParams::default(), &no_progress)
+                .unwrap()
+                .signal
+                .info
+                .len
+        };
+        for k in [
+            OpKind::Filter,
+            OpKind::RemoveBand,
+            OpKind::ShiftDown,
+            OpKind::Invert,
+            OpKind::Limiter,
+            OpKind::Shift,
+            OpKind::Resample,
+            OpKind::RemoveDc,
+        ] {
+            assert!(!k.uses_time(), "{k:?}");
+            assert_eq!(len(k, &band), len(k, &timed), "{k:?}");
+        }
+        for k in [OpKind::Copy, OpKind::Envelope, OpKind::PhaseDetector] {
+            assert!(k.uses_time(), "{k:?}");
+            assert_eq!(len(k, &timed), 4000, "{k:?}");
+        }
+    }
+
     #[test]
     fn names_round_trip() {
         for k in OpKind::every() {
@@ -1842,6 +2016,34 @@ mod tests {
         assert_eq!(r.op.params["sr_out"], json!(8061.58));
         assert_eq!(r.title, "q.wav ▸ Resample 8061.58 Hz");
         assert_eq!(g.children(root), ids);
+    }
+
+    /// U-30: the ACF's output has a lag axis, kept by the operations of it.
+    #[test]
+    fn acf_output_and_its_derivatives_have_a_lag_axis() {
+        let s = sig();
+        let sel = Selection::default().with_time(0, 4000);
+        let acf = Operation::new(OpKind::Acf)
+            .apply(&s, &sel, &SignalParams::default(), &no_progress)
+            .unwrap();
+        assert!(acf.params.lag);
+        let mut lp = Operation::new(OpKind::Lowpass);
+        lp.params.cutoff_hz = Some(500.0);
+        for op in [Operation::new(OpKind::Copy), lp] {
+            let d = op
+                .apply(
+                    &acf.signal,
+                    &Selection::default().with_time(0, 1000),
+                    &acf.params,
+                    &no_progress,
+                )
+                .unwrap();
+            assert!(d.params.lag, "{:?}", op.kind);
+        }
+        let d = Operation::new(OpKind::Copy)
+            .apply(&s, &sel, &SignalParams::default(), &no_progress)
+            .unwrap();
+        assert!(!d.params.lag);
     }
 
     #[test]

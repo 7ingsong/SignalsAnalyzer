@@ -7,10 +7,12 @@
 //!   axis — the WF's vertical zoom buttons give the 0.5…0.01 Hz/pixel scale (D-21) and its
 //!   right scroll bar the shift. Yellow on a Hz scale (phase-detector output), green
 //!   otherwise (SA's colour cue, 6.0.5.6).
-//! * H markers: horizontal lines across the plot with ▶ triangles on the left edge. Right-drag
-//!   (or Shift-drag) sets them, a marker is dragged by its triangle (as in SA, U-13: a press on
-//!   the line inside the plot does not grab it); right-click on a triangle fixes the
-//!   marker (green → red) — only one marker can be fixed, a fixed marker does not move (D-20).
+//! * H markers: horizontal lines across the plot with ▶ triangles on the left edge — the one
+//!   H-marker pair of every WF window (U-28), worked like the sonogram's H markers by
+//!   [`crate::wave_view`] (U-25: rectangle drag, Shift- / right-drag, the left band and the Y
+//!   scale, double-click, Undo); right-click on a triangle fixes the marker (green → red) —
+//!   only one marker can be fixed, a fixed marker does not move (D-20). Sum's histogram and
+//!   Count freqs use this pair.
 //! * Count freqs (popup of the plot) runs in a job; the result is a small floating label
 //!   `Freq grid: N / Delta: Δf Hz` that can be moved with the mouse and is removed by a right
 //!   click, with −/+ (manual correction, D-23) and `Set n-Ary`. The fitted grid is drawn over
@@ -23,14 +25,19 @@ use sa_analysis::fsk::histogram::{self, CountFreqs, GridFit, Histogram};
 use sa_core::{Samples, Signal};
 use sa_jobs::{JobHandle, JobOutcome};
 
+use crate::marker_tri::{self, TriDir, TriSize};
 use crate::plot_util::{HZ_DEC, HZ_DEC_FINE, fmt_freq, fmt_hz};
 
 const BINS: usize = 1 << 20;
 const MARK: Color32 = Color32::from_rgb(60, 230, 60);
 const FIXED: Color32 = Color32::from_rgb(240, 60, 60);
 const GRID: Color32 = Color32::from_rgb(250, 120, 60);
-/// Width of the H markers' ▶ triangles' grab zone at the left edge of the plot (points).
-const TRI_W: f32 = 14.0;
+/// The H markers' ▶ triangles in the style in use (U-34): their grab zone at the left edge
+/// of the plot is as wide as the drawn triangle ([`TriSize::band`], at least 14 points as
+/// before U-34) and as high ([`TriSize::pick`]).
+fn tri() -> TriSize {
+    marker_tri::level().with_min_band(14.0)
+}
 
 /// Histogram with cumulative counts.
 struct Cum {
@@ -107,7 +114,6 @@ pub struct HistPanel {
     pub markers: [Option<f64>; 2],
     /// Index of the fixed marker.
     fixed: Option<usize>,
-    drag: Option<usize>,
     cf_job: Option<JobHandle<Result<CountFreqs, String>>>,
     result: Option<Result<CountFreqs, String>>,
     /// Manually corrected grid (D-23).
@@ -231,7 +237,6 @@ impl HistPanel {
             range: None,
             markers: [None, None],
             fixed: None,
-            drag: None,
             cf_job: None,
             result: None,
             manual: None,
@@ -348,8 +353,9 @@ impl HistPanel {
                     })
                     .collect();
                 let mx = counts.iter().copied().fold(0.0, f64::max).max(1e-300);
-                let x0 = rect.left() + 14.0;
-                let bw = rect.width() - 20.0;
+                // The bars start right of the H markers' ▶ (U-34).
+                let x0 = rect.left() + tri().band();
+                let bw = rect.width() - tri().band() - 6.0;
                 for (r, &n) in counts.iter().enumerate() {
                     if n <= 0.0 {
                         continue;
@@ -369,7 +375,7 @@ impl HistPanel {
                 if rect.y_range().contains(y) {
                     p.line_segment(
                         [
-                            egui::pos2(rect.left() + 14.0, y),
+                            egui::pos2(rect.left() + tri().band(), y),
                             egui::pos2(rect.right(), y),
                         ],
                         Stroke::new(1.0, GRID.gamma_multiply(0.7)),
@@ -380,7 +386,63 @@ impl HistPanel {
         self.draw_markers(p, m);
     }
 
-    /// Draw only the H markers (phase-detector WF outside Sum, spec §4.3).
+    /// The H markers as `(lower, upper)` when both are set.
+    pub fn pair(&self) -> Option<(f64, f64)> {
+        match self.markers {
+            [Some(a), Some(b)] => Some((a.min(b), a.max(b))),
+            _ => None,
+        }
+    }
+
+    /// Value of the fixed (red) H marker.
+    pub fn fixed_value(&self) -> Option<f64> {
+        self.fixed.and_then(|i| self.markers[i])
+    }
+
+    /// Fix the H marker at value `v` (red, D-20), or free it (`None`). A value that is not
+    /// one of the markers leaves no marker fixed (an older session, a stale Undo step).
+    pub fn set_fixed_value(&mut self, v: Option<f64>) {
+        self.fixed = v.and_then(|f| self.markers.iter().position(|m| *m == Some(f)));
+    }
+
+    /// Set the H markers to `p` (lower, upper; `None`: off). The fixed marker stays fixed
+    /// when a marker keeps its value; a change clears the Count freqs result (it was fitted
+    /// between the old markers).
+    pub fn set_pair(&mut self, p: Option<(f64, f64)>) {
+        self.set_markers(match p {
+            Some((a, b)) => [Some(a.min(b)), Some(a.max(b))],
+            None => [None, None],
+        });
+    }
+
+    /// [`Self::set_pair`] with the raw marker values (Undo / Redo, sessions); non-finite
+    /// values are dropped.
+    pub fn set_markers(&mut self, m: [Option<f64>; 2]) {
+        let m = m.map(|v| v.filter(|v| v.is_finite()));
+        if m == self.markers {
+            return;
+        }
+        let fv = self.fixed_value();
+        self.fixed = fv.and_then(|f| m.iter().position(|v| *v == Some(f)));
+        self.markers = m;
+        self.manual = None;
+        self.result = None;
+    }
+
+    /// Right click at `p`: on the ▶ triangle of an H marker (within [`tri`]'s band of the
+    /// left edge) it fixes the marker, or frees the fixed one (D-20). `true` when it hit one.
+    pub fn toggle_fixed_at(&mut self, m: YMap, p: Pos2) -> bool {
+        if p.x > m.rect.left() + tri().band() {
+            return false;
+        }
+        let Some(i) = self.near(m, p.y) else {
+            return false;
+        };
+        self.fixed = if self.fixed == Some(i) { None } else { Some(i) };
+        true
+    }
+
+    /// Draw only the H markers (every WF outside Sum, U-28; spec §4.3).
     pub fn draw_markers(&self, p: &egui::Painter, m: YMap) {
         let rect = m.rect;
         for (i, mk) in self.markers.iter().enumerate() {
@@ -394,97 +456,23 @@ impl HistPanel {
                 [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
                 Stroke::new(1.0, col),
             );
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    egui::pos2(rect.left(), y - 6.0),
-                    egui::pos2(rect.left() + 10.0, y),
-                    egui::pos2(rect.left(), y + 6.0),
-                ],
+            marker_tri::draw_marker_triangle(
+                p,
+                egui::pos2(rect.left(), y),
+                TriDir::Right,
+                tri(),
                 col,
-                Stroke::NONE,
-            ));
+                Color32::BLACK,
+            );
         }
-    }
-
-    /// The H marker whose ▶ triangle is under the pointer at `p` for the cursor (U-14):
-    /// `Some(true)` when it is the fixed one, which a drag does not move. Its line inside the
-    /// plot is not a grab (U-13).
-    pub fn hover_hit(&self, m: YMap, p: Pos2) -> Option<bool> {
-        (p.x <= m.rect.left() + TRI_W)
-            .then(|| self.near(m, p.y))
-            .flatten()
-            .map(|i| self.fixed == Some(i))
-    }
-
-    /// `true` while an H marker is being dragged.
-    pub fn dragging(&self) -> bool {
-        self.drag.is_some()
     }
 
     fn near(&self, m: YMap, y: f32) -> Option<usize> {
         (0..2)
             .filter_map(|i| self.markers[i].map(|v| (i, (m.y(v) - y).abs())))
-            .filter(|(_, d)| *d <= 5.0)
+            .filter(|(_, d)| *d <= tri().pick())
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i)
-    }
-
-    /// Mouse handling of the H markers on the plot response `resp`. Returns `true` when the
-    /// pointer action belongs to the H markers (the WF must not treat it as a V-marker drag).
-    pub fn interact(&mut self, ui: &egui::Ui, resp: &egui::Response, m: YMap) -> bool {
-        let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
-        let shift = ui.input(|i| i.modifiers.shift);
-        let mut mine = false;
-        if resp.secondary_clicked()
-            && let Some(pp) = pointer
-            && pp.x <= m.rect.left() + TRI_W
-            && let Some(i) = self.near(m, pp.y)
-        {
-            self.fixed = if self.fixed == Some(i) { None } else { Some(i) };
-            return true;
-        }
-        let new_pair = resp.drag_started_by(egui::PointerButton::Secondary)
-            || (shift && resp.drag_started_by(egui::PointerButton::Primary));
-        if let Some(pp) = pointer
-            && (new_pair || resp.drag_started_by(egui::PointerButton::Primary))
-        {
-            let v = m.v(pp.y);
-            // A marker is grabbed only by its ▶ triangle at the left edge (U-13, SA).
-            let on_tri = pp.x <= m.rect.left() + TRI_W;
-            match self.near(m, pp.y).filter(|_| on_tri) {
-                Some(i) if !new_pair || self.fixed != Some(i) => {
-                    if self.fixed != Some(i) {
-                        self.drag = Some(i);
-                    }
-                    mine = true;
-                }
-                _ if new_pair => {
-                    // A new pair: the fixed marker stays, the other follows the pointer.
-                    match self.fixed {
-                        Some(f) => self.drag = Some(1 - f),
-                        None => {
-                            self.markers = [Some(v), Some(v)];
-                            self.drag = Some(1);
-                        }
-                    }
-                    mine = true;
-                }
-                _ => {}
-            }
-        }
-        if let (Some(i), Some(pp)) = (self.drag, pointer)
-            && resp.dragged()
-        {
-            self.markers[i] = Some(m.v(pp.y));
-            // Moved markers invalidate the grid (it was fitted between the old ones).
-            self.manual = None;
-            self.result = None;
-            mine = true;
-        }
-        if resp.drag_stopped() && self.drag.take().is_some() {
-            mine = true;
-        }
-        mine
     }
 
     /// Hz/pixel and frequency read-outs of the H markers for the Info overlay.
@@ -499,6 +487,43 @@ impl HistPanel {
             out.push(format!("dF = {}", fmt_freq(hi - lo, HZ_DEC)));
         }
         out.push(format!("Hz/pix = {:.4}", m.upp));
+        out
+    }
+
+    /// Info lines of the H markers as levels (the ACF window, U-27): `A` the upper marker,
+    /// `B` the lower one, `A-B`, and `B/A` — with `10·log10(B/A)` dB when both are positive
+    /// (a normalized ACF is a power ratio: a component holding the fraction p of the power
+    /// gives a peak of height p). As many decimals as resolve a pixel of `m` (at least 4);
+    /// an upper level that rounds to 0 there gives no ratio (`B/A = -`), a lower one a ratio
+    /// of 0 without dB. Empty without the pair.
+    pub fn level_lines(&self, m: YMap) -> Vec<String> {
+        let Some((b, a)) = self.pair() else {
+            return Vec::new();
+        };
+        let d = (-m.upp.abs().log10()).ceil() + 1.0;
+        let d = if d.is_nan() {
+            4
+        } else {
+            d.clamp(4.0, 12.0) as usize
+        };
+        let mut out = vec![
+            format!("A = {a:.d$}"),
+            format!("B = {b:.d$}"),
+            format!("A-B = {:.d$}", a - b),
+        ];
+        // A level that rounds to 0 at the shown decimals is not resolved (e.g. the ACF of a
+        // silent signal, whose scale spans ±1e-18): no ratio by it, no dB of it.
+        let unresolved = |v: f64| v.abs() < 0.5 * 10f64.powi(-(d as i32));
+        let r = b / a;
+        out.push(if !r.is_finite() || unresolved(a) {
+            "B/A = -".to_string()
+        } else if unresolved(b) {
+            format!("B/A = {:.4}", 0.0)
+        } else if a > 0.0 && b > 0.0 {
+            format!("B/A = {r:.4} ({:.2} dB)", 10.0 * r.log10())
+        } else {
+            format!("B/A = {r:.4}")
+        });
         out
     }
 
@@ -630,6 +655,18 @@ impl HistPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// U-34 follow-up: the ▶ grab zone is 14 points wide with a 5-point pick in Normal (as
+    /// before #32), the drawn Large triangle with Large.
+    #[test]
+    fn cursor_marks_grab_zone() {
+        use crate::marker_tri::{MarkSize, set_mark_size};
+        assert_eq!((tri().band(), tri().pick()), (14.0, 5.0));
+        set_mark_size(MarkSize::Large);
+        assert_eq!(tri().band(), 24.0);
+        assert!(tri().pick() > 14.0);
+        set_mark_size(MarkSize::Normal);
+    }
 
     /// D-32: the label reports markers that Count freqs moved onto the lines.
     #[test]

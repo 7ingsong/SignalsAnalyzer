@@ -12,7 +12,8 @@
 //!
 //! * [`ofdm`]: OFDM with a cyclic prefix (N channels, LU/LG at Fd, per-channel modulation,
 //!   pilots, service symbols, frequency offset, any output SR) with presets for the §14
-//!   reference signals; [`pseudo_ofdm`]: MT-63-like tones without CP.
+//!   reference signals; [`pseudo_ofdm`]: MT-63-like tones without CP; [`multitone_grid`]:
+//!   on/off-keyed tones on an orthogonal grid (parallel multitone, T-25).
 //!
 //! All generators are deterministic: random content (noise, symbols) comes from a seeded
 //! [`Rng`] so tests are reproducible across platforms and crate versions.
@@ -27,7 +28,10 @@ use std::f64::consts::{PI, TAU};
 
 use sa_core::{Complex32, Samples};
 
-pub use ofdm::{OfdmModulation, OfdmParams, PseudoOfdmParams, ofdm, ofdm_data, pseudo_ofdm};
+pub use ofdm::{
+    MultitoneGridParams, OfdmModulation, OfdmParams, PseudoOfdmParams, SMOOTH_RAMP, ToneKeying,
+    multitone_grid, multitone_grid_pattern, ofdm, ofdm_data, ofdm_with_data, pseudo_ofdm,
+};
 pub use progress::{Cancelled, Progress, no_progress};
 pub use rng::Rng;
 pub use spec::{GenError, GenKind, GenSpec, Generated, OfdmPreset, OfdmSpec, PulseKind, generate};
@@ -992,16 +996,19 @@ pub fn c4fm(sample_rate: f64, carrier: f64, len: usize, amp: f64, seed: u64) -> 
         len,
         amp,
         seed,
+        false,
         &Ticker::none(),
     ))
 }
 
+/// [`c4fm`] with I/Q output when `complex` (the carrier may then be 0 or negative).
 pub(crate) fn c4fm_impl(
     sample_rate: f64,
     carrier: f64,
     len: usize,
     amp: f64,
     seed: u64,
+    complex: bool,
     t: &Ticker<'_>,
 ) -> Result<(Samples, Vec<u8>), Cancelled> {
     let baud = 4800.0;
@@ -1016,7 +1023,7 @@ pub(crate) fn c4fm_impl(
         len,
         amp,
         pulse: FreqPulse::RaisedCosine { alpha: 0.2 },
-        complex: false,
+        complex,
     };
     Ok((fm_symbols_impl(&p, &dev, t)?, dibits))
 }
@@ -1638,6 +1645,20 @@ mod tests {
             let f = 0.5 * (inst_freq(z, i, 48_000.0) + inst_freq(z, i + 1, 48_000.0));
             assert!((f - want).abs() < 20.0, "symbol {k}: {f} vs {want}");
         }
+        // `sa gen c4fm --complex` is I/Q: the same frequency path as above, both signs.
+        let (zc, _) = uncancelled(c4fm_impl(
+            48_000.0,
+            0.0,
+            48_000,
+            0.5,
+            3,
+            true,
+            &Ticker::none(),
+        ));
+        assert_eq!(zc.as_complex().unwrap(), z);
+        cp.complex = false;
+        assert_eq!(fm_symbols(&cp, &dev), c);
+        cp.complex = true;
         assert!((raised_cosine(0.0, 0.2) - 1.0).abs() < 1e-12);
         assert!(raised_cosine(1.0, 0.2).abs() < 1e-12);
         assert!((raised_cosine(2.5, 0.2) - raised_cosine(2.5 + 1e-7, 0.2)).abs() < 1e-5);

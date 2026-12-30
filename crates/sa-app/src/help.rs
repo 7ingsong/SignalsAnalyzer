@@ -527,6 +527,8 @@ pub enum Topic {
     Vmw,
     BitViewer,
     Ofdm,
+    /// Multitone grid (T-25).
+    Multitone,
     OpenFile,
     Generator,
     Shortcuts,
@@ -539,7 +541,7 @@ pub enum Topic {
 impl Topic {
     /// Every topic.
     #[cfg(test)]
-    pub const ALL: [Topic; 17] = [
+    pub const ALL: [Topic; 18] = [
         Topic::Contents,
         Topic::Sonogram,
         Topic::WaveForm,
@@ -552,6 +554,7 @@ impl Topic {
         Topic::Vmw,
         Topic::BitViewer,
         Topic::Ofdm,
+        Topic::Multitone,
         Topic::OpenFile,
         Topic::Generator,
         Topic::Shortcuts,
@@ -573,6 +576,7 @@ impl Topic {
             Topic::Vmw => "vmw",
             Topic::BitViewer => "bit-viewer",
             Topic::Ofdm => "ofdm-analysis",
+            Topic::Multitone => "multitone-grid",
             Topic::OpenFile => "the-open-file-explorer",
             Topic::Generator => "signal-generator",
             Topic::Shortcuts => "keyboard-shortcuts",

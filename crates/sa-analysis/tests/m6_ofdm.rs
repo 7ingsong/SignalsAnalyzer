@@ -245,17 +245,7 @@ fn find_ct_performance() {
     assert!(dt.as_secs_f64() < 60.0);
 }
 
-/// 20 dB SNR, SR ≠ Fd: ADP Br within 0.01 % (O-10).
-#[test]
-fn windrm_like_20db_br() {
-    let p = OfdmParams::windrm(8000.0).with_duration(20.0);
-    let pr = prep(&signal(&p, Some(20.0)));
-    let r = find(&pr);
-    let c = assert_family(&r, 0.25, 0.01, "WinDRM 20 dB");
-    let a = adp(&pr, c.lu, c.lg, c.ls as f64);
-    let rel = (a.br - p.br()).abs() / p.br();
-    assert!(rel < 1e-4, "Br {} ({rel:e})", a.br);
-}
+// WinDRM at 8000 Hz, 20 dB, ADP Br: `m6_ofdm_qa.rs::golden_windrm_matrix` (Br within 1e-5).
 
 /// Long symbols (LS 5120, Br 1.5625 Bd) over a wide LS range: the periodogram-pruned path
 /// (O-2: LS up to 32000).

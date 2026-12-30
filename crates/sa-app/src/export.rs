@@ -28,9 +28,14 @@ fn csv_queue_id() -> Id {
 
 /// Ask the app to save `table` as CSV (file dialog with `name`.csv).
 pub fn request_csv(ctx: &egui::Context, name: &str, table: &Table) {
+    request_csv_text(ctx, name, table.to_csv());
+}
+
+/// [`request_csv`] with the CSV text made already (e.g. by a background job).
+pub fn request_csv_text(ctx: &egui::Context, name: &str, csv: String) {
     let req = CsvRequest {
         name: sanitize(name),
-        csv: table.to_csv(),
+        csv,
     };
     ctx.data_mut(|d| {
         d.get_temp_mut_or_default::<Vec<CsvRequest>>(csv_queue_id())
@@ -121,8 +126,9 @@ pub struct ImageExport {
     pending: Option<Pending>,
     /// Results of the screenshots (written by the encoding thread).
     done: Arc<Mutex<Vec<Result<PathBuf, String>>>>,
-    /// Tooltip delay to restore: tooltips are hidden while waiting for the screenshot.
-    tooltip_delay: Option<f32>,
+    /// Tooltips are hidden while waiting for the screenshot (Help ▸ Show tooltips is
+    /// re-applied afterwards, U-36).
+    tooltips_hidden: bool,
 }
 
 impl ImageExport {
@@ -145,14 +151,15 @@ impl ImageExport {
         if p.frames > 0 {
             p.frames -= 1;
             // No tooltips in the image (they need the pointer to rest: an infinite delay).
-            if self.tooltip_delay.is_none() {
-                self.tooltip_delay = Some(ctx.global_style().interaction.tooltip_delay);
+            if !self.tooltips_hidden {
+                self.tooltips_hidden = true;
                 ctx.all_styles_mut(|s| s.interaction.tooltip_delay = f32::INFINITY);
             }
             return;
         }
-        if let Some(d) = self.tooltip_delay.take() {
-            ctx.all_styles_mut(|s| s.interaction.tooltip_delay = d);
+        if std::mem::take(&mut self.tooltips_hidden) {
+            // The option's flag is the source of truth (U-36).
+            crate::tooltips::set_show_tooltips(ctx, crate::tooltips::show_tooltips(ctx));
         }
         let Some(p) = self.pending.take() else {
             return;

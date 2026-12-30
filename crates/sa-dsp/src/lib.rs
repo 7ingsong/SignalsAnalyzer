@@ -53,6 +53,7 @@ pub mod window;
 
 pub use progress::{Progress, no_progress};
 pub use stft::{
-    Cancelled, FLOOR_DB, MAX_FFT_SIZE, MIN_FFT_SIZE, Spectrogram, Stft, StftError, StftParams,
+    AVG_CHOICES, Cancelled, FLOOR_DB, MAX_AVG, MAX_FFT_SIZE, MIN_FFT_SIZE, Spectrogram, Stft,
+    StftError, StftParams,
 };
 pub use window::{Window, WindowKind, bessel_i0};

@@ -25,10 +25,13 @@
 //! The UI thread only looks up cached tiles ([`SonogramModel::tiles_for_view_2d`]) and never
 //! waits for computation; dropping the model never joins the worker.
 //!
-//! Changing SizeFFT / Shear / WinF ([`SonogramModel::set_params`]) starts a new *generation*:
+//! Changing SizeFFT / Shear / WinF / Avg ([`SonogramModel::set_params`]) starts a new
+//! *generation*:
 //! in-flight work for the old generation is cancelled, and old tiles stay in the cache and are
 //! returned as fallbacks so the old image stays visible until the new tiles are ready. Image,
-//! ALC and palette are display-only parameters and never touch this model.
+//! ALC, the level scale (SA / PSD, S-10) and palette are display-only parameters and never
+//! touch this model. With Avg K > 1 (Welch, S-10) a column reads the samples of its K blocks
+//! around it; tiles are computed from the whole signal, so a tile edge needs nothing extra.
 //!
 //! Time mapping: STFT column `c` (window over samples `[c·hop, c·hop + N)`) is displayed
 //! centred on its window, spanning samples `[c·hop + (N − hop)/2, (c + 1)·hop + (N − hop)/2)`.
@@ -1159,6 +1162,7 @@ mod tests {
 
     fn params(n: usize, hop: usize) -> StftParams {
         StftParams {
+            avg: 1,
             fft_size: n,
             hop,
             window: WindowKind::Hann,

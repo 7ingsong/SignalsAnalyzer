@@ -265,16 +265,21 @@ pub struct AofResult {
     pub suggested_block: Option<usize>,
 }
 
+/// [`default_params`]: blocks per symbol when Br is known (the block is ⅓ of a symbol).
+pub const DEFAULT_BLOCKS_PER_SYMBOL: f64 = 3.0;
+/// [`default_params`]: steps per block (the step is a quarter of the block).
+pub const DEFAULT_STEPS_PER_BLOCK: usize = 4;
+
 /// Default block / step for a document: ⅓ of a symbol when Br is known, else 2 ms; step L/4.
 pub fn default_params(sr: f64, br: Option<f64>) -> AofParams {
     let block = match br {
-        Some(b) if b > 0.0 => (sr / b / 3.0).round(),
+        Some(b) if b > 0.0 => (sr / b / DEFAULT_BLOCKS_PER_SYMBOL).round(),
         _ => (sr * 0.002).round(),
     }
     .clamp(8.0, 65_536.0) as usize;
     AofParams {
         block,
-        step: (block / 4).max(1),
+        step: (block / DEFAULT_STEPS_PER_BLOCK).max(1),
         ..AofParams::default()
     }
 }

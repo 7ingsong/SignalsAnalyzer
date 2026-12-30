@@ -16,6 +16,7 @@ fn bench_stft(c: &mut Criterion) {
                 SignalKind::Complex => sa_gen::white_noise(len, 0.1, true, 1),
             };
             let params = StftParams {
+                avg: 1,
                 fft_size: n,
                 hop: n,
                 window: WindowKind::default(),

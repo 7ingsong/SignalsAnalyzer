@@ -111,7 +111,7 @@ fn fixed_order_spectrum_and_measure_line() {
 }
 
 /// §13.7: MSK / GMSK show a line pair spaced Br at X² without a centre line — reported as
-/// MSK/GMSK-like (carrier = centre, Br = spacing), not as n-Ary 2.
+/// MSK/GMSK/OQPSK-like (carrier = centre, Br = spacing), not as n-Ary 2.
 #[test]
 fn msk_and_gmsk_are_reported_as_line_pairs() {
     for bt in [None, Some(0.3)] {

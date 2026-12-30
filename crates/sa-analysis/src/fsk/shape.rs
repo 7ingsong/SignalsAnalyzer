@@ -320,8 +320,14 @@ pub fn fsk_shape(
     br: f64,
     lpf: Option<(f64, u32)>,
 ) -> Result<FskShape, String> {
-    if !(br > 0.0 && br * 2.0 < sr) {
+    if !(br.is_finite() && br > 0.0) {
         return Err("enter a valid Br first".into());
+    }
+    // The shape fit needs more than 2 samples per symbol (the FSK dem itself goes to 0.6·Fd).
+    if br * 2.0 >= sr {
+        return Err(format!(
+            "Br {br} Bd is above half the sample rate: resample up first (I/Q → Real)"
+        ));
     }
     let sps = sr / br;
     let (a, b) = range;
@@ -491,5 +497,28 @@ mod tests {
             .map(|i| freq_pulse(i as f64 / 1000.0, Some(0.3)) / 1000.0)
             .sum();
         assert!((s - 1.0).abs() < 1e-4, "{s}");
+    }
+
+    /// Br at or above Fd/2 is refused with the reason (not "enter a valid Br"); no Br is
+    /// "enter a valid Br first".
+    #[test]
+    fn br_above_half_the_sample_rate_is_named() {
+        let x = vec![0.0f32; 4000];
+        let e = fsk_shape(&x, (0, 4000), 48_000.0, 24_000.256, None).unwrap_err();
+        assert_eq!(
+            e,
+            "Br 24000.256 Bd is above half the sample rate: resample up first (I/Q → Real)"
+        );
+        assert!(
+            fsk_shape(&x, (0, 4000), 48_000.0, 24_000.0, None)
+                .unwrap_err()
+                .contains("above half the sample rate")
+        );
+        for bad in [0.0, -1.0, f64::NAN] {
+            assert_eq!(
+                fsk_shape(&x, (0, 4000), 48_000.0, bad, None).unwrap_err(),
+                "enter a valid Br first"
+            );
+        }
     }
 }

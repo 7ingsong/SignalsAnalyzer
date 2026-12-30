@@ -153,17 +153,17 @@ fn gqrx_name_info() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Missing RIFF with an unknown extension → error with the "use --raw" hint (raw only by
-/// extension or explicit --raw / --type); partial trailing frame ignored; empty files
-/// and broken WAVs fail (or report 0 samples) without a panic.
+/// Missing RIFF with an unknown extension → "not a sound file" error with the options hint
+/// (raw only by extension or explicit --raw / --type); partial trailing frame ignored; empty
+/// files and broken WAVs fail (or report 0 samples) without a panic.
 #[test]
 fn odd_empty_and_broken_files() {
     let d = dir("odd");
-    // No RIFF, unknown extension: not a WAV, the error suggests --raw.
+    // No RIFF, unknown extension: not a sound file (F-12), the error names the options.
     let p = d.join("capture.xyz");
     std::fs::write(&p, [0u8; 101]).unwrap();
     let err = fails(&["info", s(&p)]);
-    assert!(err.contains("not a WAV file"), "{err}");
+    assert!(err.contains("not a sound file"), "{err}");
     assert!(err.contains("--raw"), "{err}");
     // Explicit --raw reads it as i16 real 8000 Hz (101 bytes → 50 samples).
     let text = ok(&["info", s(&p), "--raw"]);

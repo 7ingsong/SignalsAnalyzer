@@ -105,11 +105,13 @@ fn measure_json_schema_and_library_parity() {
     assert_eq!(
         keys(&v),
         [
+            "activity",
             "band",
             "best",
             "candidates",
             "carriers_removed",
             "confidence",
+            "periodicity",
             "range"
         ]
     );
@@ -119,6 +121,7 @@ fn measure_json_schema_and_library_parity() {
             "both",
             "br",
             "detector",
+            "kind",
             "prominence_db",
             "score_db",
             "snr_db",
@@ -182,6 +185,7 @@ fn measure_json_schema_and_library_parity() {
             "df_hz",
             "enbw_hz",
             "fft_len",
+            "occupied_bandwidth",
             "peaks",
             "ranking",
             "seg_len",
@@ -197,7 +201,12 @@ fn measure_json_schema_and_library_parity() {
     assert_eq!(v["fft_len"].as_u64().unwrap() as usize, s.fft_len);
     assert_eq!(v["segments"].as_u64().unwrap() as usize, s.segments);
     close(v["df_hz"].as_f64(), s.df);
-    let pk = s.peaks(3, Some((1000.0, 2600.0)), None);
+    // The CLI's cleaned list (no DC / edge junk, no sub-peaks): SP-2.
+    let pk = s.clean_peaks(
+        3,
+        Some((1000.0, 2600.0)),
+        sa_dsp::spectrum::PeakRanking::Prominence,
+    );
     let jp = v["peaks"].as_array().unwrap();
     assert_eq!(jp.len(), pk.len());
     for (a, b) in jp.iter().zip(&pk) {

@@ -217,7 +217,8 @@ fn noise_only_false_alarm_rate() {
     // 40 noise records: a confident (≥ 0.5) answer on noise counts as a false alarm.
     let mut alarms = 0;
     let mut any = 0;
-    let n = if cfg!(debug_assertions) { 10 } else { 40 };
+    // All 40 also in debug builds (the fast suite): about 1.5 s.
+    let n = 40;
     for seed in 0..n {
         let complex = seed % 2 == 1;
         let x = sa_gen::white_noise(40_000, 0.1, complex, 100 + seed);
