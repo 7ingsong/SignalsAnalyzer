@@ -4,6 +4,9 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+### Changed
+- **A stereo WAV with an `auxi` chunk opens as I/Q** (F-9). SDR Console, SDR-Radio.com and other SDR recorders write `auxi` only for radio recordings, whose two channels are I and Q, so the "This file is stereo" question is skipped (Open file, drop, command line). `sa` loads such a file as I/Q too (`sa info` says "from the file's auxi chunk"); `--no-iq` gives the plain channels (`--channel N` alone is ignored for such a file, as for one with I/Q metadata). A stereo WAV without `auxi` or I/Q metadata still asks.
+
 ## [0.18.0] - 2026-12-29
 
 ### Added

@@ -73,6 +73,25 @@ fn info_of_rf64_fixtures() {
     assert!(t.contains("1292.9"), "{t}");
 }
 
+/// A stereo WAV with an `auxi` chunk is an SDR recording: it opens as I/Q by itself, and
+/// `--no-iq` brings back the plain channels.
+#[test]
+fn stereo_auxi_wav_opens_as_iq() {
+    for name in [
+        "sdrconsole_rtl_4500kHz_250k.rf64.wav",
+        "sdrconsole_rsp1_3620kHz_500k.rf64.wav",
+    ] {
+        let p = fixture(name);
+        let t = ok(&["info", s(&p)]);
+        assert!(
+            t.contains("Kind: complex (I/Q, L = I, R = Q; from the file's auxi chunk)"),
+            "{name}:\n{t}"
+        );
+        let t = ok(&["info", s(&p), "--no-iq"]);
+        assert!(t.contains("Kind: real (stereo"), "{name}:\n{t}");
+    }
+}
+
 #[test]
 fn preview_of_rf64_fixtures() {
     for (name, centre, rate) in [
