@@ -1,5 +1,6 @@
 //! `sa` — headless command-line interface to Signals Analyzer operations.
 
+mod batch_cmd;
 mod classify_cmd;
 mod fsk_cmd;
 mod multitone_cmd;
@@ -84,6 +85,10 @@ enum Command {
     /// list of the others (confidence 0…1 and the evidence). Without --t / --f the most
     /// active stretch and the band of the strongest signal are chosen.
     Classify(classify_cmd::ClassifyArgs),
+    /// Batch (not in SA): one read-only operation (`--op info` | `classify`) over many files and
+    /// directories, one table / CSV / JSON row per file. A file that fails gets an error row and
+    /// the batch goes on; the exit status is 1 if any failed.
+    Batch(batch_cmd::BatchArgs),
     /// Multitone grid (T-25): symbol length T, Br, the orthogonal tone grid (spacing 1/T,
     /// offset, N), the on/off activation matrix, tones per symbol and the tone histogram of
     /// parallel on/off-keyed tones (OFDM without a cyclic prefix).
@@ -1091,6 +1096,7 @@ fn run_command(cmd: Command, out: &mut impl Write) -> Result<()> {
         Command::CountFreqs(a) => fsk_cmd::run_count_freqs(&a, out),
         Command::FskParams(a) => fsk_cmd::run_fsk_params(&a, out),
         Command::Classify(a) => classify_cmd::run(&a, out),
+        Command::Batch(a) => batch_cmd::run(&a, out),
         Command::Multitone(a) => multitone_cmd::run(&a, out),
         Command::Bits(c) => fsk_cmd::run_bits(&c, out),
         Command::Ofdm(c) => ofdm_cmd::run(c, out),
