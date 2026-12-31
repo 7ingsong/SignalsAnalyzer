@@ -2403,12 +2403,14 @@ impl SaApp {
                     }
                 }
                 JobOutcome::Done(Ok(JobResult::Probed { path, format, opts })) => {
-                    // `--iq`, or Signals Analyzer metadata saying I/Q (Save As, generator).
+                    // `--iq`, Signals Analyzer metadata saying I/Q (Save As, generator), or an
+                    // `auxi` chunk (an SDR recording: the two channels are I and Q).
                     let meta_iq = format
                         .sa_meta
                         .as_deref()
                         .and_then(sa_core::DocMeta::parse)
-                        .is_some_and(|m| m.is_iq());
+                        .is_some_and(|m| m.is_iq())
+                        || format.auxi_says_iq();
                     if format.channels >= 2 && (self.auto_iq || meta_iq) {
                         self.start_load_with(path, LoadSource::Wav(ChannelSelection::IQ), opts);
                     } else if format.channels == 1 || self.screenshot.is_some() {

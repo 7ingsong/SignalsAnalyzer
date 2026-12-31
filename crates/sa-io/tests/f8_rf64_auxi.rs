@@ -251,6 +251,32 @@ fn fixtures_probe_shows_centre_and_time() {
     assert!(fmt.interleaved_iq);
 }
 
+/// A stereo file with an understood `auxi` chunk is an SDR recording (I and Q); mono, stereo
+/// without `auxi`, and an `auxi` that says nothing are not.
+#[test]
+fn auxi_says_iq_only_for_stereo_with_auxi() {
+    for e in &FIXTURES {
+        let w = WavFile::open(fixture(e.file)).unwrap();
+        assert!(w.format().auxi_says_iq(), "{}", e.file);
+    }
+    let xml = br#"<Definition SampleRate="48000" RadioCenterFreq="7100000"/>"#;
+    let build = |channels: u16, with_auxi: bool, auxi_body: &[u8]| {
+        let mut chunks = vec![chunk(b"fmt ", 16, &fmt(1, channels, 48_000, 16, false))];
+        if with_auxi {
+            chunks.push(chunk(b"auxi", auxi_body.len() as u32, auxi_body));
+        }
+        chunks.push(chunk(b"data", 4, &[0, 0x40, 0, 0xC0]));
+        WavFile::from_bytes(rf64_file(b"RIFF", &chunks)).unwrap()
+    };
+    assert!(build(2, true, xml).format().auxi_says_iq());
+    assert!(!build(2, false, xml).format().auxi_says_iq(), "no auxi");
+    assert!(!build(1, true, xml).format().auxi_says_iq(), "mono");
+    assert!(
+        !build(2, true, b"garbage").format().auxi_says_iq(),
+        "auxi not understood"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // > 4 GiB.
 
