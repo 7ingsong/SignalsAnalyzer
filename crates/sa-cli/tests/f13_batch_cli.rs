@@ -477,7 +477,11 @@ fn broken_file_gives_error_row_and_exit_status() {
 fn csv_quotes_a_path_with_a_comma() {
     let d = tmp("csv");
     // Windows file names cannot hold a double quote; the quote doubling is also unit-tested.
-    let name = if cfg!(windows) { "a,b x.wav" } else { "a,b \"x\".wav" };
+    let name = if cfg!(windows) {
+        "a,b x.wav"
+    } else {
+        "a,b \"x\".wav"
+    };
     let f = d.join(name);
     tone(&f, "700");
     let out = ok(&["batch", s(&f), "--format", "csv"]);
