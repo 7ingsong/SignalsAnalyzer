@@ -138,6 +138,10 @@ jobs:
 
   release:
     needs: build
+    # Publish whatever was built: a macOS runner that never starts (free accounts get few,
+    # the job is cancelled after waiting) must not block the Linux and Windows downloads.
+    # A missing platform can be added later by re-running the workflow (workflow_dispatch).
+    if: ${{ always() && needs.build.result != 'skipped' }}
     runs-on: ubuntu-latest
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
@@ -172,7 +176,11 @@ jobs:
           cat body.md
 
       - name: Checksums
-        run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+        run: |
+          cd dist
+          ls -l
+          test "$(ls | wc -l)" -gt 0 || { echo "no build artifacts"; exit 1; }
+          sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
 
       - uses: softprops/action-gh-release@v2
         with:
