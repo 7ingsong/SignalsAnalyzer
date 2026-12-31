@@ -29,6 +29,7 @@ command has its input. All input signals are synthetic and made with `sa gen`.
 * [OFDM](#ofdm)
 * [Multitone grid](#multitone-grid)
 * [Auto-classifier](#auto-classifier)
+* [Batch](#batch)
 * [CSV and JSON output](#csv-and-json-output)
 * [Sessions](#sessions)
 
@@ -676,6 +677,56 @@ marked `(auto)`),
 `--json`, and the usual input options (`--iq`, `--raw`, `--type`, `--start` / `--duration`…). Exit code 1 only on failure (unreadable file,
 fewer than 256 samples, a `--t` that is empty or lies entirely past the end of the file, all
 samples non-finite); "Unknown" is a result.
+
+## Batch
+
+`sa batch PATH...` (not in SA) runs one read-only operation over many recordings and prints one
+row per file: for folders of WAV, SigMF and `.aid` files. A directory contributes its files
+with a known extension (`.wav`, `.sigmf-meta`, `.sigmf`, `.aid`; with a data option such as
+`--type cf32` or `--raw` also `.raw .iq .cf32 .cs16 .cs8 .cu8 .bin …`), sorted by path;
+`--recursive` (`-r`) descends, `--ext wav,aid` replaces the list. Files named on the command
+line are always used. Of a SigMF pair only the `.sigmf-meta` is a row. `._name` files
+(macOS) are skipped. Source files are never modified.
+
+```sh
+sa batch recordings/                          # table: one line per .wav / .sigmf-meta / .aid
+sa batch recordings/ -r --ext wav,aid --format csv -o files.csv
+sa batch wefax/ --op classify --format csv -o classes.csv -j 2
+sa batch day1.cf32 day2.cf32 --type cf32 --raw-sr 48000 --format json
+```
+
+`--op info` (default) reads headers only, never the samples, so multi-GB files are cheap.
+Columns: `file, format, kind (real|complex), sample_rate_hz, centre_hz` (empty if unknown)`,
+samples, duration_s, size_bytes` (of the file holding the samples)`, start_utc` (empty if
+unknown; WAV `auxi`, SigMF capture)`, error`.
+
+`--op classify` adds `class, confidence, br_baud, carrier_hz, n_ary` (empty when the class has
+no such parameter) before `error`, as `sa classify` computes them (`--t`, `--f`,
+`--max-segment`, `--channel` as there; `--max-segment` is checked only for classify). To keep
+memory bounded only the first part of each file is read: `--duration` seconds from `--start`
+if given (then as in `sa classify`: your choice, no cap), else twice `--max-segment`
+(at least 60 s) but never more than what decodes into 600 MB at the file's rate (a 20 MS/s
+`cf32` file: 3.75 s). The classifier then picks its most active stretch of that. If classify
+fails, the info columns stay in the row and only `error` is filled.
+
+Formats: `--format table` (aligned columns, numbers right-aligned), `csv` (RFC 4180, LF),
+`json` (array of objects, missing values are `null`). `-o FILE` writes there instead of
+stdout. `--jobs N` (`-j`) processes N files at once (default 1); rows keep the sorted order. Memory grows with N: `classify` holds up to about
+600 MB of decoded samples per file at a time.
+`sample_rate_hz` is the exact rate a file is loaded with (a WAV with a fractional rate shows it
+where `sa info` prints the integer `fmt` rate).
+All the input options (`--iq`, `--raw`, `--type`, `--raw-sr`, `--recording`, `--join-parts`…)
+apply to every file. Without `--join-parts` every `.aid` part is a row; with it a part that is really joined to an
+earlier part of the batch is not a row of its own.
+
+Table column widths count characters, not display width (wide CJK text may misalign); non-UTF-8
+path bytes are shown lossy. A directory that cannot be read is an error row too. `-o FILE` is
+written before the non-zero exit. With `--join-parts` every `.aid` of the batch is opened to see
+which parts really join (a part that does not join stays a row).
+
+A file that cannot be read gets an empty row with its message in `error`; the batch goes on.
+`N files, M failed` is printed to stderr and the exit status is 1 if M > 0. `--fail-fast`
+stops after the first failed file.
 
 ## CSV and JSON output
 
