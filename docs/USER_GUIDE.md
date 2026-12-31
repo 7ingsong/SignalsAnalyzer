@@ -124,6 +124,12 @@ modified; Reopen and sessions read it the same way.
 WAV files are read with the program's own RIFF parser: PCM 8/16/24/32-bit, float 32/64 and
 WAVE_FORMAT_EXTENSIBLE. Stereo files load channel L, or both channels as I/Q.
 
+A stereo WAV that carries an **`auxi` chunk** (written only by SDR recorders such as SDR
+Console and SDR-Radio.com, whose two channels are always I and Q) opens as I/Q at once,
+without the "This file is stereo" question. So does a stereo file whose Signals Analyzer
+metadata says I/Q. On the command line `--no-iq` loads the plain channels instead. A stereo
+WAV without either still asks.
+
 ### Aaronia `.aid` recordings
 
 Aaronia RTSA / Spectran `.aid` I/Q files open directly (File ▸ Open file…, drop, or the

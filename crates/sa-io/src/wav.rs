@@ -183,6 +183,14 @@ impl WavFormat {
         self.auxi.as_ref().and_then(|a| a.center_hz)
     }
 
+    /// `true` for a stereo file with an understood `auxi` chunk. Only SDR recorders (SDR
+    /// Console, SDR-Radio.com, SpectraVue, HDSDR) write that chunk, and their two channels
+    /// are always I and Q, so such a file is opened as I/Q without asking (Open file, CLI
+    /// without `--no-iq`).
+    pub fn auxi_says_iq(&self) -> bool {
+        self.channels == 2 && self.auxi.as_ref().is_some_and(|a| !a.is_empty())
+    }
+
     /// Start time (ISO 8601 UTC) from the `auxi` chunk.
     pub fn start_utc(&self) -> Option<&str> {
         self.auxi.as_ref().and_then(|a| a.start_utc.as_deref())

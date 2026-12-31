@@ -41,6 +41,7 @@ command has its input. All input signals are synthetic and made with `sa gen`.
 | `--f LO:HI` | H markers: the frequency band in Hz |
 | `--channel N` | WAV channel to load (0 = L) |
 | `--iq` | Load a stereo WAV as I/Q (RAW: interleaved I/Q) |
+| `--no-iq` | Load a stereo WAV as plain channels even if the file says it holds I/Q (Signals Analyzer metadata, or an SDR recorder's `auxi` chunk, which make it I/Q by default) |
 | `--raw` | Read the file as headerless samples (SA's "Use options"); implied by `--type` and by a raw extension |
 | `--type T` | RAW sample type: `u8 i8 i16 u16 i24 i32 u32 f32 f64`, or the I/Q types `cf32 cf64 cs16 cs8 cu8` (imply `--iq`) |
 | `--raw-sr HZ` | RAW sample rate (default: from the file name or the sidecar, else 8000) |

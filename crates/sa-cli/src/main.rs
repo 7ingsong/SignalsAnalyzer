@@ -705,8 +705,8 @@ struct RawArgs {
     /// RAW samples are interleaved I/Q (WAV: load channels L/R as I/Q).
     #[arg(long, conflicts_with = "no_iq")]
     iq: bool,
-    /// WAV: load one channel (--channel) even if the file's metadata says it holds I/Q (as
-    /// written by Save As / `sa gen --complex`).
+    /// WAV: load one channel (--channel) even if the file says it holds I/Q (SA metadata as
+    /// written by Save As / `sa gen --complex`, or an SDR recorder's `auxi` chunk).
     #[arg(long)]
     no_iq: bool,
     /// RAW sample rate in Hz (default: from the file name or the sidecar, else 8000).
@@ -2888,14 +2888,19 @@ fn open_wav(file: &std::path::Path) -> Result<WavFile> {
     })
 }
 
-/// A stereo WAV whose Signals Analyzer metadata says it holds I/Q.
+/// A stereo WAV that holds I/Q by its own account: Signals Analyzer metadata says so, or an
+/// SDR recorder's `auxi` chunk is there.
 fn wav_is_iq(w: &WavFile) -> bool {
     let f = w.format();
-    f.channels >= 2
-        && f.sa_meta
-            .as_deref()
-            .and_then(sa_core::DocMeta::parse)
-            .is_some_and(|m| m.is_iq())
+    f.channels >= 2 && (meta_says_iq(f) || f.auxi_says_iq())
+}
+
+/// Signals Analyzer's own metadata (`saOP` chunk) marks the file as I/Q.
+fn meta_says_iq(f: &sa_io::WavFormat) -> bool {
+    f.sa_meta
+        .as_deref()
+        .and_then(sa_core::DocMeta::parse)
+        .is_some_and(|m| m.is_iq())
 }
 
 /// Load a signal: RAW with --raw/--type, else WAV channel `channel` (or I/Q with --iq, or
@@ -3686,7 +3691,12 @@ fn info(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
     if iq && !a.raw.no_iq {
         writeln!(
             out,
-            "Kind: complex (I/Q, L = I, R = Q; from the file's metadata)"
+            "Kind: complex (I/Q, L = I, R = Q; from the file's {})",
+            if f.auxi_says_iq() && !meta_says_iq(f) {
+                "auxi chunk"
+            } else {
+                "metadata"
+            }
         )?;
     } else {
         writeln!(
