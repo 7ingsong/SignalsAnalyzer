@@ -696,9 +696,13 @@ sa batch day1.cf32 day2.cf32 --type cf32 --raw-sr 48000 --format json
 ```
 
 `--op info` (default) reads headers only, never the samples, so multi-GB files are cheap.
-Columns: `file, format, kind (real|complex), sample_rate_hz, centre_hz` (empty if unknown)`,
+Columns: `file, format, kind (real|complex), channels` (WAV only; empty for other formats)`,
+sample_rate_hz, centre_hz` (empty if unknown)`,
 samples, duration_s, size_bytes` (of the file holding the samples)`, start_utc` (empty if
 unknown; WAV `auxi`, SigMF capture)`, error`.
+A stereo WAV with nothing saying I/Q (no `auxi`, no SA metadata) is read as `real` (left channel
+only) unless you pass `--iq`; `batch` then prints a note on stderr. A raw file without a rate in
+its name is read at 8000 Hz unless `--raw-sr` is given.
 
 `--op classify` adds `class, confidence, br_baud, carrier_hz, n_ary` (empty when the class has
 no such parameter) before `error`, as `sa classify` computes them (`--t`, `--f`,

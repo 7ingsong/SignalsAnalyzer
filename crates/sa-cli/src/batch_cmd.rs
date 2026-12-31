@@ -96,6 +96,8 @@ pub struct BatchArgs {
 struct FileSummary {
     format: String,
     complex: bool,
+    /// Channels of a WAV (empty for other formats).
+    channels: Option<u16>,
     /// The exact rate the signal is loaded with (as `sa classify` sees it).
     sample_rate: f64,
     centre_hz: Option<f64>,
@@ -156,10 +158,11 @@ struct Row {
     failed: bool,
 }
 
-const INFO_COLUMNS: [&str; 10] = [
+const INFO_COLUMNS: [&str; 11] = [
     "file",
     "format",
     "kind",
+    "channels",
     "sample_rate_hz",
     "centre_hz",
     "samples",
@@ -194,6 +197,21 @@ pub fn run(a: &BatchArgs, out: &mut impl Write) -> Result<()> {
     }
     let rows = process_all(a, &files);
     let failed = rows.iter().filter(|r| r.failed).count();
+    // Columns 2 and 3 are `kind` and `channels` (see INFO_COLUMNS).
+    let stereo_real = rows
+        .iter()
+        .filter(|r| {
+            !r.failed
+                && r.cells.get(2) == Some(&Cell::Text("real".into()))
+                && r.cells.get(3) == Some(&Cell::Int(2))
+        })
+        .count();
+    if stereo_real > 0 {
+        eprintln!(
+            "note: {stereo_real} stereo WAV file(s) are read as real (left channel only): \
+             nothing in them says I/Q. Add --iq if L and R are I and Q."
+        );
+    }
     let text = render(a.format, &columns(a.op), &rows);
     match &a.output {
         Some(p) => std::fs::write(p, text).with_context(|| format!("writing {}", p.display()))?,
@@ -419,6 +437,7 @@ fn process_cells(a: &BatchArgs, entry: &Entry) -> Outcome {
     let mut cells = vec![
         Cell::Text(s.format.clone()),
         Cell::Text(if s.complex { "complex" } else { "real" }.into()),
+        s.channels.map_or(Cell::Empty, |c| Cell::Int(c.into())),
         Cell::Float(s.sample_rate),
         Cell::opt_float(s.centre_hz),
         Cell::Int(s.frames),
@@ -481,6 +500,7 @@ fn summarize(file: &Path, r: &RawArgs) -> Result<FileSummary> {
         return Ok(FileSummary {
             format: format!("SigMF {}", m.datatype),
             complex: m.datatype.complex,
+            channels: None,
             sample_rate: rec.extent().sample_rate,
             centre_hz: m.centre_frequency(),
             frames: rec.frames(),
@@ -495,6 +515,7 @@ fn summarize(file: &Path, r: &RawArgs) -> Result<FileSummary> {
         return Ok(FileSummary {
             format: "Aaronia .aid, 24 bit I/Q".into(),
             complex: true,
+            channels: None,
             sample_rate: i.sample_rate,
             centre_hz: i.center_hz,
             frames: i.frames,
@@ -509,6 +530,7 @@ fn summarize(file: &Path, r: &RawArgs) -> Result<FileSummary> {
         return Ok(FileSummary {
             format: fmt.short_description(),
             complex: fmt.interleaved_iq,
+            channels: None,
             sample_rate: fmt.sample_rate,
             decoded_frame_bytes: f.extent().decoded_frame_bytes,
             centre_hz: sa_io::RawHints::from_path(file).center_hz,
@@ -535,6 +557,7 @@ fn summarize(file: &Path, r: &RawArgs) -> Result<FileSummary> {
     Ok(FileSummary {
         format: f.short_description(),
         complex,
+        channels: Some(f.channels),
         sample_rate: e.sample_rate,
         centre_hz: f.center_hz().filter(|c| *c > 0.0),
         frames: e.frames,
@@ -702,6 +725,7 @@ mod tests {
         let s = |rate: f64, bytes: u64| FileSummary {
             format: String::new(),
             complex: bytes == 8,
+            channels: None,
             sample_rate: rate,
             centre_hz: None,
             frames: 1,

@@ -191,7 +191,7 @@ fn info_columns_of_wav_auxi_sigmf_aid() {
     let (h, rows) = csv_rows(&out);
     assert_eq!(
         h.join(","),
-        "file,format,kind,sample_rate_hz,centre_hz,samples,duration_s,size_bytes,start_utc,error"
+        "file,format,kind,channels,sample_rate_hz,centre_hz,samples,duration_s,size_bytes,start_utc,error"
     );
     let get = |name: &str, c: &str| -> String {
         let r = rows.iter().find(|r| r[0].ends_with(name)).unwrap();
@@ -227,6 +227,8 @@ fn info_columns_of_wav_auxi_sigmf_aid() {
     let n = "sdrconsole_rtl_4500kHz_250k.rf64.wav";
     assert_eq!(get(n, "sample_rate_hz"), "250000");
     assert_eq!(get(n, "samples"), "25000");
+    assert_eq!(get(n, "channels"), "2");
+    assert_eq!(get("m.sigmf-meta", "channels"), "");
     assert_eq!(get(n, "centre_hz"), "4500000");
     assert_eq!(get(n, "start_utc"), "2026-12-11T20:44:33Z");
     assert_eq!(get(n, "duration_s"), "0.100000");
@@ -500,7 +502,7 @@ fn json_is_an_array_of_objects() {
     assert!(a[1]["error"].as_str().unwrap().contains("not a sound file"));
     assert!(a[1]["samples"].is_null());
     let keys: Vec<&String> = a[0].as_object().unwrap().keys().collect();
-    assert_eq!(keys.len(), 10);
+    assert_eq!(keys.len(), 11);
     let _ = std::fs::remove_dir_all(&d);
 }
 
