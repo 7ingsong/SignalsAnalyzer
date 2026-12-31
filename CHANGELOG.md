@@ -4,6 +4,8 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+## [0.19.0] - 2027-01-01
+
 ### Added
 - **`sa batch`** (CLI): one read-only operation over many files and folders, one table / CSV / JSON row per recording. `--op info` (format, real/complex, sample rate, centre frequency, samples, duration, size, start time; headers only, so multi-GB WAV / SigMF / `.aid` files are instant) or `--op classify` (adds the auto-classifier's class, confidence, Br, carrier, n-Ary on the first part of each file). `--recursive`, `--ext`, `--jobs N`, `-o FILE`; a file that fails gets an error row and the exit status is 1. See [docs/CLI.md](docs/CLI.md#batch).
 
