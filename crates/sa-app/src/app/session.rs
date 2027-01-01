@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use eframe::egui::{self, Id, RichText};
 use sa_core::{DocId, Signal};
@@ -562,6 +563,7 @@ impl SaApp {
     pub(crate) fn finish_reopen(
         &mut self,
         docs: Vec<(DocId, Signal, crate::overview::Overview)>,
+        mut annotations: HashMap<DocId, Arc<sa_core::AnnotationSet>>,
         failed: Vec<(DocId, String)>,
         wanted: Vec<DocId>,
         purpose: ReopenPurpose,
@@ -595,6 +597,7 @@ impl SaApp {
                 recipe: None,
                 source: None,
                 reuse_id: Some(id),
+                annotations: annotations.remove(&id),
             };
             self.add_document(l);
             if !self.graph.contains(id) {
@@ -2325,6 +2328,31 @@ mod tests {
         a.open_wav(mono.clone());
         pump(&mut a, "mono whole", |a| a.graph.len() == 2);
         assert!(a.segment_dialogs.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A stereo WAV with an `auxi` chunk (an SDR recording) opens as I/Q by itself, with no
+    /// channel question; a stereo WAV without it still asks.
+    #[test]
+    fn stereo_auxi_wav_opens_as_iq_without_asking() {
+        let d = tmp("auxiiq");
+        let rf64 = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../sa-io/tests/data/sdrconsole_rsp1_3620kHz_500k.rf64.wav");
+        let mut a = app();
+        a.open_wav(rf64);
+        pump(&mut a, "auxi opens", |a| a.graph.len() == 1);
+        assert!(a.channel_prompt.is_none());
+        let n = a.graph.get(*a.graph.ids().last().unwrap()).unwrap();
+        assert!(matches!(n.signal.samples, sa_core::Samples::Complex(_)));
+        assert_eq!(n.signal.info.sample_rate, 500_000.0);
+        // The same data without auxi: the question.
+        let x: Vec<sa_core::Complex32> = (0..800)
+            .map(|i| sa_core::Complex32::new((i as f32 * 0.01).sin(), 0.1))
+            .collect();
+        let plain = d.join("plain.wav");
+        sa_io::write_wav_file(&plain, &x.into(), 8000.0, sa_io::WavSampleFormat::Float32).unwrap();
+        a.open_wav(plain);
+        pump(&mut a, "prompt", |a| a.channel_prompt.is_some());
         let _ = std::fs::remove_dir_all(&d);
     }
 

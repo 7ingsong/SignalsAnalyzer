@@ -33,6 +33,8 @@ mod d33_tests;
 mod d33t_tests;
 #[cfg(test)]
 mod e6_tester_tests;
+#[cfg(test)]
+mod f11_annotation_tests;
 // The F-12 tests share the U-7 app harness, which is Unix-only.
 #[cfg(all(test, unix))]
 mod f12_tester_tests;
@@ -335,6 +337,8 @@ pub struct StartupOptions {
     pub theme: Option<egui::Theme>,
     /// Options ▸ Bright icons on for this run (`--bright-icons`, not remembered).
     pub bright_icons: bool,
+    /// Hide SigMF annotations for this run (`--no-annotations`, not remembered).
+    pub no_annotations: bool,
     /// Options ▸ Cursor marks for this run instead of the remembered choice
     /// (`--cursor-marks normal|large`, U-34; not remembered).
     pub cursor_marks: Option<crate::marker_tri::MarkSize>,
@@ -495,6 +499,8 @@ pub struct SaApp {
     play_req: Option<(DocId, Selection)>,
     /// Consecutive "the device changed its sample rate" restarts of the current request.
     play_retries: u32,
+    /// Annotations of the documents that have any (F-11), by document.
+    annotations: HashMap<DocId, std::sync::Arc<sa_core::AnnotationSet>>,
     /// Spectrum windows (SP-1).
     spectra: Vec<SpectrumWin>,
     /// Measurement / ADP result windows (C-3, B-2).
@@ -750,6 +756,7 @@ impl SaApp {
             audio_gen: 0,
             play_req: None,
             play_retries: 0,
+            annotations: HashMap::new(),
             spectra: Vec::new(),
             results: Vec::new(),
             next_win: 1,
@@ -843,6 +850,11 @@ impl SaApp {
         crate::plot_util::set_markers_on_screen(&app.ctx, settings.markers_on_screen);
         // Options ▸ Show scales (U-21).
         crate::scales::set_show_scales(&app.ctx, settings.show_scales);
+        // Options ▸ Show annotations (F-11); `--no-annotations` hides them for this run.
+        crate::annotations_view::set_show_annotations(
+            &app.ctx,
+            settings.show_annotations && !opts.no_annotations,
+        );
         // Options ▸ Cursor marks (U-34); `--cursor-marks` wins for this run.
         crate::marker_tri::set_mark_size(opts.cursor_marks.unwrap_or(settings.cursor_marks));
         // Options ▸ Default palette (U-35); `--palette` / `--vmw-palette` win for this run.
@@ -1021,6 +1033,7 @@ impl SaApp {
             recipe,
             source,
             reuse_id,
+            annotations,
         } = l;
         // A file the user opened (not a session restore, Redo or Reopen): Open Recent (U-31).
         if reuse_id.is_none()
@@ -1048,6 +1061,35 @@ impl SaApp {
         {
             return;
         }
+        // F-11: the annotations of the file; a result of an operation keeps those of its
+        // parent when the operation keeps the time and frequency scales (see
+        // `sa_analysis::annotations`), a Redo / Reopen its own.
+        let mut details = details;
+        let annotations = annotations
+            .or_else(|| reuse_id.and_then(|id| self.annotations.get(&id).cloned()))
+            .or_else(|| {
+                let p = parent?;
+                let set = self.annotations.get(&p)?;
+                let sr = self.graph.get(p)?.signal.info.sample_rate;
+                match sa_analysis::annotations::derive_for_op(set, &op, sr, info.duration_secs()) {
+                    Some(d) if d.is_empty() => {
+                        push_note(
+                            &mut details,
+                            "annotations: none of them lies inside this fragment".to_string(),
+                        );
+                        None
+                    }
+                    Some(d) => Some(std::sync::Arc::new(d)),
+                    // The operation changes the axes: say why this window has none.
+                    None => {
+                        push_note(
+                            &mut details,
+                            sa_analysis::annotations::not_carried_note(&op),
+                        );
+                        None
+                    }
+                }
+            });
         let id = match reuse_id {
             // Redo / Reopen / session: back under its own id (no new undo step).
             Some(id) => {
@@ -1088,6 +1130,10 @@ impl SaApp {
             self.wf_made.insert(id);
         }
         let mut sono = SonogramView::new(id.0, samples, info.clone(), &self.ctx);
+        if let Some(set) = annotations {
+            self.annotations.insert(id, set.clone());
+            sono.annotations = Some(set);
+        }
         sono.level_band = level_band;
         sono.dc = dc;
         sono.apply_startup(&self.startup_view);
@@ -2357,12 +2403,14 @@ impl SaApp {
                     }
                 }
                 JobOutcome::Done(Ok(JobResult::Probed { path, format, opts })) => {
-                    // `--iq`, or Signals Analyzer metadata saying I/Q (Save As, generator).
+                    // `--iq`, Signals Analyzer metadata saying I/Q (Save As, generator), or an
+                    // `auxi` chunk (an SDR recording: the two channels are I and Q).
                     let meta_iq = format
                         .sa_meta
                         .as_deref()
                         .and_then(sa_core::DocMeta::parse)
-                        .is_some_and(|m| m.is_iq());
+                        .is_some_and(|m| m.is_iq())
+                        || format.auxi_says_iq();
                     if format.channels >= 2 && (self.auto_iq || meta_iq) {
                         self.start_load_with(path, LoadSource::Wav(ChannelSelection::IQ), opts);
                     } else if format.channels == 1 || self.screenshot.is_some() {
@@ -2470,10 +2518,11 @@ impl SaApp {
                 })) => self.session_checked(path, *session, status),
                 JobOutcome::Done(Ok(JobResult::Reopened {
                     docs,
+                    annotations,
                     failed,
                     wanted,
                     purpose,
-                })) => self.finish_reopen(docs, failed, wanted, purpose),
+                })) => self.finish_reopen(docs, annotations, failed, wanted, purpose),
                 JobOutcome::Done(Ok(JobResult::LocatedChecked {
                     index,
                     path,
@@ -3904,6 +3953,9 @@ impl SaApp {
         }
         self.spectra.clear();
         self.results.clear();
+        // F-11: a restored session reads the annotations of its files again; nothing here is
+        // needed for the documents that are gone.
+        self.annotations.clear();
         for w in &self.phaseplanes {
             self.cancel_window_jobs(w.id);
         }
@@ -4263,6 +4315,20 @@ impl SaApp {
             self.choose_show_scales(ui.ctx(), scales);
             changed = true;
         }
+        let mut notes = crate::annotations_view::show_annotations(ui.ctx());
+        if ui
+            .checkbox(&mut notes, "Show annotations")
+            .on_hover_text(
+                "SigMF annotations (core:label, time span and frequency edges of the .sigmf-meta) \
+                 as outlined, labelled rectangles on the sonogram and shaded bands on the \
+                 Spectrum; hover a rectangle for its details. Kept by Copy, filters, Resample and \
+                 Shift; the other operations make windows without them",
+            )
+            .changed()
+        {
+            self.choose_show_annotations(ui.ctx(), notes);
+            changed = true;
+        }
         let mut drag = crate::ui_kit::drag_values(ui.ctx());
         if ui
             .checkbox(&mut drag, "Drag to change values")
@@ -4557,6 +4623,13 @@ impl SaApp {
     pub(crate) fn choose_show_scales(&mut self, ctx: &egui::Context, on: bool) {
         crate::scales::set_show_scales(ctx, on);
         self.settings.show_scales = on;
+    }
+
+    /// Options ▸ Show annotations (F-11): every sonogram and Spectrum window draws or hides
+    /// the SigMF annotations at once; remembered.
+    pub(crate) fn choose_show_annotations(&mut self, ctx: &egui::Context, on: bool) {
+        crate::annotations_view::set_show_annotations(ctx, on);
+        self.settings.show_annotations = on;
     }
 
     /// Options ▸ Drag to change values (U-39, GitHub #47): every numeric control follows it at
@@ -5353,6 +5426,13 @@ impl SaApp {
             // U-17: Fl/Fu follow the source's H markers (one way).
             if let Some(node) = self.graph.get(sp.doc) {
                 sp.sync_h(node.selection.freq);
+                // F-11: the annotations that overlap this spectrum's fragment.
+                let sr = node.signal.info.sample_rate;
+                let span = match sp.fragment() {
+                    Some((a, b)) if sr > 0.0 => (a.min(b) as f64 / sr, a.max(b) as f64 / sr),
+                    _ => (0.0, f64::INFINITY),
+                };
+                sp.set_annotations(self.annotations.get(&sp.doc).map(|s| (s.clone(), span)));
             }
             let off = 20.0 * (k % 6) as f32;
             let mut open = sp.open;
@@ -6468,6 +6548,13 @@ impl eframe::App for SaApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // U-17: a spectrum sees the H markers of this frame before a finished job delivers
+        // its result, otherwise the first zoom goes to the band of the previous frame.
+        for sp in &mut self.spectra {
+            if let Some(node) = self.graph.get(sp.doc) {
+                sp.sync_h(node.selection.freq);
+            }
+        }
         self.poll_jobs();
         self.sweep_pending_steps();
         self.handle_drops(ui);
@@ -6582,6 +6669,15 @@ impl eframe::App for SaApp {
                 crate::explorer::ExplorerAction::OpenData(p, f) => {
                     self.start_load_with(p, LoadSource::Raw(f), opts)
                 }
+                crate::explorer::ExplorerAction::OpenAid { path, join_parts } => self
+                    .start_load_with(
+                        path,
+                        LoadSource::Aid {
+                            join_parts,
+                            sample_rate: None,
+                        },
+                        opts,
+                    ),
                 crate::explorer::ExplorerAction::OpenSigmf {
                     path,
                     recording,
@@ -7098,5 +7194,13 @@ mod wf_back_tests {
         // A closed parent ends the walk at the last live document.
         g.remove(lpf);
         assert_eq!(wf_back_target(&g, &wf, cp), Some(hpf));
+    }
+}
+
+/// Adds a `Note` row to a document's details unless the same note is already there (a Redo
+/// or Reopen must not repeat it).
+fn push_note(details: &mut Vec<(String, String)>, text: String) {
+    if !details.iter().any(|(k, v)| k == "Note" && *v == text) {
+        details.push(("Note".to_string(), text));
     }
 }

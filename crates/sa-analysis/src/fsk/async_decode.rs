@@ -780,7 +780,7 @@ fn mean_stop(starts: &[usize], head: usize, stop_n: usize) -> Option<f64> {
             n += 1;
         }
     }
-    (n > 0).then(|| s as f64 / n as f64)
+    (n > 0).then_some(s as f64 / n as f64)
 }
 
 /// Decode `bits` (one bit per symbol, 0/1 per byte) with `p` (module docs).

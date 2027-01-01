@@ -1,5 +1,6 @@
 //! `sa` — headless command-line interface to Signals Analyzer operations.
 
+mod batch_cmd;
 mod classify_cmd;
 mod fsk_cmd;
 mod multitone_cmd;
@@ -84,6 +85,10 @@ enum Command {
     /// list of the others (confidence 0…1 and the evidence). Without --t / --f the most
     /// active stretch and the band of the strongest signal are chosen.
     Classify(classify_cmd::ClassifyArgs),
+    /// Batch (not in SA): one read-only operation (`--op info` | `classify`) over many files and
+    /// directories, one table / CSV / JSON row per file. A file that fails gets an error row and
+    /// the batch goes on; the exit status is 1 if any failed.
+    Batch(batch_cmd::BatchArgs),
     /// Multitone grid (T-25): symbol length T, Br, the orthogonal tone grid (spacing 1/T,
     /// offset, N), the on/off activation matrix, tones per symbol and the tone histogram of
     /// parallel on/off-keyed tones (OFDM without a cyclic prefix).
@@ -700,8 +705,8 @@ struct RawArgs {
     /// RAW samples are interleaved I/Q (WAV: load channels L/R as I/Q).
     #[arg(long, conflicts_with = "no_iq")]
     iq: bool,
-    /// WAV: load one channel (--channel) even if the file's metadata says it holds I/Q (as
-    /// written by Save As / `sa gen --complex`).
+    /// WAV: load one channel (--channel) even if the file says it holds I/Q (SA metadata as
+    /// written by Save As / `sa gen --complex`, or an SDR recorder's `auxi` chunk).
     #[arg(long)]
     no_iq: bool,
     /// RAW sample rate in Hz (default: from the file name or the sidecar, else 8000).
@@ -724,6 +729,12 @@ struct RawArgs {
     /// SigMF archive (.sigmf): recording to read, 1-based (default: the first).
     #[arg(long, value_name = "K", default_value_t = 1)]
     recording: usize,
+    /// Aaronia `.aid`: also read the contiguous following part files (`…_part0001_…`,
+    /// `…_part0002_…`) as one signal; parts that do not continue without a gap are never
+    /// joined (the gap in µs is reported). `--raw-sr` replaces the rate derived from the
+    /// header timer.
+    #[arg(long)]
+    join_parts: bool,
     /// Read only this segment (`--start` / `--duration` of the commands that have them).
     #[arg(skip)]
     seg: SegArgs,
@@ -824,6 +835,11 @@ impl RawArgs {
         !self.forced_raw() && sa_io::sigmf::is_sigmf(file)
     }
 
+    /// `true` if `file` is an Aaronia `.aid` (by its block header) read natively.
+    fn is_aid(&self, file: &std::path::Path) -> bool {
+        !self.forced_raw() && sa_io::aid::is_aid(file)
+    }
+
     /// 0-based index of the SigMF archive recording.
     fn recording_index(&self) -> Result<usize> {
         if self.recording == 0 {
@@ -831,6 +847,50 @@ impl RawArgs {
         }
         Ok(self.recording - 1)
     }
+}
+
+/// Open the Aaronia `.aid` recording `file` (`--join-parts`, `--raw-sr`).
+fn open_aid(file: &std::path::Path, r: &RawArgs) -> Result<sa_io::AidFile> {
+    let o = sa_io::aid::AidOptions {
+        sample_rate: r.raw_sr,
+        ..Default::default()
+    };
+    sa_io::AidFile::open_with(file, r.join_parts, &o)
+        .with_context(|| format!("opening {}", file.display()))
+}
+
+/// Peak and RMS of I and Q of an `.aid` recording, read in blocks.
+fn aid_stats(f: &sa_io::AidFile) -> Result<Vec<(f32, f32)>> {
+    const BLOCK: u64 = 1 << 20;
+    let (mut peak, mut sum) = ([0f32; 2], [0f64; 2]);
+    let mut start = 0;
+    while start < f.frames() {
+        if let Samples::Complex(v) = f.read_range(start, BLOCK)? {
+            for z in v.iter() {
+                peak[0] = peak[0].max(z.re.abs());
+                peak[1] = peak[1].max(z.im.abs());
+                sum[0] += f64::from(z.re) * f64::from(z.re);
+                sum[1] += f64::from(z.im) * f64::from(z.im);
+            }
+        }
+        start += BLOCK;
+    }
+    let n = f.frames().max(1) as f64;
+    Ok((0..2)
+        .map(|i| (peak[i], (sum[i] / n).sqrt() as f32))
+        .collect())
+}
+
+/// The `Label: value` lines of an `.aid` recording's metadata.
+fn write_aid_rows(out: &mut impl Write, f: &sa_io::AidFile) -> Result<()> {
+    for (k, v) in f.info().rows() {
+        if k.is_empty() {
+            writeln!(out, "  {v}")?;
+        } else {
+            writeln!(out, "{k}: {v}")?;
+        }
+    }
+    Ok(())
 }
 
 /// Open the SigMF recording `file` (`--recording`).
@@ -1036,6 +1096,7 @@ fn run_command(cmd: Command, out: &mut impl Write) -> Result<()> {
         Command::CountFreqs(a) => fsk_cmd::run_count_freqs(&a, out),
         Command::FskParams(a) => fsk_cmd::run_fsk_params(&a, out),
         Command::Classify(a) => classify_cmd::run(&a, out),
+        Command::Batch(a) => batch_cmd::run(&a, out),
         Command::Multitone(a) => multitone_cmd::run(&a, out),
         Command::Bits(c) => fsk_cmd::run_bits(&c, out),
         Command::Ofdm(c) => ofdm_cmd::run(c, out),
@@ -2827,14 +2888,19 @@ fn open_wav(file: &std::path::Path) -> Result<WavFile> {
     })
 }
 
-/// A stereo WAV whose Signals Analyzer metadata says it holds I/Q.
+/// A stereo WAV that holds I/Q by its own account: Signals Analyzer metadata says so, or an
+/// SDR recorder's `auxi` chunk is there.
 fn wav_is_iq(w: &WavFile) -> bool {
     let f = w.format();
-    f.channels >= 2
-        && f.sa_meta
-            .as_deref()
-            .and_then(sa_core::DocMeta::parse)
-            .is_some_and(|m| m.is_iq())
+    f.channels >= 2 && (meta_says_iq(f) || f.auxi_says_iq())
+}
+
+/// Signals Analyzer's own metadata (`saOP` chunk) marks the file as I/Q.
+fn meta_says_iq(f: &sa_io::WavFormat) -> bool {
+    f.sa_meta
+        .as_deref()
+        .and_then(sa_core::DocMeta::parse)
+        .is_some_and(|m| m.is_iq())
 }
 
 /// Load a signal: RAW with --raw/--type, else WAV channel `channel` (or I/Q with --iq, or
@@ -2845,6 +2911,11 @@ fn load_signal(file: &PathBuf, r: &RawArgs, channel: u16) -> Result<sa_core::Sig
         // SigMF: `channel` is the channel of a multi-channel recording (0-based).
         let rec = open_sigmf(file, r)?;
         return read_sigmf(&rec, r, channel, file);
+    }
+    if r.is_aid(file) {
+        let f = open_aid(file, r)?;
+        let e = f.extent();
+        return Ok(f.read_segment_with_progress(r.segment(&e)?, go)?);
     }
     if r.is_raw(file) {
         let f = RawFile::open(file, raw_format(file, r)?)
@@ -3201,6 +3272,9 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
 /// sonogram) without the UI.
 fn preview(a: &PreviewArgs, out: &mut impl Write) -> Result<()> {
     // A SigMF archive: the recording of --recording.
+    if a.raw.is_aid(&a.file) {
+        return preview_aid(a, out);
+    }
     let probe = if a.raw.is_sigmf(&a.file) {
         sa_io::FileProbe::probe_sigmf(&a.file, a.raw.recording_index()?)
     } else {
@@ -3278,6 +3352,110 @@ fn preview(a: &PreviewArgs, out: &mut impl Write) -> Result<()> {
         } else {
             "real"
         }
+    )?;
+    writeln!(out, "Envelope peak: {:.6} ({})", pv.peak, dbfs(pv.peak))?;
+    if let Some((f, db)) = pv.strongest() {
+        writeln!(out, "Strongest line: {f:.1} Hz, {db:.1} dB (SA dB)")?;
+    }
+    writeln!(
+        out,
+        "Level (SA dB): floor {:.1} dB, top {:.1} dB",
+        pv.floor_db, pv.top_db
+    )?;
+    if let Some(o) = &a.output
+        && pv.cols > 0
+    {
+        let img = sa_render::render_columns_scaled(
+            &pv.sono,
+            &pv.peaks,
+            pv.bins,
+            &sa_render::LevelMap {
+                top_db: pv.top_db,
+                range_db: pv.range_db,
+                alc: false,
+            },
+            sa_render::Palette::Sa,
+            pv.level_k,
+        );
+        img.save_png(o)
+            .with_context(|| format!("writing {}", o.display()))?;
+        writeln!(
+            out,
+            "Wrote {}x{} preview to {}",
+            img.width,
+            img.height,
+            o.display()
+        )?;
+    }
+    Ok(())
+}
+
+/// `sa preview` of an Aaronia `.aid`: the same bounded strided read and quick sonogram, from
+/// the block layout.
+fn preview_aid(a: &PreviewArgs, out: &mut impl Write) -> Result<()> {
+    let probe = sa_io::FileProbe::probe(&a.file)
+        .with_context(|| format!("opening {}", a.file.display()))?;
+    writeln!(out, "File: {}", a.file.display())?;
+    writeln!(out, "Detected: {}", probe.format_line())?;
+    if let Some(n) = &probe.note {
+        writeln!(out, "Note: {n}")?;
+    }
+    for l in probe.express_lines() {
+        writeln!(out, "  {l}")?;
+    }
+    let f = open_aid(&a.file, &a.raw)?;
+    let rate = f.sample_rate();
+    // The probe above is the cheap one the Open file dialog uses; the full scan follows.
+    writeln!(
+        out,
+        "Scanned: {} Hz, {}",
+        rate,
+        f.info()
+            .rows()
+            .iter()
+            .find(|(k, _)| k == "Gaps")
+            .map_or("", |(_, v)| v.as_str())
+    )?;
+    if a.raw.raw_sr.is_some() {
+        writeln!(out, "Sample rate: {rate} Hz (--raw-sr)")?;
+    }
+    let plan = sa_io::ReadPlan {
+        columns: a.columns.max(1),
+        min_frames: a.fft.max(8),
+        budget_bytes: a.budget_mb.max(1) << 20,
+    };
+    let t0 = std::time::Instant::now();
+    let read = sa_io::aid::read_strided(&f, &plan, &|| false)
+        .with_context(|| format!("reading {}", a.file.display()))?;
+    let pv = sa_analysis::preview::compute(
+        &read.chunks,
+        read.total_frames,
+        read.whole,
+        rate,
+        &sa_analysis::preview::PreviewParams {
+            fft_size: a.fft.max(8),
+            ..Default::default()
+        },
+        &|| false,
+    )
+    .map_err(|_| anyhow::anyhow!("cancelled"))?;
+    writeln!(
+        out,
+        "Read: {} bytes in {} columns ({}), {} ms",
+        read.bytes_read,
+        pv.cols,
+        if read.whole {
+            "whole file"
+        } else {
+            "decimated"
+        },
+        t0.elapsed().as_millis()
+    )?;
+    writeln!(
+        out,
+        "Frames: {} ({:.3} s, complex I/Q)",
+        pv.total_frames,
+        pv.duration_secs()
     )?;
     writeln!(out, "Envelope peak: {:.6} ({})", pv.peak, dbfs(pv.peak))?;
     if let Some((f, db)) = pv.strongest() {
@@ -3430,6 +3608,7 @@ fn info(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
                 writeln!(out, "{k}: {v}")?;
             }
         }
+        sigmf_annotation_checks(out, &rec)?;
         let ext = rec.extension_lines();
         if !ext.is_empty() {
             writeln!(out, "Metadata:")?;
@@ -3442,6 +3621,23 @@ fn info(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
             let st = sigmf_channel_stats(&rec, c)?;
             print_component_stats(out, &format!("channel {}", c + 1), &st)?;
         }
+        return Ok(());
+    }
+    if a.raw.is_aid(&a.file) {
+        let f = open_aid(&a.file, &a.raw)?;
+        let i = f.info();
+        writeln!(out, "Format: Aaronia .aid, 24 bit I/Q")?;
+        writeln!(out, "Kind: complex (I/Q)")?;
+        writeln!(out, "File size: {} bytes", i.file_len)?;
+        for p in i.files.iter().filter(|_| i.files.len() > 1) {
+            writeln!(out, "  part file: {}", p.display())?;
+        }
+        writeln!(out, "Sample rate: {} Hz", i.sample_rate)?;
+        writeln!(out, "Samples: {}", i.frames)?;
+        writeln!(out, "Duration: {:.6} s", i.duration_secs())?;
+        write_aid_rows(out, &f)?;
+        writeln!(out, "Statistics:")?;
+        print_component_stats(out, "data", &aid_stats(&f)?)?;
         return Ok(());
     }
     if a.raw.is_raw(&a.file) {
@@ -3495,7 +3691,12 @@ fn info(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
     if iq && !a.raw.no_iq {
         writeln!(
             out,
-            "Kind: complex (I/Q, L = I, R = Q; from the file's metadata)"
+            "Kind: complex (I/Q, L = I, R = Q; from the file's {})",
+            if f.auxi_says_iq() && !meta_says_iq(f) {
+                "auxi chunk"
+            } else {
+                "metadata"
+            }
         )?;
     } else {
         writeln!(
@@ -3513,6 +3714,46 @@ fn info(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
     writeln!(out, "Frames: {}", f.frames)?;
     writeln!(out, "Duration: {:.6} s", f.duration_secs())?;
     writeln!(out, "Chunks: {}", f.chunks_summary())?;
+    if let Some(d) = &f.ds64 {
+        writeln!(
+            out,
+            "Container: RF64 (ds64 data size {} bytes{})",
+            d.data_size,
+            if f.sample_count_mismatch() {
+                format!(
+                    "; sampleCount {} ignored, {} frames from the data size",
+                    d.sample_count, f.frames
+                )
+            } else {
+                String::new()
+            }
+        )?;
+    } else if f.rf64 {
+        writeln!(out, "Container: RF64 (no usable ds64 chunk)")?;
+    }
+    if let Some(a) = &f.auxi {
+        if let Some(c) = a.center_hz {
+            writeln!(out, "Centre frequency (auxi): {}", sa_io::sigmf::hz_text(c))?;
+        }
+        if let Some(t) = &a.start_utc {
+            writeln!(out, "Date/time (auxi): {t}")?;
+        }
+        if let Some(m) = &a.radio_model {
+            writeln!(out, "Radio (auxi): {m}")?;
+        }
+        if let Some(r) = a.recorder() {
+            writeln!(out, "Recorder (auxi): {r}")?;
+        }
+        if let Some(sr) = a.sample_rate
+            && (sr - f64::from(f.sample_rate)).abs() > 0.5
+        {
+            writeln!(
+                out,
+                "Warning: auxi sample rate {sr} Hz differs from the fmt chunk; using {} Hz",
+                f.sample_rate
+            )?;
+        }
+    }
     if f.truncated {
         writeln!(out, "Warning: data chunk is truncated")?;
     }
@@ -3532,6 +3773,78 @@ fn info(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
+/// Most annotations of a SigMF file whose in-band power `sa info` measures.
+const MAX_ANNOTATION_CHECKS: usize = 50;
+
+/// `sa info` of a SigMF file: for each annotation (F-11) the band as drawn on the plots
+/// (relative to the centre, width) and a plain sanity check: the mean power inside the band
+/// against the mean power of the neighbouring bands of the same width, from an averaged
+/// spectrum of the annotated time span of channel 1 (at most its first 2^20 samples). Only for
+/// annotations with both frequency edges; at most [`MAX_ANNOTATION_CHECKS`].
+fn sigmf_annotation_checks(out: &mut impl Write, rec: &sa_io::sigmf::Recording) -> Result<()> {
+    let set = rec.annotation_set(None);
+    if set.is_empty() && set.dropped == 0 {
+        return Ok(());
+    }
+    let sr = rec.meta.sample_rate;
+    writeln!(out, "Annotation bands (relative to the centre):")?;
+    for a in set.items().iter().take(MAX_ANNOTATION_CHECKS) {
+        let mut line = format!("  Annotation {}:", a.number);
+        let (Some(lo), Some(hi)) = (a.f_lo, a.f_hi) else {
+            line.push_str(" no frequency band (not checked)");
+            writeln!(out, "{line}")?;
+            continue;
+        };
+        line.push_str(&format!(
+            " {lo} … {hi} Hz, width {} Hz, {:.6} … {:.6} s",
+            hi - lo,
+            a.t0,
+            a.t1
+        ));
+        let start = (a.t0 * sr).round().max(0.0) as u64;
+        let len = ((a.t1 - a.t0) * sr).round().max(0.0) as u64;
+        let len = len.min(sa_analysis::annotations::CONTRAST_MAX_SAMPLES as u64);
+        if len < 64 {
+            line.push_str("; in-band power not measured (the span has fewer than 64 samples)");
+            writeln!(out, "{line}")?;
+            continue;
+        }
+        let read =
+            rec.read_segment_with_progress(0, Some(sa_io::Segment::new(start, len)), &mut |_| {
+                std::ops::ControlFlow::Continue(())
+            });
+        match read {
+            Err(e) => line.push_str(&format!("; in-band power not measured (reading the samples failed: {e})")),
+            Ok(s) => match sa_analysis::annotations::band_contrast(&s.samples, sr, (0, s.info.len), (lo, hi)) {
+                Some(c) => line.push_str(&format!(
+                    "; in-band {:+.1} dB vs outside ({:.1} dB in the band, {:.1} dB around it)",
+                    c.contrast_db(),
+                    c.inside_db,
+                    c.outside_db
+                )),
+                None => line.push_str(
+                    "; in-band power not measured (the band is outside the spectrum or covers all of it)",
+                ),
+            },
+        }
+        writeln!(out, "{line}")?;
+    }
+    if set.len() > MAX_ANNOTATION_CHECKS {
+        writeln!(out, "  … {} more", set.len() - MAX_ANNOTATION_CHECKS)?;
+    }
+    if set.dropped > 0 {
+        writeln!(
+            out,
+            "  {} annotation(s) start after the last sample or end before the first: not listed",
+            set.dropped
+        )?;
+    }
+    for n in &set.notes {
+        writeln!(out, "  Note: {n}")?;
+    }
+    Ok(())
+}
+
 /// `sa info --start / --duration` (U-7): the format, where the segment is, and the
 /// statistics of the segment only (read straight from its position in the file).
 fn info_segment(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
@@ -3547,6 +3860,15 @@ fn info_segment(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
             parts.push((format!("channel {}", c + 1), s.samples));
         }
         (format!("SigMF {}", rec.meta.datatype), rec.extent(), parts)
+    } else if raw.is_aid(&a.file) {
+        let f = open_aid(&a.file, &raw)?;
+        let e = f.extent();
+        let s = f.read_segment_with_progress(raw.segment(&e)?, go)?;
+        (
+            "Aaronia .aid, 24 bit I/Q".to_string(),
+            e,
+            vec![("data".into(), s.samples)],
+        )
     } else if raw.is_raw(&a.file) {
         let fmt = raw_format(&a.file, &raw)?;
         let f =

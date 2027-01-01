@@ -1462,7 +1462,7 @@ impl WaveView {
         let v = self.view?;
         let page = v.spp * self.visible_px;
         let whole = v.x0 <= 0.0 && v.x0 + page >= self.len as f64;
-        (!whole && self.sr > 0.0).then(|| (v.x0 / self.sr, (v.x0 + page) / self.sr))
+        (!whole && self.sr > 0.0).then_some((v.x0 / self.sr, (v.x0 + page) / self.sr))
     }
 
     /// Open showing `(t0, t1)` seconds (a derived window, U-4); clamped to the signal.
@@ -3718,7 +3718,6 @@ mod tests {
         for _ in 0..3 {
             h.frame(Vec::new(), &mut f);
         }
-        drop(f);
         let r = w.last_canvas;
         let x_at = |i: f64| r.left() + (i * f64::from(r.width()) / 8000.0) as f32;
         let at = Pos2::new(x_at(2000.0), r.center().y);
@@ -3727,7 +3726,6 @@ mod tests {
         };
         h.click(at, PointerButton::Secondary, &mut f);
         h.frame(Vec::new(), &mut f);
-        drop(f);
         assert_eq!(w.locked, Some(2000));
         assert!(
             !egui::Popup::is_any_open(&h.ctx),
@@ -3761,7 +3759,6 @@ mod tests {
             &mut f,
         );
         h.frame(Vec::new(), &mut f);
-        drop(f);
         let (a, b) = sel.time.unwrap();
         assert_eq!(a, 2000, "locked marker kept");
         assert!(b.abs_diff(7000) <= 20, "other marker moved: {b}");
@@ -3782,7 +3779,6 @@ mod tests {
         for _ in 0..3 {
             h.frame(Vec::new(), &mut f);
         }
-        drop(f);
         (w, s, sel, h)
     }
 
@@ -3813,7 +3809,6 @@ mod tests {
         for _ in 0..30 {
             h.frame(Vec::new(), &mut f);
         }
-        drop(f);
         let moved = w.view.unwrap().x0 - x0;
         assert!(moved > 100.0, "panned: {moved}");
         let (a, b) = sel.time.unwrap();
@@ -3837,7 +3832,6 @@ mod tests {
             &mut f,
         );
         h.frame(Vec::new(), &mut f);
-        drop(f);
         let x1 = w.view.unwrap().x0;
         let mut f = |ui: &mut egui::Ui| {
             let _ = w.ui(ui, &mut sel, &s);
@@ -3846,7 +3840,6 @@ mod tests {
         for _ in 0..30 {
             h.frame(Vec::new(), &mut f);
         }
-        drop(f);
         assert_eq!(w.locked, Some(a0));
         let moved = w.view.unwrap().x0 - x1;
         let (a, b) = sel.time.unwrap();
@@ -3865,7 +3858,6 @@ mod tests {
         for _ in 0..30 {
             h.frame(Vec::new(), &mut f);
         }
-        drop(f);
         assert_eq!(sel, before, "off: markers keep their samples");
     }
 
@@ -3888,7 +3880,6 @@ mod tests {
         );
         h.frame(Vec::new(), &mut f);
         // Zoom (◀▶ button, half the samples per pixel): the markers stay.
-        drop(f);
         assert_eq!(w.locked, Some(20_000));
         // Scroll far right (the scroll bar would do the same): the locked marker leaves.
         let c = r.center();
@@ -3899,7 +3890,6 @@ mod tests {
         for _ in 0..40 {
             h.frame(Vec::new(), &mut f);
         }
-        drop(f);
         let v = w.view.unwrap();
         assert!(v.x0 > 20_000.0, "locked marker off screen: {}", v.x0);
         assert_eq!(sel.time.unwrap().0, 20_000);
@@ -3916,7 +3906,6 @@ mod tests {
             &mut f,
         );
         h.frame(Vec::new(), &mut f);
-        drop(f);
         assert_eq!(w.locked, None, "unlocked");
         assert!(!egui::Popup::is_any_open(&h.ctx), "no popup");
         let want = v.x0 + frac * page;
@@ -3938,7 +3927,6 @@ mod tests {
             let _ = w.ui(ui, &mut sel, &s);
         };
         h.frame(Vec::new(), &mut f);
-        drop(f);
         assert_eq!(sel, before);
     }
 
@@ -4019,7 +4007,6 @@ mod tests {
         for _ in 0..3 {
             h.frame(Vec::new(), &mut f);
         }
-        drop(f);
         let r = w.last_canvas;
         let x_at = |i: f64| r.left() + (i * f64::from(r.width()) / 8000.0) as f32;
         let y = r.center().y;
@@ -4057,7 +4044,6 @@ mod tests {
         // Lock the left marker (right click on its line): NotAllowed on its triangle, the
         // other one's triangle still resizes.
         h.click(Pos2::new(x_at(2000.0), y), PointerButton::Secondary, &mut f);
-        drop(f);
         assert_eq!(w.locked, Some(2000));
         let mut f = |ui: &mut egui::Ui| {
             let _ = w.ui(ui, &mut sel, &s);
@@ -4096,7 +4082,6 @@ mod tests {
             during.push(h.cursor);
         }
         h.frame(vec![btn(p0 + egui::vec2(-160.0, 0.0), false)], &mut f);
-        drop(f);
         assert!(
             during[1..]
                 .iter()
@@ -4168,7 +4153,6 @@ mod tests {
             &mut f,
         );
         h.frame(Vec::new(), &mut f);
-        drop(f);
         assert!(
             during[1..].iter().all(|c| *c == CursorIcon::Grabbing),
             "{during:?}"
@@ -4191,7 +4175,6 @@ mod tests {
         for _ in 0..40 {
             h.frame(Vec::new(), &mut f);
         }
-        drop(f);
         assert_eq!(w.locked, Some(a));
         assert!(w.view.unwrap().x0 > a as f64, "locked marker off screen");
         let mut f = |ui: &mut egui::Ui| {
@@ -4214,7 +4197,6 @@ mod tests {
         h.frame(Vec::new(), &mut f);
         assert!(egui::Popup::is_any_open(&h.ctx), "popup open");
         let c = at(&mut h, &mut f, q + Vec2::new(20.0, 8.0));
-        drop(f);
         assert_ne!(c, CursorIcon::Crosshair, "the popup is on top");
     }
     // ------------------------------------------------------------------ U-21 scales
@@ -4286,7 +4268,6 @@ mod tests {
         };
         h.frame(vec![egui::Event::PointerMoved(p)], &mut f);
         h.frame(Vec::new(), &mut f);
-        drop(f);
         let parts: Vec<&str> = w.readout.split("   ").collect();
         assert!(parts.len() >= 2, "read-out {}", w.readout);
         let ccf = parts
@@ -4687,7 +4668,6 @@ mod tests {
         };
         h.click(at(a3), PointerButton::Secondary, &mut f);
         h.frame(Vec::new(), &mut f);
-        drop(f);
         assert_eq!(w.locked, Some(a3));
         assert!(!egui::Popup::is_any_open(&h.ctx), "no popup");
         assert_eq!(
@@ -4717,7 +4697,6 @@ mod tests {
         for _ in 0..20 {
             h.frame(Vec::new(), &mut f);
         }
-        drop(f);
         assert!(w.view.unwrap().x0 > x0 + 100.0, "panned from the scale");
         for p in [
             Pos2::new(r.center().x, ya),
@@ -4734,7 +4713,6 @@ mod tests {
             h.click(p, PointerButton::Primary, &mut f);
             h.frame(Vec::new(), &mut f);
             h.frame(Vec::new(), &mut f);
-            drop(f);
             assert_eq!(
                 w.time_span(),
                 None,
@@ -4904,7 +4882,6 @@ mod tests {
             }
             h.frame(vec![btn(p1, false, mods)], &mut f);
             h.frame(Vec::new(), &mut f);
-            drop(f);
             let (a, b) = sel.time.unwrap();
             assert_eq!(a, 0, "lag 0 stays");
             if shift {
@@ -4989,7 +4966,6 @@ mod tests {
             let _ = w.ui(ui, &mut sel, &s);
         };
         h.frame(Vec::new(), &mut f);
-        drop(f);
         assert!(!w.has_refined(&sel), "new CCF: refinements dropped");
         assert_eq!(sel.time, Some((4000, 4853)));
         assert_eq!(w.marker_dt(&sel), Some(853.0 / 8000.0));
@@ -5013,7 +4989,6 @@ mod tests {
         };
         h.click(b.center(), PointerButton::Primary, &mut f);
         h.frame(Vec::new(), &mut f);
-        drop(f);
         assert_eq!(sel.time, Some((0, 853)));
         assert!(w.has_refined(&sel));
     }

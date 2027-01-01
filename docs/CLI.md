@@ -29,6 +29,7 @@ command has its input. All input signals are synthetic and made with `sa gen`.
 * [OFDM](#ofdm)
 * [Multitone grid](#multitone-grid)
 * [Auto-classifier](#auto-classifier)
+* [Batch](#batch)
 * [CSV and JSON output](#csv-and-json-output)
 * [Sessions](#sessions)
 
@@ -40,6 +41,7 @@ command has its input. All input signals are synthetic and made with `sa gen`.
 | `--f LO:HI` | H markers: the frequency band in Hz |
 | `--channel N` | WAV channel to load (0 = L) |
 | `--iq` | Load a stereo WAV as I/Q (RAW: interleaved I/Q) |
+| `--no-iq` | Load a stereo WAV as plain channels even if the file says it holds I/Q (Signals Analyzer metadata, or an SDR recorder's `auxi` chunk, which make it I/Q by default) |
 | `--raw` | Read the file as headerless samples (SA's "Use options"); implied by `--type` and by a raw extension |
 | `--type T` | RAW sample type: `u8 i8 i16 u16 i24 i32 u32 f32 f64`, or the I/Q types `cf32 cf64 cs16 cs8 cu8` (imply `--iq`) |
 | `--raw-sr HZ` | RAW sample rate (default: from the file name or the sidecar, else 8000) |
@@ -108,11 +110,48 @@ sa info set.sigmf --recording 2   # the second recording of an archive
 sa info multi.sigmf-meta --channel 1   # channel 2 of a multi-channel recording (0-based)
 ```
 
+`sa info` of a SigMF file lists the annotations and, for each with both frequency edges, its band
+relative to the centre, the width and a sanity check: the mean power in the band against the mean
+power of the neighbouring bands of the same width (`in-band +10.0 dB vs outside`, from an averaged
+spectrum of the annotated time span of channel 1, at most its first 2^20 samples; at most 50
+annotations). The application draws the annotations on the sonogram and the Spectrum
+(`signals-analyzer --no-annotations` hides them).
+
 All SigMF datatypes are read (`cf64 cf32 ci32 ci16 ci8 cu32 cu16 cu8` and the real `r…`
 types, `_le` / `_be`); integers are scaled to ±1, unsigned types are offset binary. Invalid
 metadata (no `core:datatype` or `core:sample_rate`, an unknown datatype, a data size that is
 not a whole number of samples) stops with a message saying what is wrong. Data options
 (`--type`, `--raw`…) read a `.sigmf-data` as plain RAW instead.
+
+## Aaronia `.aid`
+
+Aaronia RTSA / Spectran `.aid` I/Q recordings are read natively by every command that takes
+a file (detected by the block header, not the extension). **The format is unofficial**: the
+layout was reverse-engineered, `sa info` prints "Recorder: Aaronia .aid (reverse-engineered
+layout)".
+
+```sh
+sa info 2020.01.02-03.04.05-AA.BB.CC.DD.EE.FF-1_part0000_0.00s.aid   # rate, centre, gaps, part 1 of 3, statistics
+sa info rec_part0000_0.00s.aid --join-parts   # parts 0000, 0001, … as one signal (while contiguous)
+sa info rec_part0000_0.00s.aid --raw-sr 10240000   # the rate is derived, not stored: override it
+sa preview rec_part0001_0.03s.aid -o p.png
+sa sonogram rec_part0000_0.00s.aid --join-parts --fft 4096 -o s.png
+```
+
+* Samples: 24-bit I/Q, full scale ±1.0 (as 24-bit WAV); 1011 complex samples per block.
+* Centre frequency from the header. Sample rate: derived from the header timer (whole file,
+  then snapped to the coarsest 1 MHz / 100 kHz / 10 kHz / 1 kHz value within
+  `max(100 ppm, 2 µs / span)`); `--raw-sr` wins. A file with fewer than two blocks is read at
+  10 MHz and says "assumed".
+* Gaps: a block counter / sample counter jump of up to 10 000 blocks is filled with zeros;
+  `info` prints `N gaps` and the first positions. Larger jumps, a repeated or backwards
+  counter, or more than 10 000 invalid blocks in a row stop decoding with a note. A partial
+  last block is ignored.
+* Parts: the start time (local time, zone unknown), part number and offset come from the
+  file name; `info` checks that the neighbouring parts continue without a gap (timer of the
+  next part = last timer + one block) and names the gap in µs if not. `--join-parts` joins
+  the contiguous following parts and stops, saying why, at the first that does not continue.
+* `--raw` / `--type` read the file as plain data (i32 I/Q, headers included).
 
 ## Generator
 
@@ -639,6 +678,60 @@ marked `(auto)`),
 `--json`, and the usual input options (`--iq`, `--raw`, `--type`, `--start` / `--duration`…). Exit code 1 only on failure (unreadable file,
 fewer than 256 samples, a `--t` that is empty or lies entirely past the end of the file, all
 samples non-finite); "Unknown" is a result.
+
+## Batch
+
+`sa batch PATH...` (not in SA) runs one read-only operation over many recordings and prints one
+row per file: for folders of WAV, SigMF and `.aid` files. A directory contributes its files
+with a known extension (`.wav`, `.sigmf-meta`, `.sigmf`, `.aid`; with a data option such as
+`--type cf32` or `--raw` also `.raw .iq .cf32 .cs16 .cs8 .cu8 .bin …`), sorted by path;
+`--recursive` (`-r`) descends, `--ext wav,aid` replaces the list. Files named on the command
+line are always used. Of a SigMF pair only the `.sigmf-meta` is a row. `._name` files
+(macOS) are skipped. Source files are never modified.
+
+```sh
+sa batch recordings/                          # table: one line per .wav / .sigmf-meta / .aid
+sa batch recordings/ -r --ext wav,aid --format csv -o files.csv
+sa batch wefax/ --op classify --format csv -o classes.csv -j 2
+sa batch day1.cf32 day2.cf32 --type cf32 --raw-sr 48000 --format json
+```
+
+`--op info` (default) reads headers only, never the samples, so multi-GB files are cheap.
+Columns: `file, format, kind (real|complex), channels` (WAV only; empty for other formats)`,
+sample_rate_hz, centre_hz` (empty if unknown)`,
+samples, duration_s, size_bytes` (of the file holding the samples)`, start_utc` (empty if
+unknown; WAV `auxi`, SigMF capture)`, error`.
+A stereo WAV with nothing saying I/Q (no `auxi`, no SA metadata) is read as `real` (left channel
+only) unless you pass `--iq`; `batch` then prints a note on stderr. A raw file without a rate in
+its name is read at 8000 Hz unless `--raw-sr` is given.
+
+`--op classify` adds `class, confidence, br_baud, carrier_hz, n_ary` (empty when the class has
+no such parameter) before `error`, as `sa classify` computes them (`--t`, `--f`,
+`--max-segment`, `--channel` as there; `--max-segment` is checked only for classify). To keep
+memory bounded only the first part of each file is read: `--duration` seconds from `--start`
+if given (then as in `sa classify`: your choice, no cap), else twice `--max-segment`
+(at least 60 s) but never more than what decodes into 600 MB at the file's rate (a 20 MS/s
+`cf32` file: 3.75 s). The classifier then picks its most active stretch of that. If classify
+fails, the info columns stay in the row and only `error` is filled.
+
+Formats: `--format table` (aligned columns, numbers right-aligned), `csv` (RFC 4180, LF),
+`json` (array of objects, missing values are `null`). `-o FILE` writes there instead of
+stdout. `--jobs N` (`-j`) processes N files at once (default 1); rows keep the sorted order. Memory grows with N: `classify` holds up to about
+600 MB of decoded samples per file at a time.
+`sample_rate_hz` is the exact rate a file is loaded with (a WAV with a fractional rate shows it
+where `sa info` prints the integer `fmt` rate).
+All the input options (`--iq`, `--raw`, `--type`, `--raw-sr`, `--recording`, `--join-parts`…)
+apply to every file. Without `--join-parts` every `.aid` part is a row; with it a part that is really joined to an
+earlier part of the batch is not a row of its own.
+
+Table column widths count characters, not display width (wide CJK text may misalign); non-UTF-8
+path bytes are shown lossy. A directory that cannot be read is an error row too. `-o FILE` is
+written before the non-zero exit. With `--join-parts` every `.aid` of the batch is opened to see
+which parts really join (a part that does not join stays a row).
+
+A file that cannot be read gets an empty row with its message in `error`; the batch goes on.
+`N files, M failed` is printed to stderr and the exit status is 1 if M > 0. `--fail-fast`
+stops after the first failed file.
 
 ## CSV and JSON output
 

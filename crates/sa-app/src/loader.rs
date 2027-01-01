@@ -44,6 +44,13 @@ pub enum LoadSource {
     /// A SigMF recording (F-11): recording `recording` of an archive (0 for a pair), channel
     /// `channel` (0-based).
     Sigmf { recording: usize, channel: u16 },
+    /// An Aaronia `.aid` recording (F-9; unofficial layout): `join_parts` reads the
+    /// contiguous following part files as one signal, `sample_rate` replaces the rate derived
+    /// from the header timer.
+    Aid {
+        join_parts: bool,
+        sample_rate: Option<f64>,
+    },
 }
 
 /// Whether a file opens whole or as a segment (U-7).
@@ -214,6 +221,9 @@ pub enum JobResult {
     /// Documents recomputed for Undo / Redo / Reopen / a session (X-3, E-5), parents first.
     Reopened {
         docs: Vec<(DocId, Signal, Overview)>,
+        /// Annotations (F-11) of the recomputed documents that are SigMF files; the other
+        /// documents get theirs from their parent.
+        annotations: std::collections::HashMap<DocId, std::sync::Arc<sa_core::AnnotationSet>>,
         failed: Vec<(DocId, String)>,
         /// The documents asked for (failures of other ids are ancestors).
         wanted: Vec<DocId>,
@@ -271,6 +281,7 @@ pub fn run_reopen(input: ReopenInput, ctx: &JobContext) -> JobBody {
     let cancelled = |input: &ReopenInput| -> JobBody {
         Ok(Ok(JobResult::Reopened {
             docs: Vec::new(),
+            annotations: Default::default(),
             failed: input
                 .wanted
                 .iter()
@@ -291,9 +302,13 @@ pub fn run_reopen(input: ReopenInput, ctx: &JobContext) -> JobBody {
         return cancelled(&input);
     };
     let mut docs = Vec::with_capacity(out.nodes.len());
+    let mut annotations = std::collections::HashMap::new();
     for n in out.nodes {
         if ctx.is_cancelled() {
             return cancelled(&input);
+        }
+        if let Some(set) = reopen_annotations(&input, n.id) {
+            annotations.insert(DocId(n.id), set);
         }
         let ov = overview::compute(
             &n.signal.samples,
@@ -304,6 +319,7 @@ pub fn run_reopen(input: ReopenInput, ctx: &JobContext) -> JobBody {
     }
     Ok(Ok(JobResult::Reopened {
         docs,
+        annotations,
         failed: out
             .failed
             .into_iter()
@@ -312,6 +328,34 @@ pub fn run_reopen(input: ReopenInput, ctx: &JobContext) -> JobBody {
         wanted: input.wanted,
         purpose: input.purpose,
     }))
+}
+
+/// The annotations (F-11) of node `id` when it is a SigMF file (or a segment of one) read from
+/// a source: placed on the document's axes from the file's metadata (only the metadata is
+/// read). `None` for every other node: results of operations get theirs from the parent.
+fn reopen_annotations(
+    input: &ReopenInput,
+    id: u64,
+) -> Option<std::sync::Arc<sa_core::AnnotationSet>> {
+    let node = input.nodes.iter().find(|n| n.id == id)?;
+    let sa_session::Recipe::Open { source, .. } = &node.recipe else {
+        return None;
+    };
+    let src = input.sources.get(*source)?;
+    let sa_session::OpenSpec::Sigmf { recording, .. } = &src.open else {
+        return None;
+    };
+    let path = match input.choices.get(*source)? {
+        sa_session::SourceChoice::Use(p) => p,
+        sa_session::SourceChoice::Skip => return None,
+    };
+    let rec = sa_io::sigmf::Recording::open(path, *recording).ok()?;
+    let set = rec.annotation_set(src.segment);
+    if set.is_empty() {
+        None
+    } else {
+        Some(std::sync::Arc::new(set))
+    }
 }
 
 /// File ▸ Open Session…: read the session and check its sources' fingerprints (reads ≤ 2 MiB
@@ -367,6 +411,9 @@ pub struct Loaded {
     pub source: Option<SourceSpec>,
     /// Insert under this (previously allocated) id: Redo, Reopen, session restore.
     pub reuse_id: Option<DocId>,
+    /// Annotations of the file (SigMF) placed on the document's axes (F-11); results of
+    /// operations get theirs from the parent in `add_document`.
+    pub annotations: Option<std::sync::Arc<sa_core::AnnotationSet>>,
 }
 
 /// A source file and how it was opened (E-5).
@@ -398,6 +445,18 @@ pub fn probe(path: PathBuf, force_raw: bool, opts: LoadOptions, ctx: &JobContext
             LoadSource::Sigmf {
                 recording: 0,
                 channel: 0,
+            },
+            opts,
+            ctx,
+        );
+    }
+    // An Aaronia .aid is recognised by its block header, whatever the extension.
+    if !force_raw && sa_io::aid::is_aid(&path) {
+        return load_with(
+            path,
+            LoadSource::Aid {
+                join_parts: false,
+                sample_rate: None,
             },
             opts,
             ctx,
@@ -464,6 +523,13 @@ pub fn open_spec(source: LoadSource) -> sa_session::OpenSpec {
         LoadSource::Sigmf { recording, channel } => {
             sa_session::OpenSpec::Sigmf { recording, channel }
         }
+        LoadSource::Aid {
+            join_parts,
+            sample_rate,
+        } => sa_session::OpenSpec::Aid {
+            join_parts,
+            sample_rate,
+        },
     }
 }
 
@@ -583,10 +649,11 @@ pub fn load_with(
             ControlFlow::Continue(())
         }
     };
+    let mut annotations = None;
     let res = match source {
         LoadSource::Wav(sel) => WavFile::open(&path).and_then(|w| {
             let f = w.format();
-            let details = vec![
+            let mut details = vec![
                 (
                     "Codec".to_string(),
                     format!("{} (format tag 0x{:04X})", f.codec, f.raw_format_tag),
@@ -595,18 +662,35 @@ pub fn load_with(
                 ("Bits per sample".into(), f.bits_per_sample.to_string()),
                 ("Chunks".into(), f.chunks_summary()),
             ];
+            // SDR recordings (F-9): the `auxi` chunk's centre frequency, time and recorder.
+            if f.rf64 {
+                details.push(("Container".into(), "RF64".into()));
+            }
+            if let Some(c) = f.center_hz() {
+                details.push(("Centre frequency".into(), sa_io::sigmf::hz_text(c)));
+            }
+            if let Some(t) = f.start_utc() {
+                details.push(("Date/time".into(), t.to_string()));
+            }
+            if let Some(a) = &f.auxi {
+                if let Some(m) = &a.radio_model {
+                    details.push(("Radio".into(), m.clone()));
+                }
+                if let Some(r) = a.recorder() {
+                    details.push(("Recorder".into(), r));
+                }
+            }
             let sig = w.read_segment_with_progress(sel, segment, &mut progress)?;
             let sel_json = match sel {
                 ChannelSelection::Single(c) => json!({"channel": c}),
                 ChannelSelection::Iq { i, q } => json!({"iq": [i, q]}),
             };
+            let mut open_params = json!({"path": path, "selection": sel_json});
+            if let (Some(c), Some(o)) = (f.center_hz(), open_params.as_object_mut()) {
+                o.insert("frequency".into(), json!(c));
+            }
             let meta = f.sa_meta.clone();
-            Ok((
-                sig,
-                OpRecord::new("open_wav", json!({"path": path, "selection": sel_json})),
-                details,
-                meta,
-            ))
+            Ok((sig, OpRecord::new("open_wav", open_params), details, meta))
         }),
         LoadSource::Raw(fmt) => RawFile::open(&path, fmt).and_then(|r| {
             let mut details = vec![("File size".to_string(), format!("{} bytes", r.file_len()))];
@@ -644,8 +728,14 @@ pub fn load_with(
         }),
         LoadSource::Sigmf { recording, channel } => sa_io::sigmf::Recording::open(&path, recording)
             .and_then(|r| {
-                let details = sigmf_details(&r, channel);
+                let mut details = sigmf_details(&r, channel);
                 let sig = r.read_segment_with_progress(channel, segment, &mut progress)?;
+                let set = r.annotation_set(segment);
+                // Remarks about the annotations (swapped edges, no centre, real data).
+                details.extend(set.notes.iter().map(|n| ("Note".to_string(), n.clone())));
+                if !set.is_empty() {
+                    annotations = Some(std::sync::Arc::new(set));
+                }
                 let op = OpRecord::new(
                     "open_sigmf",
                     json!({
@@ -659,6 +749,35 @@ pub fn load_with(
                 );
                 Ok((sig, op, details, r.meta.sa_meta.clone()))
             }),
+        LoadSource::Aid {
+            join_parts,
+            sample_rate,
+        } => {
+            let o = sa_io::aid::AidOptions {
+                sample_rate,
+                ..Default::default()
+            };
+            sa_io::aid::AidFile::open_cancellable(&path, join_parts, &o, &|| ctx.is_cancelled())
+                .and_then(|a| {
+                    let i = a.info();
+                    // Sample rate and samples are rows of the info panel already.
+                    let mut details =
+                        vec![("File size".to_string(), format!("{} bytes", i.file_len))];
+                    details.extend(i.rows());
+                    let sig = a.read_segment_with_progress(segment, &mut progress)?;
+                    let op = OpRecord::new(
+                        "open_aid",
+                        json!({
+                            "path": path,
+                            "join_parts": join_parts,
+                            "sample_rate": i.sample_rate,
+                            "sample_rate_source": i.rate_source.describe(),
+                            "frequency": i.center_hz,
+                        }),
+                    );
+                    Ok((sig, op, details, None))
+                })
+        }
     };
     let (mut signal, mut op, mut details, meta) = match res {
         Ok(v) => v,
@@ -730,7 +849,7 @@ pub fn load_with(
         params.hz_scale = false;
     }
     // A SigMF recording's RF centre (captures[0] core:frequency) follows the document.
-    if op.name == "open_sigmf"
+    if matches!(op.name.as_str(), "open_sigmf" | "open_wav" | "open_aid")
         && let Some(f) = op.params.get("frequency").and_then(|f| f.as_f64())
     {
         params.rf_centre = Some(f);
@@ -747,6 +866,7 @@ pub fn load_with(
         recipe: None,
         source: Some(spec),
         reuse_id: None,
+        annotations,
     }))))
 }
 
@@ -852,6 +972,7 @@ pub fn run_op(op: Operation, input: OpInput, ctx: &JobContext) -> JobBody {
         }),
         source: None,
         reuse_id: None,
+        annotations: None,
     }))))
 }
 
@@ -1267,6 +1388,7 @@ pub fn run_demo(kind: DemoKind, ctx: &JobContext) -> JobBody {
         }),
         source: None,
         reuse_id: None,
+        annotations: None,
     }))))
 }
 
@@ -1410,6 +1532,7 @@ pub fn run_isd_output(
         }),
         source: None,
         reuse_id: None,
+        annotations: None,
     }))))
 }
 
@@ -1621,6 +1744,7 @@ pub fn run_generate(spec: sa_gen::GenSpec, target: GenTarget, ctx: &JobContext) 
                 }),
                 source: None,
                 reuse_id: None,
+                annotations: None,
             }))))
         }
         GenTarget::Save { path, format } => {
@@ -2149,6 +2273,57 @@ mod tests {
             }
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F-9: an Aaronia `.aid` opens straight from `probe` (no dialog): complex signal at the
+    /// rate of the header timer, centre frequency, the unofficial-layout Recorder row, a
+    /// session spec; the joined parts and the rate override reach the signal.
+    #[test]
+    fn aid_opens_directly() {
+        let p0 = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../sa-io/tests/data/aaronia_part0000.aid"
+        ));
+        let p = p0.clone();
+        let h = sa_jobs::spawn("probe", move |ctx| {
+            probe(p, false, LoadOptions::default(), ctx)
+        });
+        let Some(sa_jobs::JobOutcome::Done(Ok(JobResult::Loaded(l)))) = h.join() else {
+            panic!("an .aid must load without a dialog");
+        };
+        assert_eq!(l.signal.info.sample_rate, 10e6);
+        assert_eq!(l.signal.samples.len(), 24 * 1011);
+        assert!(l.signal.samples.as_complex().is_some());
+        assert_eq!(l.params.rf_centre, Some(789_884_542.0));
+        let row = |k: &str| {
+            l.details
+                .iter()
+                .find(|(a, _)| a == k)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(
+            row("Recorder").as_deref(),
+            Some("Aaronia .aid (reverse-engineered layout)")
+        );
+        assert!(row("Gaps").is_some_and(|g| g == "0 gaps"));
+        assert!(row("Part").is_some_and(|g| g.contains("part 1 of 2")));
+        assert_eq!(
+            l.source.unwrap().open,
+            sa_session::OpenSpec::Aid {
+                join_parts: false,
+                sample_rate: None
+            }
+        );
+        let src = LoadSource::Aid {
+            join_parts: true,
+            sample_rate: Some(8e6),
+        };
+        let h = sa_jobs::spawn("load", move |ctx| load(p0, src, ctx));
+        let Some(sa_jobs::JobOutcome::Done(Ok(JobResult::Loaded(l)))) = h.join() else {
+            panic!("joined load failed");
+        };
+        assert_eq!(l.signal.samples.len(), 48 * 1011);
+        assert_eq!(l.signal.info.sample_rate, 8e6);
     }
 
     /// Round 2 (minor 2): 50 Save As / open cycles keep the metadata the same size and the

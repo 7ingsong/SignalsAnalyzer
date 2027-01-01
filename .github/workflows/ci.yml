@@ -114,3 +114,6 @@ jobs:
           SLOW_ONLY: ${{ matrix.only }}
           SLOW_SKIP: ${{ matrix.skip }}
         run: scripts/test.sh slow
+      # The 200 ms cancel limit (G-6) applies to release builds only.
+      - name: Cancel latency (release)
+        run: cargo test --release -p sa-dsp --test m2_cancel
