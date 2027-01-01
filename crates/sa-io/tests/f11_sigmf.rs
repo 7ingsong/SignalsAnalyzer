@@ -1314,8 +1314,9 @@ fn annotation_edge_values() {
             .count(),
         50
     );
-    // Negative / fractional positions are errors.
-    for bad in [json!(-1), json!(0.5), json!("3")] {
+    // Negative / fractional / non-numeric annotation positions no longer fail the file
+    // (F-11): they are repaired or the annotation is dropped, with a note. (Before: errors.)
+    for (bad, kept) in [(json!(-1), true), (json!(0.5), true), (json!("3"), false)] {
         let m = write_pair(
             &d,
             "neg",
@@ -1328,7 +1329,13 @@ fn annotation_edge_values() {
             ),
             &[0u8; 8],
         );
-        assert!(Recording::open(&m, 0).is_err(), "{bad}");
+        let r = Recording::open(&m, 0).unwrap_or_else(|e| panic!("{bad}: {e}"));
+        assert_eq!(r.meta.annotations.len(), usize::from(kept), "{bad}");
+        assert!(
+            r.meta.notes.iter().any(|n| n.starts_with("annotation 1: ")),
+            "{bad}: {:?}",
+            r.meta.notes
+        );
     }
 }
 

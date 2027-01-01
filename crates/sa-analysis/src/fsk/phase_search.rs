@@ -292,7 +292,7 @@ pub fn phase_timing(
                 c += 1;
             }
         }
-        (c > 0).then(|| s / c as f64)
+        (c > 0).then_some(s / c as f64)
     };
     let coarse_ks = spread(n, COARSE_INSTANTS);
     let fine_ks = spread(n, FINE_INSTANTS);

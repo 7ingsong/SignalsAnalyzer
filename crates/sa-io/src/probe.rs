@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 
 use sa_core::Samples;
 
+use crate::aid::{self, AidInfo};
 use crate::error::{Error, Result};
 use crate::hints::{RawHints, has_raw_extension, has_riff_header};
 use crate::raw::{MAX_CHANNELS, RawFormat, decode_raw, read_sidecar};
@@ -60,6 +61,9 @@ pub enum ProbeKind {
     /// A SigMF recording (`.sigmf-meta` / `.sigmf-data` pair or `.sigmf` archive; F-11):
     /// opened by its metadata, like a WAV by its header. The first recording of an archive.
     Sigmf(Box<Recording>),
+    /// An Aaronia `.aid` recording (F-9): opened by its block headers; the rate comes from
+    /// the header timer. Not an official format: see [`crate::aid`].
+    Aid(Box<AidInfo>),
     /// Headerless data with the guessed format.
     Data {
         /// F-12: the format is known (raw extension, sidecar, or file-name type and rate);
@@ -117,6 +121,19 @@ impl FileProbe {
                     note = Some(format!("{e}: read as data"));
                 }
                 Err(e) => return Err(e),
+            }
+        }
+        if aid::is_aid(path) {
+            match aid::probe_info(path) {
+                Ok(info) => {
+                    return Ok(FileProbe {
+                        path: path.to_path_buf(),
+                        file_len,
+                        kind: ProbeKind::Aid(Box::new(info)),
+                        note: None,
+                    });
+                }
+                Err(e) => note = Some(format!("{e}: read as data")),
             }
         }
         let riff = has_riff_header(path);
@@ -217,7 +234,10 @@ impl FileProbe {
     /// `true` if the file opens by its own description (WAV header, SigMF metadata) rather
     /// than as data with a format to check.
     pub fn opens_by_header(&self) -> bool {
-        matches!(self.kind, ProbeKind::Wav(_) | ProbeKind::Sigmf(_))
+        matches!(
+            self.kind,
+            ProbeKind::Wav(_) | ProbeKind::Sigmf(_) | ProbeKind::Aid(_)
+        )
     }
 
     /// F-12: `true` if the file can be opened without the user's Use options: a WAV header,
@@ -227,7 +247,7 @@ impl FileProbe {
     /// for the preview.
     pub fn format_confirmed(&self) -> bool {
         match &self.kind {
-            ProbeKind::Wav(_) | ProbeKind::Sigmf(_) => true,
+            ProbeKind::Wav(_) | ProbeKind::Sigmf(_) | ProbeKind::Aid(_) => true,
             ProbeKind::Data { confirmed, .. } => *confirmed,
         }
     }
@@ -267,7 +287,7 @@ impl FileProbe {
             ProbeKind::Wav(f) => {
                 f.format_tag == TAG_PCM && f.bits_per_sample == 16 && f.channels == 1
             }
-            ProbeKind::Data { .. } | ProbeKind::Sigmf(_) => false,
+            ProbeKind::Data { .. } | ProbeKind::Sigmf(_) | ProbeKind::Aid(_) => false,
         }
     }
 
@@ -281,6 +301,7 @@ impl FileProbe {
             ProbeKind::Wav(f) => wav_as_data(f),
             ProbeKind::Data { guess, .. } => Some(*guess),
             ProbeKind::Sigmf(r) => Some(r.format(0)),
+            ProbeKind::Aid(i) => Some(aid_raw_format(i)),
         }
     }
 
@@ -301,6 +322,12 @@ impl FileProbe {
                 }
                 if f.truncated {
                     s.push_str(", truncated");
+                }
+                if let Some(c) = f.center_hz() {
+                    s.push_str(&format!(", centre {}", sigmf::hz_text(c)));
+                }
+                if let Some(t) = f.start_utc() {
+                    s.push_str(&format!(", {t}"));
                 }
                 s
             }
@@ -323,6 +350,25 @@ impl FileProbe {
                         ", {} recordings in the archive (opens the first)",
                         r.archive_names.len()
                     ));
+                }
+                s
+            }
+            ProbeKind::Aid(i) => {
+                let est = if i.quick { "~" } else { "" };
+                let mut s = format!(
+                    "Aaronia .aid (unofficial layout), I/Q 24 bit, {est}{} Hz (from the header timer{}), {est}{}",
+                    num(i.sample_rate),
+                    if i.quick { ", estimate" } else { "" },
+                    hms(i.duration_secs())
+                );
+                if let Some(c) = i.center_hz {
+                    s.push_str(&format!(", centre {}", sigmf::hz_text(c)));
+                }
+                if !i.quick {
+                    s.push_str(&format!(", {} gaps", i.gaps.len()));
+                }
+                if let Some(p) = &i.parts {
+                    s.push_str(&format!(", {}", p.describe()));
                 }
                 s
             }
@@ -369,6 +415,18 @@ impl FileProbe {
                 if f.format_tag != f.raw_format_tag {
                     v.push(format!("Sub-format = {} ({})", f.format_tag, f.codec));
                 }
+                if f.rf64 {
+                    v.push("RF64".to_string());
+                }
+                if let Some(c) = f.center_hz() {
+                    v.push(format!("Centre frequency = {}", sigmf::hz_text(c)));
+                }
+                if let Some(t) = f.start_utc() {
+                    v.push(format!("Date/time = {t}"));
+                }
+                if let Some(m) = f.auxi.as_ref().and_then(|a| a.radio_model.as_deref()) {
+                    v.push(format!("Radio = {m}"));
+                }
                 v
             }
             ProbeKind::Sigmf(r) => {
@@ -389,6 +447,30 @@ impl FileProbe {
                         }),
                 );
                 v.push(format!("Data size = {}", r.data_len));
+                v
+            }
+            ProbeKind::Aid(i) => {
+                let mut v = vec![
+                    "Aaronia .aid".to_string(),
+                    format!(
+                        "Freq rate = {} (header timer{})",
+                        num(i.sample_rate),
+                        if i.quick { ", estimate" } else { "" }
+                    ),
+                    format!("Blocks = {}", i.blocks),
+                    format!("Data size = {}", i.file_len),
+                ];
+                v.extend(
+                    i.rows()
+                        .into_iter()
+                        .filter(|(k, _)| {
+                            matches!(
+                                k.as_str(),
+                                "Centre frequency" | "Gaps" | "Part" | "Decoding stopped"
+                            )
+                        })
+                        .map(|(k, t)| format!("{k} = {t}")),
+                );
                 v
             }
             ProbeKind::Data {
@@ -432,6 +514,18 @@ impl FileProbe {
                 v
             }
         }
+    }
+}
+
+/// An `.aid` file read as plain data (Use options, `--raw`): interleaved `i32` I/Q with the
+/// rate of the header timer. The block headers are then samples too; the normal open decodes
+/// the blocks properly ([`crate::aid`]).
+pub fn aid_raw_format(i: &AidInfo) -> RawFormat {
+    RawFormat {
+        sample_type: SampleType::I32,
+        interleaved_iq: true,
+        sample_rate: i.sample_rate,
+        ..RawFormat::default()
     }
 }
 
@@ -724,6 +818,7 @@ pub fn forced_data_format(path: &Path) -> Result<(RawFormat, bool)> {
         (_, Some(fmt)) => Ok((fmt, probe.is_wav())),
         (ProbeKind::Data { guess, .. }, None) => Ok((*guess, false)),
         (ProbeKind::Sigmf(r), None) => Ok((r.format(0), false)),
+        (ProbeKind::Aid(i), None) => Ok((aid_raw_format(i), false)),
     }
 }
 

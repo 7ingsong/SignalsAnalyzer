@@ -43,6 +43,7 @@
 //!
 //! This crate must never depend on UI crates; every module is callable from `sa-cli`.
 
+pub mod annotations;
 pub mod classify;
 pub mod export;
 pub mod fsk;

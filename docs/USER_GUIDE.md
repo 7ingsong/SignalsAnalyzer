@@ -124,6 +124,36 @@ modified; Reopen and sessions read it the same way.
 WAV files are read with the program's own RIFF parser: PCM 8/16/24/32-bit, float 32/64 and
 WAVE_FORMAT_EXTENSIBLE. Stereo files load channel L, or both channels as I/Q.
 
+A stereo WAV that carries an **`auxi` chunk** (written only by SDR recorders such as SDR
+Console and SDR-Radio.com, whose two channels are always I and Q) opens as I/Q at once,
+without the "This file is stereo" question. So does a stereo file whose Signals Analyzer
+metadata says I/Q. On the command line `--no-iq` loads the plain channels instead. A stereo
+WAV without either still asks.
+
+### Aaronia `.aid` recordings
+
+Aaronia RTSA / Spectran `.aid` I/Q files open directly (File ▸ Open file…, drop, or the
+command line): no question, no conversion. **The format is not documented by Aaronia**; the
+reader follows a reverse-engineered layout, and the Info panel says so in the Recorder row.
+
+* 24-bit I/Q, full scale ±1.0. The **centre frequency** comes from the file (0 = "not set"); the **sample
+  rate is not stored** in it: it is derived from the timer in the block headers (Info:
+  "derived from the header timer") and rounded to a round value (10 000 000 Hz for the
+  recordings it was built from). If it is wrong for your recording, use `--raw-sr` on the
+  command line; the app has no rate override for `.aid` yet.
+* Info shows the number of blocks, **N gaps** (lost blocks are filled with zeros so the time
+  axis stays right; where they are), the start time from the file name (local time of the
+  recorder, zone unknown) and the part: "part 2 of 3, contiguous with the previous and next
+  part", or the gap in µs when a neighbouring part does not continue.
+* A long recording is split into `…_part0000_…`, `…_part0001_…` files (2 GB each). By default
+  the selected part opens alone. The **Join parts** check box of the Open file dialog (shown
+  when part files are found next to the file; off at start) reads the selected part and the
+  contiguous parts after it (at most 256) as one signal; the command line has `--join-parts`.
+  Memory does not grow with the number of parts: the files are memory-mapped, and a recording
+  over 300 MB asks for a segment first (as every large file), so only that segment is decoded.
+* A centre frequency of 0 in the header is shown as "not set".
+* Use options (or `--raw`) reads the file as plain `i32` I/Q, headers included.
+
 ### SigMF recordings
 
 [SigMF](https://github.com/sigmf/SigMF) recordings open by their metadata, without any
@@ -141,6 +171,39 @@ or a `.sigmf` archive.
   each capture of a multi-capture recording, the annotations (time span, band relative to the
   centre, label, comment) and, in the collapsed **Metadata** section, every extension key of
   the file (`tracker:doppler`, `vrt:rx_gain`…).
+* **Annotations** (`core:label`, `core:comment`, `core:sample_start` / `core:sample_count`,
+  `core:freq_lower_edge` / `core:freq_upper_edge`) are drawn on the plots, as dataset tools
+  show them. On the **sonogram** each is an outlined, translucent rectangle (time span × frequency
+  band) with its label at the top left; every distinct label has its own colour. Hover a rectangle
+  for the label, comment, start / stop time, lower / upper edge (absolute RF and relative to the
+  centre) and the width. On the **Spectrum** each annotation that overlaps the spectrum's time
+  fragment (all of them for the whole signal) is a shaded band between its edges, with the label.
+  The edges are absolute RF Hz; the plots use Hz from the centre, so the capture's
+  `core:frequency` is subtracted (with several captures, the one that covers the annotation's
+  start). A missing edge leaves the band open on that side, a missing `core:sample_count` runs to
+  the end, a count past the end is clipped, edges the wrong way round are swapped. Odd positions
+  never stop a file from opening: a fractional start is rounded down and a fractional count up
+  (to cover), a negative start is clamped to 0 (the count shortened), a negative or non-numeric
+  count means "to the end", and an annotation whose start is not a number or that lies wholly
+  before sample 0 is dropped; each fix or drop is a **Note** in Signal info and `sa info`
+  ("annotation 3: negative core:sample_start clamped to 0"; the number is the annotation's position in the file, the same one the Info list and the plot show). Annotations
+  outside the visible range are not drawn; a band that reaches past the view is clipped and its
+  outline is open on that side. **Options ▸ Show annotations** (on by default, remembered) hides
+  them; `--no-annotations` hides them for one run. `sa info` prints each annotation's band, width
+  and the mean power in the band against the neighbouring bands ("in-band +10.0 dB vs outside").
+
+  *After operations:* a window made by **Copy** (the fragment's own time starts at 0; annotations
+  outside it are gone), **Remove DC offset**, the band filters (Filter, Remove band, Remove
+  rectangle), Limiter, LPF / HPF / RRC and **Resample** keeps them exactly (they are stored in
+  seconds and Hz); **Shift spectrum** keeps them and moves them with the signal. Every other
+  operation (Shift band down, Shift & resample, I/Q → Real, the inversions, detectors,
+  correlations, Derivative, Correction of BR, ISD…) makes a window without annotations, since
+  the axes no longer mean the same; its Signal info says so
+  ("annotations not carried: … changes the frequency axis / time base"). An opened segment ("Open a segment") keeps the annotations
+  that overlap it, with their times counted from the segment's start; a restored session reads
+  them from the file again. In a real (`r…`) recording the edges are Hz from the capture's centre too
+  (a centre of 0 uses them as given), drawn on the 0 … sample rate / 2 axis. A complex band moved past
+  half the sample rate by a shift is clipped, not wrapped.
 * A multi-channel recording (`core:num_channels` > 1) and an archive with several recordings
   show a **Channel** / **Recording** picker under the info box: the preview follows it and
   Ok opens that channel / recording by its metadata (centre frequency, annotations and the
@@ -578,6 +641,9 @@ The choice is remembered between runs.
 WaveForm, ACF and CCF windows (see [WaveForm window](#waveform-window)); off, these plots have
 no scales, as before. The sonogram, Harmonics and the egui plot windows (Spectrum, AOF, FSK,
 OFDM) always have theirs. Remembered between runs.
+
+**Options ▸ Show annotations** (on by default, remembered) draws the annotations of a SigMF
+file on the sonogram and the Spectrum windows (see SigMF recordings).
 
 **Options ▸ Drag to change values** (on by default, remembered between runs): a horizontal
 drag on a numeric field changes its value, as in egui. Turn it off if values change by

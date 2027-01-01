@@ -1091,7 +1091,7 @@ pub fn clock_centre(z: &[sa_core::Complex32], sr: f64, br: f64, half: f64) -> Op
         sw += acc[k];
         sf += acc[k] * freq(k);
     }
-    (sw > 0.0).then(|| sf / sw)
+    (sw > 0.0).then_some(sf / sw)
 }
 
 /// Coherence that delimits the overlap zone of [`clock_centre`].
@@ -1175,7 +1175,7 @@ fn centroid_of(smooth: &[(f64, f64)]) -> Option<f64> {
             sf += p * f;
         }
     }
-    (sw > 0.0).then(|| sf / sw)
+    (sw > 0.0).then_some(sf / sw)
 }
 
 /// The in-band (`±half`) spectrum of `z` (Hz, dB), smoothed over [`CENTROID_SMOOTH`] of the

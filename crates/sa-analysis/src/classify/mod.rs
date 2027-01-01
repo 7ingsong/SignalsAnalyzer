@@ -1003,7 +1003,7 @@ pub fn track_period(r: &crate::fsk::aof::AofResult) -> Option<TrackPeriod> {
     let x: Vec<Option<f64>> = sum
         .iter()
         .zip(&cnt)
-        .map(|(&s, &c)| (c > 0).then(|| s / c as f64))
+        .map(|(&s, &c)| (c > 0).then_some(s / c as f64))
         .collect();
     let valid: Vec<f64> = x.iter().flatten().copied().collect();
     let mean = valid.iter().sum::<f64>() / valid.len().max(1) as f64;

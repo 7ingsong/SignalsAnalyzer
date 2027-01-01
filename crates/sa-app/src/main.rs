@@ -5,6 +5,7 @@
 )]
 //! Signals Analyzer desktop application.
 
+mod annotations_view;
 mod aof_view;
 mod app;
 mod audio;
@@ -243,6 +244,9 @@ struct Args {
     /// Options ▸ Bright icons on for this run (not remembered).
     #[arg(long)]
     bright_icons: bool,
+    /// Hide SigMF annotations for this run (Options ▸ Show annotations is not changed).
+    #[arg(long)]
+    no_annotations: bool,
     /// Options ▸ Cursor marks for this run: `normal` (small plain triangles) or `large`
     /// (twice as large, outlined); the remembered choice is not changed.
     #[arg(long, value_name = "SIZE")]
@@ -597,6 +601,7 @@ fn main() -> eframe::Result {
         new_windows_cascaded,
         theme,
         bright_icons: args.bright_icons,
+        no_annotations: args.no_annotations,
         cursor_marks,
         sonogram_palette: palette,
         vmw_palette,

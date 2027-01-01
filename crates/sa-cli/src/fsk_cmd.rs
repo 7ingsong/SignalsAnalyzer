@@ -30,6 +30,15 @@ pub fn load_doc(file: &PathBuf, raw: &RawArgs, channel: u16) -> Result<Doc> {
         let s = crate::read_sigmf(&rec, raw, channel, file)?;
         centre = rec.meta.centre_frequency();
         (s, rec.meta.sa_meta)
+    } else if raw.is_aid(file) {
+        // The recording's RF centre (header word 13) follows the operations.
+        let rec = crate::open_aid(file, raw)?;
+        centre = rec.info().center_hz;
+        let e = rec.extent();
+        let s = rec.read_segment_with_progress(raw.segment(&e)?, &mut |_| {
+            std::ops::ControlFlow::Continue(())
+        })?;
+        (s, None)
     } else {
         let s = load_signal(file, raw, channel)?;
         let meta = if raw.is_raw(file) {

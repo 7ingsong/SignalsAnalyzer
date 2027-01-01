@@ -223,6 +223,9 @@ pub struct Capture {
 /// An `annotations` entry.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Annotation {
+    /// 1-based position in the file's `annotations` array (what the notes and the Info /
+    /// plot numbering refer to, whatever the sorting or dropped entries).
+    pub number: usize,
     /// `core:sample_start`.
     pub sample_start: u64,
     /// `core:sample_count` (`None`: to the end of the recording).
@@ -273,6 +276,145 @@ pub struct Meta {
     pub sa_meta: Option<String>,
     /// Remarks about the file (missing `core:version`, unsupported features…).
     pub notes: Vec<String>,
+}
+
+/// Notes about annotation positions that were repaired or dropped (F-11), capped so a file
+/// of 100 000 bad annotations does not make 100 000 notes.
+#[derive(Default)]
+struct Fixes {
+    notes: Vec<String>,
+    more: usize,
+}
+
+impl Fixes {
+    const MAX: usize = 20;
+
+    fn add(&mut self, n: usize, what: &str) {
+        if self.notes.len() < Self::MAX {
+            self.notes.push(format!("annotation {n}: {what}"));
+        } else {
+            self.more += 1;
+        }
+    }
+
+    fn into_notes(mut self) -> Vec<String> {
+        if self.more > 0 {
+            self.notes.push(format!(
+                "… and {} more annotation position fixes",
+                self.more
+            ));
+        }
+        self.notes
+    }
+}
+
+/// `core:sample_start` and `core:sample_count` of annotation `n` (1-based position in the
+/// file), repaired instead of failing the file: a fractional start is floored, a fractional
+/// count rounded up to cover (at least 1 when positive), a negative start clamped to 0 with
+/// the count shortened, a negative or non-numeric count taken as missing (to the end).
+/// `None` (with a note): the annotation cannot be used (start not a number, wholly before
+/// sample 0). A missing start is 0.
+fn lenient_span(o: &Map<String, Value>, n: usize, fx: &mut Fixes) -> Option<(u64, Option<u64>)> {
+    const START: &str = "core:sample_start";
+    const COUNT: &str = "core:sample_count";
+    // Exact integers first (no rounding, full u64 range).
+    let start_u = o.get(START).and_then(Value::as_u64);
+    let count_u = o.get(COUNT).and_then(Value::as_u64);
+    let start_missing = matches!(o.get(START), None | Some(Value::Null));
+    let count_missing = matches!(o.get(COUNT), None | Some(Value::Null));
+    if (start_u.is_some() || start_missing) && (count_u.is_some() || count_missing) {
+        return Some((start_u.unwrap_or(0), count_u));
+    }
+    let start = if start_missing {
+        0.0
+    } else {
+        match o
+            .get(START)
+            .and_then(Value::as_f64)
+            .filter(|f| f.is_finite())
+        {
+            Some(f) => f,
+            None => {
+                fx.add(n, "core:sample_start is not a number: annotation dropped");
+                return None;
+            }
+        }
+    };
+    let count = if count_missing {
+        None
+    } else {
+        match o
+            .get(COUNT)
+            .and_then(Value::as_f64)
+            .filter(|f| f.is_finite())
+        {
+            Some(c) if c >= 0.0 => Some(c),
+            Some(_) => {
+                fx.add(
+                    n,
+                    "negative core:sample_count taken as missing (to the end)",
+                );
+                None
+            }
+            None => {
+                fx.add(
+                    n,
+                    "core:sample_count is not a number: taken as missing (to the end)",
+                );
+                None
+            }
+        }
+    };
+    // Past u64 (or an exact u64 start with a fractional count): saturate.
+    let to_u = |f: f64| {
+        if f >= u64::MAX as f64 {
+            u64::MAX
+        } else {
+            f as u64
+        }
+    };
+    let mut start_f = if start_u.is_some() {
+        o[START].as_u64().unwrap() as f64
+    } else {
+        start
+    };
+    if start_f < 0.0 {
+        // The part before sample 0 is cut off.
+        match count {
+            Some(c) if start_f + c <= 0.0 => {
+                fx.add(n, "lies before sample 0: annotation dropped");
+                return None;
+            }
+            Some(_) | None => {}
+        }
+        fx.add(n, "negative core:sample_start clamped to 0");
+        let end = count.map(|c| (start_f + c).ceil());
+        return Some((0, end.map(to_u)));
+    }
+    if start_f.fract() != 0.0 {
+        fx.add(n, "fractional core:sample_start rounded down");
+    }
+    start_f = start_f.floor();
+    // An exact integer start keeps its full u64 value (no trip through f64).
+    let s = start_u.unwrap_or_else(|| to_u(start_f));
+    let max_f = u64::MAX as f64;
+    if start_f >= max_f || count.is_some_and(|c| c >= max_f) {
+        fx.add(n, "value beyond the u64 range saturated");
+    }
+    let c = count.map(|c| {
+        let end = (start + c).ceil();
+        let covered = if start_u.is_some() {
+            c.ceil()
+        } else {
+            end - start_f
+        };
+        if c.fract() != 0.0 || start.fract() != 0.0 {
+            fx.add(n, "fractional span rounded to whole samples (up to cover)");
+        }
+        let covered = if c > 0.0 { covered.max(1.0) } else { 0.0 };
+        to_u(covered)
+    });
+    Some((s, c))
 }
 
 /// Value as display text: strings without quotes, the rest as JSON.
@@ -396,6 +538,7 @@ impl Meta {
         }
         captures.sort_by_key(|c| c.sample_start);
         let mut annotations = Vec::new();
+        let mut fixes = Fixes::default();
         match root.get("annotations") {
             None => {}
             Some(Value::Array(a)) => {
@@ -403,9 +546,14 @@ impl Meta {
                     let o = c
                         .as_object()
                         .ok_or_else(|| invalid(format!("annotations[{i}] is not an object")))?;
+                    let n = i + 1;
+                    let Some((sample_start, sample_count)) = lenient_span(o, n, &mut fixes) else {
+                        continue;
+                    };
                     annotations.push(Annotation {
-                        sample_start: get_u64(o, "core:sample_start")?.unwrap_or(0),
-                        sample_count: get_u64(o, "core:sample_count")?,
+                        number: n,
+                        sample_start,
+                        sample_count,
                         freq_lower_edge: get_f64(o, "core:freq_lower_edge")?,
                         freq_upper_edge: get_f64(o, "core:freq_upper_edge")?,
                         label: get_str(o, "core:label"),
@@ -415,6 +563,7 @@ impl Meta {
             }
             Some(_) => return Err(invalid("\"annotations\" must be an array")),
         }
+        notes.extend(fixes.into_notes());
         annotations.sort_by_key(|a| a.sample_start);
         if captures.iter().skip(1).any(|c| c.header_bytes > 0) {
             notes.push(
@@ -1132,8 +1281,8 @@ impl Recording {
             }
         }
         push("Annotations", m.annotations.len().to_string());
-        for (i, a) in m.annotations.iter().enumerate().take(max_list) {
-            push(&format!("Annotation {}", i + 1), self.annotation_text(a));
+        for a in m.annotations.iter().take(max_list) {
+            push(&format!("Annotation {}", a.number), self.annotation_text(a));
         }
         if m.annotations.len() > max_list {
             push("", format!("… {} more", m.annotations.len() - max_list));
@@ -1159,9 +1308,10 @@ impl Recording {
         if let (Some(lo), Some(hi)) = (a.freq_lower_edge, a.freq_upper_edge) {
             match self.meta.centre_frequency() {
                 Some(c) => s.push_str(&format!(
-                    ", {} … {} Hz from the centre",
+                    ", {} … {} Hz from the centre (width {} Hz)",
                     num(lo - c),
-                    num(hi - c)
+                    num(hi - c),
+                    num((hi - lo).abs())
                 )),
                 None => s.push_str(&format!(", {} … {} Hz", num(lo), num(hi))),
             }
@@ -1173,6 +1323,142 @@ impl Recording {
             s.push_str(&format!(" — {c}"));
         }
         s
+    }
+
+    /// RF centre frequency that applies to the annotation starting at sample `sample`: the
+    /// capture segment that covers it (the last capture starting at or before it; before the
+    /// first capture, the first one). A capture without `core:frequency` carries the
+    /// previous capture's forward (the first capture with one, when none precedes).
+    pub fn centre_at(&self, sample: u64) -> Option<f64> {
+        let caps = &self.meta.captures;
+        let k = caps
+            .partition_point(|c| c.sample_start <= sample)
+            .saturating_sub(1);
+        caps.get(..=k.min(caps.len().saturating_sub(1)))
+            .and_then(|s| s.iter().rev().find_map(|c| c.frequency))
+            .or_else(|| caps.iter().find_map(|c| c.frequency))
+    }
+
+    /// The annotations as drawn on the document's axes (F-11): seconds from the start of the
+    /// document and baseband Hz relative to the centre ([`sa_core::AnnotationSet`]).
+    ///
+    /// * `window`: the frames of the recording the document holds (`None`: all). Time 0 is
+    ///   the window's start; spans are clipped to it and annotations wholly outside are
+    ///   dropped (counted in [`sa_core::AnnotationSet::dropped`]).
+    /// * A missing `core:sample_count` runs to the end of the data; a count past the end is
+    ///   clipped; start and count are sample indices of the SigMF stream (when capture
+    ///   headers split the data, the first capture's `core:sample_start` is time 0).
+    /// * Frequency edges are absolute RF Hz; the centre is the capture that covers the
+    ///   annotation's start ([`Recording::centre_at`]). Without any `core:frequency` the
+    ///   edges are taken as baseband Hz (a note says so). Edges the wrong way round are
+    ///   swapped. A missing edge leaves the band open on that side (both missing: the whole
+    ///   band).
+    /// * Real (`r…`) data: the same rule (edges relative to the capture's centre); the
+    ///   document's axis is 0 … sample rate / 2, so only the part of the band above 0 is
+    ///   visible. With a centre of 0 (a real baseband recording) the edges are used as given.
+    ///   A note is added when a real recording has a non-zero centre.
+    /// * Labels get palette colours by first appearance (`label`, else `comment`).
+    pub fn annotation_set(&self, window: Option<Segment>) -> sa_core::AnnotationSet {
+        use sa_core::{Annotation as Placed, PALETTE_LEN};
+        let sr = self.meta.sample_rate;
+        let total = self.frames();
+        let origin = if self.segments.is_empty() {
+            0
+        } else {
+            self.meta.captures.first().map_or(0, |c| c.sample_start)
+        };
+        let win = window.map_or(Segment::new(0, total), |w| w.clamp(total));
+        let (w0, w1) = (
+            origin.saturating_add(win.start),
+            origin.saturating_add(win.end()),
+        );
+        let end_of_data = origin.saturating_add(total);
+        let sec = |from: u64, to: u64| to.saturating_sub(from) as f64 / sr;
+        let mut items = Vec::new();
+        let mut dropped = 0;
+        let mut notes = Vec::new();
+        let (mut swapped, mut no_centre) = (0usize, 0usize);
+        let mut palette: Vec<&str> = Vec::new();
+        for a in &self.meta.annotations {
+            let s = a.sample_start;
+            let e = match a.sample_count {
+                Some(n) => s.saturating_add(n),
+                None => end_of_data,
+            };
+            let inside = if s == e {
+                s >= w0 && s <= w1
+            } else {
+                s < w1 && e > w0
+            };
+            if !inside {
+                dropped += 1;
+                continue;
+            }
+            let (c0, c1) = (s.clamp(w0, w1), e.clamp(w0, w1));
+            let centre = self.centre_at(s);
+            let rel = |f: f64| f - centre.unwrap_or(0.0);
+            let (mut f_lo, mut f_hi) = (a.freq_lower_edge.map(rel), a.freq_upper_edge.map(rel));
+            let mut sw = false;
+            if let (Some(l), Some(h)) = (f_lo, f_hi)
+                && l > h
+            {
+                (f_lo, f_hi) = (Some(h), Some(l));
+                sw = true;
+                swapped += 1;
+            }
+            if centre.is_none() && (f_lo.is_some() || f_hi.is_some()) {
+                no_centre += 1;
+            }
+            let key = a
+                .label
+                .as_deref()
+                .filter(|l| !l.is_empty())
+                .or(a.comment.as_deref())
+                .unwrap_or("");
+            let colour = match palette.iter().position(|k| *k == key) {
+                Some(p) => p,
+                None => {
+                    palette.push(key);
+                    palette.len() - 1
+                }
+            } % PALETTE_LEN;
+            items.push(Placed {
+                number: a.number,
+                t0: sec(w0, c0),
+                t1: sec(w0, c1),
+                f_lo,
+                f_hi,
+                centre,
+                label: a.label.clone(),
+                comment: a.comment.clone(),
+                colour: colour as u8,
+                swapped: sw,
+            });
+        }
+        if swapped > 0 {
+            notes.push(format!(
+                "{swapped} annotation(s) had core:freq_lower_edge above core:freq_upper_edge: swapped"
+            ));
+        }
+        let real_off_centre = !self.meta.datatype.complex
+            && items.iter().any(|a| {
+                a.centre.is_some_and(|c| c != 0.0) && (a.f_lo.is_some() || a.f_hi.is_some())
+            });
+        if real_off_centre {
+            notes.push(
+                "real (r…) recording with a centre frequency: annotation edges are Hz from the \
+                 centre, as for I/Q, and drawn on the 0 … sample rate / 2 axis (a band below \
+                 the centre is clipped)"
+                    .to_string(),
+            );
+        }
+        if no_centre > 0 {
+            notes.push(format!(
+                "{no_centre} annotation(s) have frequency edges but the recording has no \
+                 core:frequency: the edges are taken as Hz from the centre"
+            ));
+        }
+        sa_core::AnnotationSet::new(items, dropped, notes)
     }
 
     /// Extension keys (namespaced, e.g. `tracker:doppler`) of `global` and of the first
@@ -1685,6 +1971,7 @@ mod tests {
         std::fs::write(p.with_extension(DATA_EXT), [0u8; 4]).unwrap();
         let r = Recording::open(&p, 0).unwrap();
         let a = Annotation {
+            number: 1,
             sample_start: u64::MAX - 1,
             sample_count: Some(u64::MAX),
             freq_lower_edge: Some(14_069_000.0),

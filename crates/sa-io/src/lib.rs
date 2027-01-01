@@ -3,6 +3,10 @@
 //! * [`wav`]: WAV reader with its own RIFF chunk parser (PCM 8u/16/24/32, IEEE float 32/64,
 //!   `WAVE_FORMAT_EXTENSIBLE`), robust to unknown chunks, odd-size padding and malformed input
 //!   (F-1, F-2 info only).
+//! * [`aid`]: Aaronia `.aid` I/Q recordings (RTSA / Spectran; unofficial reverse-engineered
+//!   layout), parts, gaps (F-9).
+//! * [`auxi`]: the SDR `auxi` chunk of WAV recordings (centre frequency, start time; F-9);
+//!   RF64/BW64 (`ds64`, > 4 GiB) is handled by [`wav`] (F-8).
 //! * [`raw`]: "Open As Data" reader for headerless sample streams (F-3).
 //! * [`hints`]: raw-file detection and SDR file-name hints (`.cf32`, `_48000SPS`, `_14485kHz`).
 //! * [`probe`]: content-based file detection, SA's "Use options" ([`DataOptions`]) and
@@ -16,6 +20,8 @@
 //!
 //! Source files are opened **read-only** through a memory map and never written (G-2).
 
+pub mod aid;
+pub mod auxi;
 mod decode;
 pub mod error;
 pub mod hints;
@@ -28,6 +34,8 @@ mod source;
 pub mod wav;
 pub mod writer;
 
+pub use aid::{AidFile, AidInfo};
+pub use auxi::AuxiInfo;
 pub use error::{Error, Result};
 pub use hints::{
     RawHints, guess_raw_format, has_raw_extension, has_riff_header, looks_raw, not_wav_hint,
@@ -43,7 +51,7 @@ pub use raw::{
 };
 pub use sample::{Endianness, SampleType};
 pub use segment::{DECODED_BUDGET_BYTES, Extent, LARGE_FILE_BYTES, Segment};
-pub use wav::{ChannelSelection, MAX_SA_META, WavFile, WavFormat};
+pub use wav::{ChannelSelection, Ds64, MAX_SA_META, WavFile, WavFormat};
 pub use writer::{
     HZ_SCALE_INTEGER_MSG, WavSampleFormat, check_hz_scale_format, is_integer, meta_is_hz_scale,
     same_file, write_raw, write_wav, write_wav_file, write_wav_file_meta, write_wav_meta,
